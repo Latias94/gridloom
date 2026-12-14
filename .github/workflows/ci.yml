@@ -50,8 +50,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh cache list --limit 100 --json id,key,createdAt \
-            --jq '.[] | select(.key | startswith("v0-rust-ci-linux-docs-")) | .id' \
+          gh cache list --key "v0-rust-ci-linux-docs-" --sort created_at --order desc --limit 100 \
+            --json id --jq '.[].id' \
             | tail -n +3 \
             | while IFS= read -r id; do
                 [ -n "$id" ] && gh cache delete "$id" || true
@@ -133,8 +133,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh cache list --limit 100 --json id,key,createdAt \
-            --jq '.[] | select(.key | startswith("v0-rust-ci-linux-msrv-")) | .id' \
+          gh cache list --key "v0-rust-ci-linux-msrv-" --sort created_at --order desc --limit 100 \
+            --json id --jq '.[].id' \
             | tail -n +3 \
             | while IFS= read -r id; do
                 [ -n "$id" ] && gh cache delete "$id" || true
@@ -191,8 +191,8 @@ jobs:
           CACHE_PREFIX: v0-rust-ci-test-${{ runner.os }}-
         run: |
           set -euo pipefail
-          gh cache list --limit 100 --json id,key,createdAt \
-            --jq --arg prefix "$CACHE_PREFIX" '.[] | select(.key | startswith($prefix)) | .id' \
+          gh cache list --key "$CACHE_PREFIX" --sort created_at --order desc --limit 100 \
+            --json id --jq '.[].id' \
             | tail -n +3 \
             | while IFS= read -r id; do
                 [ -n "$id" ] && gh cache delete "$id" || true
