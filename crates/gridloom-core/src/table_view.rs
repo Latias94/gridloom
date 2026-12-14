@@ -495,11 +495,7 @@ mod tests {
         let mut engine = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
         let mut effects = EffectQueue::new(16);
         engine.prepare(&src_a, &mut effects).unwrap();
-        engine
-            .interaction_mut()
-            .selection
-            .selected_rows
-            .insert(RowId(1));
+        assert!(engine.toggle_row_selection(RowId(1)));
         engine.toggle_sort(ColId(1), false);
         effects.clear();
 

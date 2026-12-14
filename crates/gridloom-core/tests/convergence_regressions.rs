@@ -359,12 +359,8 @@ fn convergence_preview_layout_isolation_and_pin_demotion() {
         e.solved_columns().cols.iter().map(|c| c.col_id).collect()
     };
     assert_eq!(order_ids(&eng2), vec![ColId(1), ColId(3), ColId(2)]);
-    let ve = eng2.epochs().view_epoch;
     let ce_before = eng2.col_order_epoch();
-    eng2.interaction_mut()
-        .selection
-        .ranges
-        .begin(ve, ce_before, 0, 0, false);
+    assert!(eng2.begin_selection_range(0, 0, false));
     eng2.preview_column_width(ColId(1), 750 * SUBPX_PER_PX)
         .unwrap();
     assert_eq!(order_ids(&eng2), vec![ColId(3), ColId(1), ColId(2)]);
@@ -530,16 +526,16 @@ fn convergence_occ_version_scope_source_ownership_and_linear_rebase() {
     assert!(spoof_partial.is_empty());
     assert!(eng.interaction().in_flight.get(tx_occ).is_some());
 
-    // P1-5: Switching to Source B rejects stale Source A paste batches via both GridEngine and InteractionState.
+    // P1-5: Switching to Source B rejects stale Source A paste batches via GridEngine (and any cloned InteractionState).
     effects.clear();
     eng.prepare(&src_b, &mut effects).unwrap();
     assert_eq!(
         eng.submit_paste_write(patches_a.clone(), true, &mut effects),
         Err(GridError::InvalidInput)
     );
+    let mut cloned_interaction = eng.interaction().clone();
     assert_eq!(
-        eng.interaction_mut()
-            .submit_paste_write(patches_a, true, &mut effects),
+        cloned_interaction.submit_paste_write(patches_a, true, &mut effects),
         Err(GridError::InvalidInput)
     );
 

@@ -12,7 +12,9 @@ use crate::column::{
     ColumnDef, ColumnFlags, ColumnGroup, CompiledHeaders, HeaderKind, SolvedColumns,
 };
 use crate::dataset::{BoundDataset, CommitContext, PrepareContext, RowHeightOp};
-use crate::edit::{CellPatch, DuplicateTargetPolicy, HistoryOwner, dedup_batch_patches};
+use crate::edit::{
+    CellPatch, DuplicateTargetPolicy, HistoryOwner, VersionScope, dedup_batch_patches,
+};
 use crate::error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
@@ -20,8 +22,8 @@ use crate::geometry::{
     project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
 };
 use crate::id::{
-    ColId, DisplayKey, FilterId, FrameToken, MeasurementKey, OccurrenceId, TxId, ViewRank,
-    WriteTarget,
+    ColId, DisplayKey, EditSessionId, FilterId, FrameToken, MeasurementKey, OccurrenceId, RowId,
+    TxId, ViewRank, WriteTarget,
 };
 use crate::interaction::{
     DirtyFlags, Effect, EffectQueue, HitHint, Input, InteractionState, ReduceContext,
@@ -33,7 +35,7 @@ use crate::layout_state::{
 use crate::pipeline::{PreparedView, ViewEpochs};
 use crate::plan::{FilterExpr, PageRequestTracker, ParentMatchPolicy, QuerySpec, SortSpec};
 use crate::selection::{CellRange, FocusTarget};
-use crate::source::{CellValue, DataSource, Read};
+use crate::source::{CellValue, DataSource, OwnedValue, Read};
 use crate::tree::{ExpandDepth, TreeExpansionState};
 use crate::units::{PinZone, SUBPX_PER_PX, SubPx};
 
@@ -52,6 +54,7 @@ pub struct GridEngine {
     query: QuerySpec,
     configured_expand_depth: ExpandDepth,
     tree_expansion: TreeExpansionState,
+    expansion_policy_dirty: bool,
     dataset: BoundDataset,
     anchor_mode: AnchorMode,
     viewport: Viewport,
@@ -79,6 +82,7 @@ impl GridEngine {
             query: QuerySpec::default(),
             configured_expand_depth: ExpandDepth::None,
             tree_expansion: TreeExpansionState::default(),
+            expansion_policy_dirty: false,
             dataset,
             anchor_mode: AnchorMode::Anchor,
             viewport,
@@ -130,6 +134,7 @@ impl GridEngine {
     pub fn with_tree_expand_depth(mut self, depth: ExpandDepth) -> Self {
         self.configured_expand_depth = depth;
         self.tree_expansion = TreeExpansionState::new(depth);
+        self.expansion_policy_dirty = true;
         self.view_dirty = true;
         self
     }
@@ -192,8 +197,98 @@ impl GridEngine {
         &self.interaction
     }
 
-    pub fn interaction_mut(&mut self) -> &mut InteractionState {
-        &mut self.interaction
+    /// Configures an explicit fallback [`VersionScope`] for write receipt validation when
+    /// `history_owner` is [`HistoryOwner::Host`] or [`HistoryOwner::Disabled`] and the bound
+    /// [`DataSource`] does not declare `version_scope()`.
+    pub fn set_version_scope(&mut self, scope: Option<VersionScope>) {
+        self.interaction.set_version_scope(scope);
+    }
+
+    /// Clears the last recorded history conflict after the host handles or dismisses it.
+    pub fn clear_history_conflict(&mut self) {
+        self.interaction.clear_history_conflict();
+    }
+
+    /// Supplies the authoritative baseline cell value for a newly opened edit overlay.
+    pub fn initialize_edit(
+        &mut self,
+        session_id: EditSessionId,
+        target: WriteTarget,
+        original: OwnedValue,
+    ) -> bool {
+        self.interaction
+            .initialize_edit(session_id, target, original)
+    }
+
+    /// Sets logical focus directly without bypassing engine interaction invariants.
+    pub fn set_focus(&mut self, focus: FocusTarget) {
+        self.interaction.selection.focus = focus;
+        self.interaction.clear_pending_nav_focus();
+    }
+
+    /// Toggles row-identity selection for `row` against the currently bound source.
+    ///
+    /// Returns `false` if no source has been prepared yet.
+    pub fn toggle_row_selection(&mut self, row: RowId) -> bool {
+        let Some(source) = self.dataset.source_id() else {
+            return false;
+        };
+        self.interaction
+            .selection
+            .toggle_row_selection(row, source, self.dataset.view_epoch());
+        true
+    }
+
+    /// Starts a visual cell range selection bound to the authoritative view & column-order epochs.
+    ///
+    /// Returns `false` if unbound, out of bounds, or while a live resize preview temporarily
+    /// diverges from committed column display order.
+    pub fn begin_selection_range(&mut self, row: u64, col: u32, additive: bool) -> bool {
+        let Some(prepared) = self.dataset.prepared() else {
+            return false;
+        };
+        if self.layout.preview_order_diverged()
+            || row >= prepared.row_count()
+            || col >= self.layout.solved_columns().cols.len() as u32
+        {
+            return false;
+        }
+        self.interaction.selection.ranges.begin(
+            self.dataset.view_epoch(),
+            self.layout.col_order_epoch(),
+            row,
+            col,
+            additive,
+        );
+        self.interaction.clear_pending_nav_focus();
+        true
+    }
+
+    /// Extends the active visual cell range selection under the authoritative epochs.
+    ///
+    /// Returns `false` if unbound, out of bounds, or while preview display order diverges.
+    pub fn extend_selection_range(&mut self, row: u64, col: u32) -> bool {
+        let Some(prepared) = self.dataset.prepared() else {
+            return false;
+        };
+        if self.layout.preview_order_diverged()
+            || row >= prepared.row_count()
+            || col >= self.layout.solved_columns().cols.len() as u32
+        {
+            return false;
+        }
+        self.interaction.selection.ranges.extend(
+            self.dataset.view_epoch(),
+            self.layout.col_order_epoch(),
+            row,
+            col,
+        )
+    }
+
+    /// Clears all visual ranges and identity row selections cleanly.
+    pub fn clear_selection(&mut self) {
+        self.interaction.selection.on_source_changed();
+        self.interaction.clear_pending_nav_focus();
     }
 
     pub fn page_tracker(&self) -> &PageRequestTracker {
@@ -448,6 +543,7 @@ impl GridEngine {
         let filter_id = filter.as_ref().map(|(id, _)| *id);
         self.query.filter = filter;
         self.tree_expansion.sync_filter(filter_id);
+        self.expansion_policy_dirty = true;
         self.view_dirty = true;
     }
 
@@ -455,15 +551,36 @@ impl GridEngine {
     pub fn set_parent_match_policy(&mut self, policy: ParentMatchPolicy) {
         if self.query.parent_match_policy != policy {
             self.query.parent_match_policy = policy;
+            self.expansion_policy_dirty = true;
             self.view_dirty = true;
         }
     }
 
     /// Toggles explicit expansion state for one occurrence in the active scope.
     ///
-    /// Resolved against the authoritative `TreeIndex` (`u32` structural depth) and active
-    /// filter + [`ParentMatchPolicy`] closure during [`Self::prepare`].
+    /// For currently visible nodes under the materialized policy, records `!node.expanded`
+    /// immediately as an explicit boolean (immune to node remounts before the next `prepare`,
+    /// per ADR-0004). When expansion policy or filtering changed since the last `prepare`,
+    /// queues resolution against authoritative `u32` structural depth and live filter closure.
     pub fn toggle_expand(&mut self, occ: OccurrenceId) {
+        if !self.expansion_policy_dirty
+            && !self.tree_expansion.has_pending_toggle_in_active_scope(occ)
+        {
+            if let Some(cur) = self.tree_expansion.current_override(occ) {
+                self.tree_expansion.set_expanded(occ, !cur);
+                self.view_dirty = true;
+                return;
+            }
+            if let Some(node) = self
+                .dataset
+                .prepared()
+                .and_then(|p| p.tree_nodes().iter().find(|n| n.occurrence == occ))
+            {
+                self.tree_expansion.set_expanded(occ, !node.expanded);
+                self.view_dirty = true;
+                return;
+            }
+        }
         self.tree_expansion.queue_toggle(occ);
         self.view_dirty = true;
     }
@@ -477,6 +594,7 @@ impl GridEngine {
     /// Expands all nodes in the active scope without clobbering base intent while filtering.
     pub fn expand_all(&mut self) {
         self.tree_expansion.expand_all();
+        self.expansion_policy_dirty = true;
         self.view_dirty = true;
     }
 
@@ -494,6 +612,7 @@ impl GridEngine {
             })
             .unwrap_or_default();
         self.tree_expansion.collapse_all(&ancestors);
+        self.expansion_policy_dirty = true;
         self.view_dirty = true;
     }
 
@@ -697,6 +816,7 @@ impl GridEngine {
         self.interaction
             .bind_source(source.source_id(), source.version_scope());
         self.tree_expansion = candidate_expansion;
+        self.expansion_policy_dirty = false;
         self.frame_id = next_frame_id;
         self.view_dirty = false;
 

@@ -28,7 +28,10 @@ pub use crate::protocol::{
 enum SourceBinding {
     Standalone,
     UnboundEngine,
-    Bound(SourceId),
+    Bound {
+        source: SourceId,
+        version_scope: Option<VersionScope>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +42,6 @@ pub struct InteractionState {
     pub in_flight: InFlightWriteTable,
     history_owner: HistoryOwner,
     source_binding: SourceBinding,
-    source_version_scope: Option<VersionScope>,
     explicit_version_scope: Option<VersionScope>,
     pending_nav_focus: bool,
     undo: Option<UndoStack>,
@@ -86,7 +88,6 @@ impl InteractionState {
             in_flight: InFlightWriteTable::default(),
             history_owner,
             source_binding,
-            source_version_scope: None,
             explicit_version_scope: None,
             pending_nav_focus: false,
             undo: match history_owner {
@@ -106,8 +107,23 @@ impl InteractionState {
         self.history_owner
     }
 
+    const fn bound_version_scope(&self) -> Option<VersionScope> {
+        match self.source_binding {
+            SourceBinding::Bound { version_scope, .. } => version_scope,
+            SourceBinding::Standalone | SourceBinding::UnboundEngine => None,
+        }
+    }
+
+    const fn allows_source(&self, source: SourceId) -> bool {
+        match self.source_binding {
+            SourceBinding::Standalone => true,
+            SourceBinding::UnboundEngine => false,
+            SourceBinding::Bound { source: bound, .. } => bound.0 == source.0,
+        }
+    }
+
     pub const fn version_scope(&self) -> Option<VersionScope> {
-        match self.source_version_scope {
+        match self.bound_version_scope() {
             Some(scope) => Some(scope),
             None => self.explicit_version_scope,
         }
@@ -127,7 +143,7 @@ impl InteractionState {
     pub const fn effective_version_scope(&self) -> VersionScope {
         match self.history_owner {
             HistoryOwner::Grid(budget) => budget.version_scope,
-            HistoryOwner::Host | HistoryOwner::Disabled => match self.source_version_scope {
+            HistoryOwner::Host | HistoryOwner::Disabled => match self.bound_version_scope() {
                 Some(scope) => scope,
                 None => match self.explicit_version_scope {
                     Some(scope) => scope,
@@ -138,8 +154,10 @@ impl InteractionState {
     }
 
     pub(crate) fn bind_source(&mut self, source: SourceId, version_scope: Option<VersionScope>) {
-        self.source_binding = SourceBinding::Bound(source);
-        self.source_version_scope = version_scope;
+        self.source_binding = SourceBinding::Bound {
+            source,
+            version_scope,
+        };
     }
 
     pub(crate) const fn next_resize_id(&self) -> u64 {
@@ -148,6 +166,10 @@ impl InteractionState {
 
     pub(crate) const fn has_pending_nav_focus(&self) -> bool {
         self.pending_nav_focus
+    }
+
+    pub(crate) fn clear_pending_nav_focus(&mut self) {
+        self.pending_nav_focus = false;
     }
 
     pub fn undo(&self) -> Option<&UndoStack> {
@@ -171,7 +193,7 @@ impl InteractionState {
         if self.edit.is_some() || !self.in_flight.is_empty() {
             return Err(GridError::InvalidInput);
         }
-        if let (HistoryOwner::Grid(budget), Some(src_scope)) = (owner, self.source_version_scope)
+        if let (HistoryOwner::Grid(budget), Some(src_scope)) = (owner, self.bound_version_scope())
             && budget.version_scope != src_scope
         {
             return Err(GridError::InvalidInput);
@@ -203,12 +225,8 @@ impl InteractionState {
         }
         let scope = self.effective_version_scope();
         let batch = ValidatedPatchBatch::try_new_for_scope(patches, scope)?;
-        match self.source_binding {
-            SourceBinding::UnboundEngine => return Err(GridError::InvalidInput),
-            SourceBinding::Bound(bound) if bound != batch.source() => {
-                return Err(GridError::InvalidInput);
-            }
-            SourceBinding::Standalone | SourceBinding::Bound(_) => {}
+        if !self.allows_source(batch.source()) {
+            return Err(GridError::InvalidInput);
         }
         let Some((tx_id, next_id)) = self.available_tx_id() else {
             return Err(GridError::IdExhausted);
@@ -237,6 +255,9 @@ impl InteractionState {
         target: WriteTarget,
         original: OwnedValue,
     ) -> bool {
+        if !self.allows_source(target.source) {
+            return false;
+        }
         let Some(edit) = &mut self.edit else {
             return false;
         };
@@ -289,7 +310,9 @@ impl InteractionState {
         self.edit = None;
         self.in_flight = InFlightWriteTable::default();
         self.last_history_conflict = None;
-        self.source_version_scope = None;
+        if matches!(self.source_binding, SourceBinding::Bound { .. }) {
+            self.source_binding = SourceBinding::UnboundEngine;
+        }
         self.pending_nav_focus = false;
         if let Some(undo) = &mut self.undo {
             undo.clear();
@@ -451,7 +474,6 @@ impl InteractionState {
                     .into(),
                 )?;
                 self.next_resize_id = next_resize_id;
-                self.pending_nav_focus = false;
                 self.gesture = GestureFsm::ResizingCol {
                     gesture_id,
                     pointer,
@@ -505,7 +527,7 @@ impl InteractionState {
                 editable,
                 ..
             } => {
-                if preview_order_diverged {
+                if preview_order_diverged || !self.allows_source(ctx.token.source) {
                     return Ok(DirtyFlags::NONE);
                 }
                 let Some((row, col)) = ctx.cell_position() else {
@@ -620,7 +642,9 @@ impl InteractionState {
                     .into(),
                 )
             }
-            KeyCode::SelectAll if !preview_order_diverged => {
+            KeyCode::SelectAll
+                if !preview_order_diverged && self.allows_source(step.ctx.token.source) =>
+            {
                 let dirty = step.commit(&mut self.selection, DirtyFlags::SELECTION, [].into())?;
                 self.selection
                     .select_all_matching(step.ctx.token.source, step.ctx.token.view_epoch);
@@ -691,6 +715,9 @@ impl InteractionState {
                 [Effect::ToggleExpand { occurrence }].into(),
             ),
             FocusTarget::Row(key) | FocusTarget::Cell { key, .. } if key.is_writable() => {
+                if !self.allows_source(step.ctx.token.source) {
+                    return Ok(DirtyFlags::NONE);
+                }
                 let HitHint::BodyCell {
                     key: hit_key, row, ..
                 } = step.ctx.hit
@@ -709,6 +736,9 @@ impl InteractionState {
                 Ok(dirty)
             }
             FocusTarget::None if self.pending_nav_focus => {
+                if !self.allows_source(step.ctx.token.source) {
+                    return Ok(DirtyFlags::NONE);
+                }
                 let HitHint::BodyCell {
                     key, row, col_id, ..
                 } = step.ctx.hit
@@ -797,6 +827,9 @@ impl InteractionState {
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let ctx = step.ctx;
+        if !self.allows_source(ctx.token.source) {
+            return Ok(DirtyFlags::NONE);
+        }
         let Some((row, col)) = self.lead_cell(ctx).or_else(|| ctx.cell_position()) else {
             return Ok(DirtyFlags::NONE);
         };
@@ -864,7 +897,10 @@ impl InteractionState {
         else {
             return Ok(DirtyFlags::NONE);
         };
-        if self.edit.is_some() || self.gesture != GestureFsm::Idle {
+        if !self.allows_source(ctx.token.source)
+            || self.edit.is_some()
+            || self.gesture != GestureFsm::Idle
+        {
             return Ok(DirtyFlags::NONE);
         }
         let session_id = EditSessionId(self.next_session_id);
@@ -935,12 +971,14 @@ impl InteractionState {
         &mut self,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
+        let allows_source = self.allows_source(step.ctx.token.source);
         let (Some(edit), Some(next_id)) = (&mut self.edit, self.next_req_id.checked_add(1)) else {
             return Ok(DirtyFlags::NONE);
         };
         let blocked_by_in_flight = self.in_flight.history_write_pending()
             || (matches!(self.history_owner, HistoryOwner::Grid(_)) && !self.in_flight.is_empty());
-        if !edit.is_initialized()
+        if !allows_source
+            || !edit.is_initialized()
             || edit.phase != (EditPhase::Draft { composing: false })
             || edit.target.source != step.ctx.token.source
             || blocked_by_in_flight
@@ -972,6 +1010,9 @@ impl InteractionState {
         valid: bool,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
+        if !self.allows_source(step.ctx.token.source) {
+            return Ok(DirtyFlags::NONE);
+        }
         let tx = self.available_tx_id();
         let version_scope = self.effective_version_scope();
         let blocked_by_in_flight = self.in_flight.history_write_pending()
@@ -1044,7 +1085,10 @@ impl InteractionState {
             ),
             HistoryOwner::Disabled => Ok(DirtyFlags::NONE),
             HistoryOwner::Grid(budget) => {
-                if !step.ctx.can_write_history || !self.in_flight.is_empty() {
+                if !self.allows_source(step.ctx.token.source)
+                    || !step.ctx.can_write_history
+                    || !self.in_flight.is_empty()
+                {
                     return Ok(DirtyFlags::NONE);
                 }
                 let (Some(stack), Some((tx_id, next_id))) = (&self.undo, self.available_tx_id())
@@ -1103,16 +1147,11 @@ impl InteractionState {
         let Some(write) = self.in_flight.get(tx_id) else {
             return Ok(DirtyFlags::NONE);
         };
-        let write_source = write.patches.first().map(|p| p.target.source);
-        if write_source != Some(step.ctx.token.source) {
+        let Some(write_source) = write.patches.first().map(|p| p.target.source) else {
             return Ok(DirtyFlags::NONE);
-        }
-        match self.source_binding {
-            SourceBinding::UnboundEngine => return Ok(DirtyFlags::NONE),
-            SourceBinding::Bound(bound) if Some(bound) != write_source => {
-                return Ok(DirtyFlags::NONE);
-            }
-            SourceBinding::Standalone | SourceBinding::Bound(_) => {}
+        };
+        if write_source != step.ctx.token.source || !self.allows_source(write_source) {
+            return Ok(DirtyFlags::NONE);
         }
         // Single verification gate: rejects spoofed/misrouted receipts BEFORE mutating state.
         let Some(verified) = write.verify_outcome(&outcome) else {

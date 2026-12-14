@@ -362,6 +362,9 @@ impl ColumnLayoutState {
             .as_ref()
             .map_or(current_scroll_x, |existing| existing.saved_scroll_x);
         let order_diverged = display_order_changed(&self.committed_solved, &solved);
+        if let Some(id) = gesture_id.filter(|&id| id != 0) {
+            self.min_valid_resize_gesture_id = self.min_valid_resize_gesture_id.max(id);
+        }
         self.preview = Some(ResizePreviewState {
             gesture_id: gesture_id.filter(|&id| id != 0),
             col_id,
@@ -380,14 +383,20 @@ impl ColumnLayoutState {
         self.preview.take().map(|p| p.saved_scroll_x)
     }
 
-    /// Cancels an active resize preview only when it targets `col_id` and matches `gesture_id`.
+    /// Cancels an active resize preview only when it targets `col_id` and matches `gesture_id`,
+    /// advancing the monotonic anti-ABA watermark so delayed same-source previews/commits for
+    /// this cancelled gesture can never resurrect it.
     pub(crate) fn cancel_preview_for(
         &mut self,
         col_id: ColId,
         gesture_id: Option<u64>,
     ) -> Option<SubPx> {
-        if gesture_id.is_some_and(|id| id != 0 && id < self.min_valid_resize_gesture_id) {
-            return None;
+        if let Some(id) = gesture_id.filter(|&id| id != 0) {
+            if id < self.min_valid_resize_gesture_id {
+                return None;
+            }
+            self.min_valid_resize_gesture_id =
+                self.min_valid_resize_gesture_id.max(id.saturating_add(1));
         }
         let matches = self.preview.as_ref().is_some_and(|p| {
             p.col_id == col_id
@@ -433,6 +442,11 @@ impl ColumnLayoutState {
             .col_index_by_id(col_id)
             .map(|idx| self.committed_solved.cols[idx].width_subpx);
         if !self.manual_widths.contains_key(&col_id) && committed_width == Some(clamped) {
+            if gesture_id != 0 {
+                self.min_valid_resize_gesture_id = self
+                    .min_valid_resize_gesture_id
+                    .max(gesture_id.saturating_add(1));
+            }
             let restored_scroll_x = self.cancel_preview();
             return Ok(Some(LayoutMutation {
                 order_changed: false,
@@ -440,11 +454,19 @@ impl ColumnLayoutState {
                 restored_scroll_x,
             }));
         }
-        self.commit_width(col_id, clamped, viewport_width_subpx)
-            .map(Some)
+        let mutation = self.commit_width(col_id, clamped, viewport_width_subpx)?;
+        if gesture_id != 0 {
+            self.min_valid_resize_gesture_id = self
+                .min_valid_resize_gesture_id
+                .max(gesture_id.saturating_add(1));
+        }
+        Ok(Some(mutation))
     }
 
     /// Commits a manual width override transactionally and clears any live preview.
+    ///
+    /// If committing an unrelated column implicitly cancels another column's live preview,
+    /// returns the preview's `saved_scroll_x` so horizontal scroll position is preserved.
     pub(crate) fn commit_width(
         &mut self,
         col_id: ColId,
@@ -467,8 +489,9 @@ impl ColumnLayoutState {
             self.min_center_subpx,
             &overrides,
         )?;
+        let restore_preview_scroll = self.preview.as_ref().is_some_and(|p| p.col_id != col_id);
         self.manual_widths = next_manual;
-        Ok(self.apply_committed(solved, compiled, false))
+        Ok(self.apply_committed(solved, compiled, restore_preview_scroll))
     }
 
     /// Clears a manual width override for `col_id` transactionally without disturbing unrelated previews,

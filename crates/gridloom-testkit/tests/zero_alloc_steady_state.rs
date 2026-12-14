@@ -11,10 +11,10 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gridloom_core::{
-    CapacityError, CapacityKind, CellRange, ColId, Count, DataSource, DisplayKey, EffectQueue,
-    FieldId, FocusTarget, FrameBuffers, FrameRequirements, GridEngine, GridError, HitTarget,
-    OccurrenceId, PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities,
-    SourceId, SubPx, ViewRank, Viewport,
+    CapacityError, CapacityKind, ColId, Count, DataSource, DisplayKey, EffectQueue, FieldId,
+    FocusTarget, FrameBuffers, FrameRequirements, GridEngine, GridError, HitTarget, OccurrenceId,
+    PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities, SourceId,
+    SubPx, ViewRank, Viewport,
 };
 use gridloom_testkit::oracle::{DPI_SCALES, assert_watertight_snapshot};
 use gridloom_testkit::{sample_header_groups, standard_pinned_columns};
@@ -134,37 +134,19 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
         .unwrap();
     let mut effects = EffectQueue::new(32);
     // Set focus on RowId(500) BEFORE prepare so IdentityFlat caches its resident rank (P1-15)!
-    engine.interaction_mut().selection.focus = FocusTarget::Cell {
+    engine.set_focus(FocusTarget::Cell {
         key: DisplayKey::Data(OccurrenceId(500)),
         col: ColId(2),
-    };
+    });
     engine.prepare(&MillionRowSource, &mut effects).unwrap();
     assert_eq!(engine.row_axis().len(), 1_000_000);
     assert_eq!(engine.row_axis().logical_index_bytes(), 0);
 
     // 3. Configure TWO simultaneously visible cross-pane selections (P2-15) with ZERO manual headroom!
-    let view_epoch = engine.epochs().view_epoch;
-    let col_epoch = engine.col_order_epoch();
-    engine
-        .interaction_mut()
-        .selection
-        .ranges
-        .begin(view_epoch, col_epoch, 2, 0, false);
-    engine
-        .interaction_mut()
-        .selection
-        .ranges
-        .extend(view_epoch, col_epoch, 6, 199);
-    engine
-        .interaction_mut()
-        .selection
-        .ranges
-        .begin(view_epoch, col_epoch, 10, 0, true);
-    engine
-        .interaction_mut()
-        .selection
-        .ranges
-        .extend(view_epoch, col_epoch, 14, 199);
+    assert!(engine.begin_selection_range(2, 0, false));
+    assert!(engine.extend_selection_range(6, 199));
+    assert!(engine.begin_selection_range(10, 0, true));
+    assert!(engine.extend_selection_range(14, 199));
 
     let mut viewport = Viewport {
         width_subpx: 1280 * SUBPX_PER_PX,
@@ -350,12 +332,8 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
     );
 
     // Extra check: ensure an extra additive range also stays 0-alloc when buffer covers its exact req.
-    engine
-        .interaction_mut()
-        .selection
-        .ranges
-        .stack
-        .push(CellRange::from_corners(0, 0, 1, 2));
+    assert!(engine.begin_selection_range(0, 0, true));
+    assert!(engine.extend_selection_range(1, 2));
     viewport.scroll_y = SubPx::ZERO;
     engine.set_viewport(viewport).unwrap();
     buffers.ensure_capacity(engine.frame_requirements().unwrap());

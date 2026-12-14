@@ -486,6 +486,28 @@ impl RowMeasurementStore {
         self.override_height.contains_key(&occurrence)
     }
 
+    pub(crate) fn override_height_for_source(
+        &self,
+        source: SourceId,
+        occurrence: OccurrenceId,
+    ) -> Option<u32> {
+        self.override_height
+            .get(&occurrence)
+            .filter(|e| e.source.is_none_or(|s| s == source))
+            .map(|e| e.height_subpx)
+    }
+
+    pub(crate) fn measured_height_for_source(
+        &self,
+        source: SourceId,
+        occurrence: OccurrenceId,
+    ) -> Option<u32> {
+        self.measured
+            .get(&occurrence)
+            .filter(|slot| slot.key.source == source)
+            .and_then(|slot| slot.value.map(|m| m.height_subpx))
+    }
+
     pub fn set_override(
         &mut self,
         occurrence: OccurrenceId,

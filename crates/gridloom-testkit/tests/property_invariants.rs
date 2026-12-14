@@ -504,7 +504,6 @@ proptest! {
             };
             effects.clear();
             let tx_id = engine
-                .interaction_mut()
                 .submit_paste_write(vec![patch], true, &mut effects)
                 .unwrap();
             let patches = engine.interaction().in_flight.get(tx_id).unwrap().patches.clone();
@@ -601,7 +600,6 @@ proptest! {
         };
         effects.clear();
         let tx_after = engine
-            .interaction_mut()
             .submit_paste_write(vec![after_ext], true, &mut effects)
             .unwrap();
         let patches = engine.interaction().in_flight.get(tx_after).unwrap().patches.clone();

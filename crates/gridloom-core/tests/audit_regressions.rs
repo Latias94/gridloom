@@ -605,12 +605,7 @@ fn second_pass_audit_engine_invariants() {
     assert!(fresh.page_tracker().is_empty());
 
     // Same-count reorder advances view_epoch & clears stale visual selection.
-    let col_epoch = fresh.col_order_epoch();
-    fresh
-        .interaction_mut()
-        .selection
-        .ranges
-        .begin(ve, col_epoch, 1, 0, false);
+    assert!(fresh.begin_selection_range(1, 0, false));
     assert!(fresh.interaction().selection.ranges.current.is_some());
     src.rev = 3;
     src.order_rev = Some(2);
@@ -624,13 +619,7 @@ fn second_pass_audit_engine_invariants() {
 
     // Resize preview causing pin demotion preserves visual selection on cancel,
     // and scoped cancel / invalid clear_column_width never disturb another active preview.
-    let ve2 = fresh.epochs().view_epoch;
-    let ce2 = fresh.col_order_epoch();
-    fresh
-        .interaction_mut()
-        .selection
-        .ranges
-        .begin(ve2, ce2, 0, 0, false);
+    assert!(fresh.begin_selection_range(0, 0, false));
     let col1_width = |e: &GridEngine| {
         e.solved_columns()
             .cols
@@ -840,12 +829,17 @@ fn final_convergence_invariants() {
         }))
         .unwrap();
 
-    // P1-A: Unbound GridEngine rejects interaction_mut().submit_paste_write before first prepare().
+    // P1-A: Unbound GridEngine rejects submit_paste_write before first prepare(),
+    // and even a cloned InteractionState from an unbound engine refuses writes.
     let mut unbound = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX)
         .unwrap()
         .with_history_owner(HistoryOwner::Grid(HistoryBudget::default()));
     assert_eq!(
-        unbound.interaction_mut().submit_paste_write(
+        unbound.submit_paste_write(vec![patch(1, 0, 1, 2, 1)], true, &mut effects),
+        Err(GridError::InvalidInput)
+    );
+    assert_eq!(
+        unbound.interaction().clone().submit_paste_write(
             vec![patch(1, 0, 1, 2, 1)],
             true,
             &mut effects
@@ -857,9 +851,7 @@ fn final_convergence_invariants() {
     // and cannot downgrade an authoritative Row-scoped source.
     let mut scope_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
     scope_eng.prepare(&unspec_src, &mut effects).unwrap();
-    scope_eng
-        .interaction_mut()
-        .set_version_scope(Some(VersionScope::Row));
+    scope_eng.set_version_scope(Some(VersionScope::Row));
     assert_eq!(
         scope_eng.interaction().effective_version_scope(),
         VersionScope::Row
@@ -870,9 +862,7 @@ fn final_convergence_invariants() {
         scope_eng.interaction().effective_version_scope(),
         VersionScope::Row
     );
-    scope_eng
-        .interaction_mut()
-        .set_version_scope(Some(VersionScope::Field));
+    scope_eng.set_version_scope(Some(VersionScope::Field));
     scope_eng.prepare(&row_src, &mut effects).unwrap();
     assert_eq!(
         scope_eng.interaction().effective_version_scope(),

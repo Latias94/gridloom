@@ -5,7 +5,7 @@
 //! across sources, and all row-height mutations share one transactional reconciliation pipeline.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use crate::axis::{
@@ -64,19 +64,42 @@ pub(crate) enum RowHeightOp {
 /// Pre-binding state before the first [`DataSource`] is prepared.
 ///
 /// Partitions source-scoped overrides and measurement keys by [`SourceId`] so pre-bind
-/// registrations for two different sources can never overwrite each other.
+/// registrations for two different sources can never overwrite each other, while maintaining
+/// exact precedence (`source override > generic override > source measurement > default`)
+/// and per-source clearing of generic overrides.
 #[derive(Debug)]
 pub(crate) struct UnboundDatasetState {
     default_row_height_subpx: u32,
     empty_axis: RowAxis,
     pending_default_overrides: BTreeMap<OccurrenceId, u32>,
+    cleared_default_overrides_by_source: BTreeMap<SourceId, BTreeSet<OccurrenceId>>,
     pending_by_source: BTreeMap<SourceId, RowMeasurementStore>,
     page_tracker: PageRequestTracker,
 }
 
 impl UnboundDatasetState {
+    fn effective_default_override(
+        &self,
+        source: SourceId,
+        occurrence: OccurrenceId,
+    ) -> Option<u32> {
+        if self
+            .cleared_default_overrides_by_source
+            .get(&source)
+            .is_some_and(|cleared| cleared.contains(&occurrence))
+        {
+            return None;
+        }
+        self.pending_default_overrides.get(&occurrence).copied()
+    }
+
     fn has_resolved_heights_for(&self, source: SourceId) -> bool {
-        !self.pending_default_overrides.is_empty()
+        let cleared = self.cleared_default_overrides_by_source.get(&source);
+        let has_default_override = self
+            .pending_default_overrides
+            .keys()
+            .any(|occ| !cleared.is_some_and(|set| set.contains(occ)));
+        has_default_override
             || self
                 .pending_by_source
                 .get(&source)
@@ -84,16 +107,20 @@ impl UnboundDatasetState {
     }
 
     fn latest_height_for_source(&self, source: SourceId, occurrence: OccurrenceId) -> u32 {
-        if let Some(store) = self.pending_by_source.get(&source) {
-            let scoped = store.latest_height_for_source(source, occurrence);
-            if scoped != self.default_row_height_subpx || store.has_override_for(occurrence) {
-                return scoped;
-            }
+        if let Some(store) = self.pending_by_source.get(&source)
+            && let Some(h) = store.override_height_for_source(source, occurrence)
+        {
+            return h;
         }
-        self.pending_default_overrides
-            .get(&occurrence)
-            .copied()
-            .unwrap_or(self.default_row_height_subpx)
+        if let Some(h) = self.effective_default_override(source, occurrence) {
+            return h;
+        }
+        if let Some(store) = self.pending_by_source.get(&source)
+            && let Some(h) = store.measured_height_for_source(source, occurrence)
+        {
+            return h;
+        }
+        self.default_row_height_subpx
     }
 
     fn into_measurements_for(
@@ -101,11 +128,14 @@ impl UnboundDatasetState {
         source: SourceId,
     ) -> (RowMeasurementStore, PageRequestTracker) {
         let default_h = self.default_row_height_subpx;
+        let cleared = self.cleared_default_overrides_by_source.remove(&source);
         let mut store = self.pending_by_source.remove(&source).unwrap_or_else(|| {
             RowMeasurementStore::new(default_h).expect("validated default row height")
         });
         for (occ, height) in self.pending_default_overrides {
-            if !store.has_override_for(occ) {
+            if !cleared.as_ref().is_some_and(|set| set.contains(&occ))
+                && !store.has_override_for(occ)
+            {
                 let _ = store.set_override(occ, height);
             }
         }
@@ -360,10 +390,13 @@ pub(crate) enum BoundDataset {
 impl BoundDataset {
     pub(crate) fn new(default_row_height_subpx: u32) -> Result<Self, GridError> {
         let empty_axis = RowAxis::fixed(0, default_row_height_subpx)?;
+        // Validate chunked row-height ceiling up front so subsequent store creation is infallible.
+        let _ = RowMeasurementStore::new(default_row_height_subpx)?;
         Ok(Self::Unbound(UnboundDatasetState {
             default_row_height_subpx,
             empty_axis,
             pending_default_overrides: BTreeMap::new(),
+            cleared_default_overrides_by_source: BTreeMap::new(),
             pending_by_source: BTreeMap::new(),
             page_tracker: PageRequestTracker::new(DEFAULT_PAGE_IN_FLIGHT),
         }))
@@ -543,27 +576,49 @@ impl BoundDataset {
                 } => {
                     RowMeasurementStore::preview_set_override(height_subpx)?;
                     if let Some(src) = source {
+                        let src_id = src.source_id();
                         let default_h = u.default_row_height_subpx;
-                        let store =
-                            u.pending_by_source
-                                .entry(src.source_id())
-                                .or_insert_with(|| {
-                                    RowMeasurementStore::new(default_h)
-                                        .expect("validated default row height")
-                                });
-                        store.set_override_for_source(src.source_id(), occurrence, height_subpx)?;
+                        let store = u.pending_by_source.entry(src_id).or_insert_with(|| {
+                            RowMeasurementStore::new(default_h)
+                                .expect("validated default row height")
+                        });
+                        store.set_override_for_source(src_id, occurrence, height_subpx)?;
+                        if let Some(cleared) =
+                            u.cleared_default_overrides_by_source.get_mut(&src_id)
+                        {
+                            cleared.remove(&occurrence);
+                        }
                     } else {
                         u.pending_default_overrides.insert(occurrence, height_subpx);
+                        for cleared in u.cleared_default_overrides_by_source.values_mut() {
+                            cleared.remove(&occurrence);
+                        }
+                        for store in u.pending_by_source.values_mut() {
+                            store.clear_override(occurrence);
+                        }
                     }
                     Ok(true)
                 }
                 RowHeightOp::ClearOverride { occurrence } => {
                     if let Some(src) = source {
-                        if let Some(store) = u.pending_by_source.get_mut(&src.source_id()) {
-                            store.clear_override_for_source(src.source_id(), occurrence);
+                        let src_id = src.source_id();
+                        if let Some(store) = u.pending_by_source.get_mut(&src_id) {
+                            store.clear_override_for_source(src_id, occurrence);
+                        }
+                        if u.pending_default_overrides.contains_key(&occurrence) {
+                            u.cleared_default_overrides_by_source
+                                .entry(src_id)
+                                .or_default()
+                                .insert(occurrence);
                         }
                     } else {
                         u.pending_default_overrides.remove(&occurrence);
+                        for cleared in u.cleared_default_overrides_by_source.values_mut() {
+                            cleared.remove(&occurrence);
+                        }
+                        for store in u.pending_by_source.values_mut() {
+                            store.clear_override(occurrence);
+                        }
                     }
                     Ok(true)
                 }
@@ -855,6 +910,7 @@ impl BoundDataset {
                             default_row_height_subpx: default_h,
                             empty_axis: placeholder,
                             pending_default_overrides: BTreeMap::new(),
+                            cleared_default_overrides_by_source: BTreeMap::new(),
                             pending_by_source: BTreeMap::new(),
                             page_tracker: PageRequestTracker::new(DEFAULT_PAGE_IN_FLIGHT),
                         }),

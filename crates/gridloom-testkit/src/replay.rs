@@ -451,9 +451,7 @@ impl<B: ReplayBackend> SimHost<B> {
                             .value()
                             .map_or(OwnedValue::Null, CellValue::to_owned_value);
                         assert!(
-                            self.engine
-                                .interaction_mut()
-                                .initialize_edit(session_id, target, original),
+                            self.engine.initialize_edit(session_id, target, original),
                             "initialize_edit must succeed for newly opened overlay"
                         );
                     }
