@@ -7,14 +7,15 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::axis::{AnchorMode, RowAxis};
-use crate::clipboard::{ClipboardSink, TsvDialect, encode_csv_row, encode_tsv_row};
+use crate::clipboard::{
+    ClipboardSink, TsvDialect, encode_csv_row, encode_tsv_row, export_view_range,
+    plan_view_paste_patches,
+};
 use crate::column::{
     ColumnDef, ColumnFlags, ColumnGroup, CompiledHeaders, HeaderKind, SolvedColumns,
 };
 use crate::dataset::{BoundDataset, CommitContext, PrepareContext, RowHeightOp};
-use crate::edit::{
-    CellPatch, DuplicateTargetPolicy, HistoryOwner, VersionScope, dedup_batch_patches,
-};
+use crate::edit::{CellPatch, DuplicateTargetPolicy, HistoryOwner, VersionScope};
 use crate::error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
@@ -35,7 +36,7 @@ use crate::layout_state::{
 use crate::pipeline::{PreparedView, ViewEpochs};
 use crate::plan::{FilterExpr, PageRequestTracker, ParentMatchPolicy, QuerySpec, SortSpec};
 use crate::selection::{CellRange, FocusTarget};
-use crate::source::{CellValue, DataSource, OwnedValue, Read};
+use crate::source::{DataSource, OwnedValue, Read};
 use crate::tree::{ExpandDepth, TreeExpansionState};
 use crate::units::{PinZone, SUBPX_PER_PX, SubPx};
 
@@ -129,11 +130,14 @@ impl GridEngine {
         Ok(self)
     }
 
-    /// Sets the configured default tree expansion depth (also restored on source switches).
+    /// Sets the configured default tree expansion depth (also restored on source switches)
+    /// while preserving any already-configured active filter scope.
     #[must_use]
     pub fn with_tree_expand_depth(mut self, depth: ExpandDepth) -> Self {
         self.configured_expand_depth = depth;
         self.tree_expansion = TreeExpansionState::new(depth);
+        self.tree_expansion
+            .sync_filter(self.query.filter.as_ref().map(|(id, _)| *id));
         self.expansion_policy_dirty = true;
         self.view_dirty = true;
         self
@@ -221,9 +225,29 @@ impl GridEngine {
     }
 
     /// Sets logical focus directly without bypassing engine interaction invariants.
+    ///
+    /// For materialized/tree views, synchronously refreshes the offscreen resident pin cache.
+    /// On an already-prepared `IdentityFlat` view where the target row is offscreen, call
+    /// [`Self::set_focus_with_source`] (or call [`Self::prepare`] afterward) so the offscreen
+    /// resident rank is resolved against `DataSource::locate_row`.
     pub fn set_focus(&mut self, focus: FocusTarget) {
         self.interaction.selection.focus = focus;
         self.interaction.clear_pending_nav_focus();
+        let _ = self.dataset.sync_focus_resident(None, focus);
+    }
+
+    /// Sets logical focus under a validated read lease so offscreen `IdentityFlat` targets are
+    /// pinned immediately in [`Self::frame_requirements`] and [`Self::project_into`] without
+    /// requiring a redundant [`Self::prepare`].
+    pub fn set_focus_with_source(
+        &mut self,
+        source: &dyn DataSource,
+        focus: FocusTarget,
+    ) -> Result<(), PlanError> {
+        self.dataset.sync_focus_resident(Some(source), focus)?;
+        self.interaction.selection.focus = focus;
+        self.interaction.clear_pending_nav_focus();
+        Ok(())
     }
 
     /// Toggles row-identity selection for `row` against the currently bound source.
@@ -239,7 +263,12 @@ impl GridEngine {
         true
     }
 
-    /// Starts a visual cell range selection bound to the authoritative view & column-order epochs.
+    /// Starts a visual cell range selection synchronously against the engine's **current**
+    /// committed layout and authoritative view & column-order epochs.
+    ///
+    /// For UI-sourced or deferred visual coordinates, use [`Self::begin_selection_range_with_token`]
+    /// or [`Self::reduce`] with a token-stamped [`HitHint`] so stale preview/sort coordinates are
+    /// rejected per ADR-0001.
     ///
     /// Returns `false` if unbound, out of bounds, or while a live resize preview temporarily
     /// diverges from committed column display order.
@@ -264,7 +293,27 @@ impl GridEngine {
         true
     }
 
-    /// Extends the active visual cell range selection under the authoritative epochs.
+    /// Starts a visual cell range selection verified against its originating [`FrameToken`].
+    ///
+    /// Rejects stale tokens (such as coordinates captured during a now-cancelled resize preview,
+    /// before a sort/filter update, or from another engine/source), out-of-bounds coordinates, or
+    /// calls made while preview column order diverges.
+    pub fn begin_selection_range_with_token(
+        &mut self,
+        token: FrameToken,
+        row: u64,
+        col: u32,
+        additive: bool,
+    ) -> bool {
+        if token != self.current_token() {
+            return false;
+        }
+        self.begin_selection_range(row, col, additive)
+    }
+
+    /// Extends the active visual cell range selection synchronously against the current committed layout.
+    ///
+    /// For UI-sourced or deferred coordinates, use [`Self::extend_selection_range_with_token`].
     ///
     /// Returns `false` if unbound, out of bounds, or while preview display order diverges.
     pub fn extend_selection_range(&mut self, row: u64, col: u32) -> bool {
@@ -283,6 +332,21 @@ impl GridEngine {
             row,
             col,
         )
+    }
+
+    /// Extends the active visual cell range selection verified against its originating [`FrameToken`].
+    ///
+    /// Rejects stale tokens, out-of-bounds coordinates, or diverged preview column order.
+    pub fn extend_selection_range_with_token(
+        &mut self,
+        token: FrameToken,
+        row: u64,
+        col: u32,
+    ) -> bool {
+        if token != self.current_token() {
+            return false;
+        }
+        self.extend_selection_range(row, col)
     }
 
     /// Clears all visual ranges and identity row selections cleanly.
@@ -466,7 +530,8 @@ impl GridEngine {
 
     /// Cancels a live resize preview only if it belongs to `col_id`.
     pub fn cancel_column_width_preview_for(&mut self, col_id: ColId) -> Result<(), GridError> {
-        if let Some(saved_scroll_x) = self.layout.cancel_preview_for(col_id, None) {
+        let (_, restored) = self.layout.cancel_preview_for(col_id, None);
+        if let Some(saved_scroll_x) = restored {
             self.frame_id = self.frame_id.saturating_add(1);
             self.viewport.scroll_x = saved_scroll_x;
             self.clamp_scroll();
@@ -540,6 +605,9 @@ impl GridEngine {
 
     /// Replaces or clears the active filter expression and syncs reversible tree filter scope.
     pub fn set_filter(&mut self, filter: Option<(FilterId, FilterExpr)>) {
+        if self.query.filter == filter {
+            return;
+        }
         let filter_id = filter.as_ref().map(|(id, _)| *id);
         self.query.filter = filter;
         self.tree_expansion.sync_filter(filter_id);
@@ -565,21 +633,18 @@ impl GridEngine {
     pub fn toggle_expand(&mut self, occ: OccurrenceId) {
         if !self.expansion_policy_dirty
             && !self.tree_expansion.has_pending_toggle_in_active_scope(occ)
-        {
-            if let Some(cur) = self.tree_expansion.current_override(occ) {
-                self.tree_expansion.set_expanded(occ, !cur);
-                self.view_dirty = true;
-                return;
-            }
-            if let Some(node) = self
+            && let Some(node) = self
                 .dataset
                 .prepared()
                 .and_then(|p| p.tree_nodes().iter().find(|n| n.occurrence == occ))
-            {
-                self.tree_expansion.set_expanded(occ, !node.expanded);
-                self.view_dirty = true;
-                return;
-            }
+        {
+            let cur = self
+                .tree_expansion
+                .fresh_visible_override(occ)
+                .unwrap_or(node.expanded);
+            self.tree_expansion.set_expanded(occ, !cur);
+            self.view_dirty = true;
+            return;
         }
         self.tree_expansion.queue_toggle(occ);
         self.view_dirty = true;
@@ -815,6 +880,7 @@ impl GridEngine {
         }
         self.interaction
             .bind_source(source.source_id(), source.version_scope());
+        candidate_expansion.clear_visible_toggle_cache();
         self.tree_expansion = candidate_expansion;
         self.expansion_policy_dirty = false;
         self.frame_id = next_frame_id;
@@ -1223,6 +1289,7 @@ impl GridEngine {
                     self.viewport.scroll_x,
                     Some(gesture_id),
                 )? {
+                    self.interaction.advance_resize_id_past(gesture_id);
                     self.frame_id = self.frame_id.saturating_add(1);
                     self.clamp_scroll();
                 }
@@ -1238,17 +1305,35 @@ impl GridEngine {
                     width_subpx,
                     gesture_id,
                     self.viewport.width_subpx,
-                )? && mutation.layout_changed
-                {
-                    self.finish_layout_mutation(mutation);
+                )? {
+                    self.interaction.advance_resize_id_past(gesture_id);
+                    if mutation.layout_changed {
+                        self.finish_layout_mutation(mutation);
+                        if !mutation.order_changed {
+                            let active_w = match self.interaction.gesture {
+                                crate::gesture::GestureFsm::ResizingCol {
+                                    col: active_col, ..
+                                } if active_col != col => self.layout.committed_width(active_col),
+                                _ => None,
+                            };
+                            self.interaction.sync_resize_gesture_after_unrelated_commit(
+                                col,
+                                self.layout.layout_epoch(),
+                                active_w,
+                            );
+                        }
+                    }
                 }
                 Ok(true)
             }
             Effect::ColumnResizeCancel {
                 gesture_id, col, ..
             } => {
-                if let Some(saved_scroll_x) = self.layout.cancel_preview_for(col, Some(gesture_id))
-                {
+                let (accepted, restored) = self.layout.cancel_preview_for(col, Some(gesture_id));
+                if accepted {
+                    self.interaction.advance_resize_id_past(gesture_id);
+                }
+                if let Some(saved_scroll_x) = restored {
                     self.frame_id = self.frame_id.saturating_add(1);
                     self.viewport.scroll_x = saved_scroll_x;
                     self.clamp_scroll();
@@ -1267,13 +1352,27 @@ impl GridEngine {
         dialect: TsvDialect,
         sink: &mut dyn ClipboardSink,
     ) -> Result<(), GridError> {
-        self.export_range(source, range, sink, |cells, sink, is_last| {
-            encode_tsv_row(cells, dialect, sink)?;
-            if !is_last {
-                sink.write_str("\n").map_err(GridError::Capacity)?;
-            }
-            Ok(())
-        })
+        let Some(prepared) = self.dataset.prepared() else {
+            return Ok(());
+        };
+        prepared.validate_lease(source)?;
+        if self.layout.preview_order_diverged() {
+            return Err(GridError::InvalidInput);
+        }
+        export_view_range(
+            prepared,
+            self.layout.solved_columns(),
+            source,
+            range,
+            sink,
+            |cells, sink, is_last| {
+                encode_tsv_row(cells, dialect, sink)?;
+                if !is_last {
+                    sink.write_str("\n").map_err(GridError::Capacity)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Exports a visual [`CellRange`] as RFC-4180 CSV into a bounded [`ClipboardSink`] under a validated read lease.
@@ -1284,21 +1383,6 @@ impl GridEngine {
         crlf: bool,
         sink: &mut dyn ClipboardSink,
     ) -> Result<(), GridError> {
-        self.export_range(source, range, sink, |cells, sink, _| {
-            encode_csv_row(cells, crlf, sink)
-        })
-    }
-
-    fn export_range<F>(
-        &self,
-        source: &dyn DataSource,
-        range: CellRange,
-        sink: &mut dyn ClipboardSink,
-        mut write_row: F,
-    ) -> Result<(), GridError>
-    where
-        F: FnMut(&[CellValue<'_>], &mut dyn ClipboardSink, bool) -> Result<(), GridError>,
-    {
         let Some(prepared) = self.dataset.prepared() else {
             return Ok(());
         };
@@ -1306,35 +1390,14 @@ impl GridEngine {
         if self.layout.preview_order_diverged() {
             return Err(GridError::InvalidInput);
         }
-        if range.is_empty() {
-            return Ok(());
-        }
-        let solved = self.layout.solved_columns();
-        let col_end = (range.col_end as usize).min(solved.cols.len());
-        let col_start = (range.col_start as usize).min(col_end);
-        let row_end = range.row_end.min(prepared.row_count());
-        let row_start = range.row_start.min(row_end);
-        if col_start >= col_end || row_start >= row_end {
-            return Ok(());
-        }
-        let mut scratch: Vec<CellValue<'_>> = Vec::with_capacity(col_end - col_start);
-        for rank in row_start..row_end {
-            scratch.clear();
-            let Some(row_id) = prepared
-                .row_info(ViewRank(rank), Some(source))
-                .and_then(|info| info.row)
-            else {
-                return Err(GridError::IncompleteRead);
-            };
-            for col in &solved.cols[col_start..col_end] {
-                let Read::Value(cell) = source.cell(row_id, col.field) else {
-                    return Err(GridError::IncompleteRead);
-                };
-                scratch.push(cell);
-            }
-            write_row(&scratch, sink, rank + 1 == row_end)?;
-        }
-        Ok(())
+        export_view_range(
+            prepared,
+            self.layout.solved_columns(),
+            source,
+            range,
+            sink,
+            |cells, sink, _| encode_csv_row(cells, crlf, sink),
+        )
     }
 
     /// Plans deduplicated, anti-ABA OCC [`CellPatch`]es for pasting parsed clipboard cells
@@ -1354,66 +1417,15 @@ impl GridEngine {
         if self.layout.preview_order_diverged() {
             return Err(GridError::InvalidInput);
         }
-        let caps = source.capabilities();
-        if !caps.revisioned_write {
-            return Err(PlanError::UnsupportedAtomicBatchWrite.into());
-        }
-        let solved = self.layout.solved_columns();
-        let columns = self.layout.columns();
-        let mut patches = Vec::new();
-        for (dr, row_vals) in grid_cells.iter().enumerate() {
-            let Some(rank) = anchor_rank.0.checked_add(dr as u64) else {
-                break;
-            };
-            if rank >= prepared.row_count() {
-                break;
-            }
-            let Some(info) = prepared.row_info(ViewRank(rank), Some(source)) else {
-                return Err(GridError::IncompleteRead);
-            };
-            if !info.key.is_writable() {
-                continue;
-            }
-            let Some(row_id) = info.row else {
-                return Err(GridError::IncompleteRead);
-            };
-            for (dc, text) in row_vals.iter().enumerate() {
-                let Some(col_idx) = (anchor_display_col as usize).checked_add(dc) else {
-                    break;
-                };
-                let Some(solved_col) = solved.cols.get(col_idx) else {
-                    break;
-                };
-                let editable = columns
-                    .iter()
-                    .find(|c| c.id == solved_col.col_id)
-                    .is_some_and(|c| c.flags.contains(ColumnFlags::EDITABLE));
-                if !editable {
-                    continue;
-                }
-                let Read::Value(version) = source.field_version(row_id, solved_col.field) else {
-                    return Err(GridError::IncompleteRead);
-                };
-                let Read::Value(before_cell) = source.cell(row_id, solved_col.field) else {
-                    return Err(GridError::IncompleteRead);
-                };
-                patches.push(CellPatch {
-                    target: WriteTarget {
-                        source: source.source_id(),
-                        row: row_id,
-                        field: solved_col.field,
-                        expected_version: version,
-                    },
-                    before: before_cell.to_owned_value(),
-                    after: crate::source::OwnedValue::Text(text.clone()),
-                });
-            }
-        }
-        let deduped = dedup_batch_patches(patches, policy)?;
-        if deduped.len() > 1 && !caps.atomic_batch_write {
-            return Err(PlanError::UnsupportedAtomicBatchWrite.into());
-        }
-        Ok(deduped)
+        plan_view_paste_patches(
+            prepared,
+            self.layout.solved_columns(),
+            self.layout.columns(),
+            source,
+            (anchor_rank, anchor_display_col),
+            grid_cells,
+            policy,
+        )
     }
 
     /// Validates that `patches` belong to the currently bound dataset and submits them

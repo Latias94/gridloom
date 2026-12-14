@@ -1,7 +1,7 @@
 //! Capture-first pointer gesture FSM, drag auto-scrolling, and bounded atomic effect staging.
 
 use crate::error::CapacityError;
-use crate::id::{ColId, PointerId};
+use crate::id::{ColId, PointerId, SourceId};
 use crate::protocol::{CursorHint, DirtyFlags, Effect, EffectQueue, HitHint, ReduceContext};
 use crate::selection::SelectionModel;
 use crate::units::SUBPX_PER_PX;
@@ -97,6 +97,7 @@ pub enum GestureFsm {
         previewed: bool,
     },
     BoxSelecting {
+        source: SourceId,
         pointer: PointerId,
         view_epoch: u64,
         col_order_epoch: u64,
@@ -150,11 +151,13 @@ impl GestureFsm {
 
     pub(crate) fn can_extend_selection(
         selection: &SelectionModel,
+        source: SourceId,
         view_epoch: u64,
         col_order_epoch: u64,
         ctx: &ReduceContext,
     ) -> bool {
-        selection.ranges.anchor.is_some()
+        source == ctx.token.source
+            && selection.ranges.anchor.is_some()
             && selection.ranges.view_epoch == view_epoch
             && view_epoch == ctx.token.view_epoch
             && selection.ranges.col_order_epoch == col_order_epoch
@@ -185,6 +188,7 @@ impl GestureFsm {
         &mut self,
         x_subpx: i64,
         preview_order_diverged: bool,
+        source_allowed: bool,
         selection: &mut SelectionModel,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
@@ -228,13 +232,23 @@ impl GestureFsm {
                 Ok(dirty)
             }
             Self::BoxSelecting {
+                source,
                 view_epoch,
                 col_order_epoch,
                 auto_scroll_x_per_sec,
                 ..
             } => {
+                if !source_allowed || source != ctx.token.source {
+                    return Ok(DirtyFlags::NONE);
+                }
                 if preview_order_diverged
-                    || !Self::can_extend_selection(selection, view_epoch, col_order_epoch, ctx)
+                    || !Self::can_extend_selection(
+                        selection,
+                        source,
+                        view_epoch,
+                        col_order_epoch,
+                        ctx,
+                    )
                 {
                     return self.cancel_gesture(selection, step);
                 }
@@ -278,6 +292,7 @@ impl GestureFsm {
         &mut self,
         x_subpx: i64,
         preview_order_diverged: bool,
+        source_allowed: bool,
         selection: &mut SelectionModel,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
@@ -334,12 +349,22 @@ impl GestureFsm {
                 }
             }
             Self::BoxSelecting {
+                source,
                 view_epoch,
                 col_order_epoch,
                 ..
             } => {
+                if !source_allowed || source != ctx.token.source {
+                    return Ok(DirtyFlags::NONE);
+                }
                 if preview_order_diverged
-                    || !Self::can_extend_selection(selection, view_epoch, col_order_epoch, ctx)
+                    || !Self::can_extend_selection(
+                        selection,
+                        source,
+                        view_epoch,
+                        col_order_epoch,
+                        ctx,
+                    )
                 {
                     return self.cancel_gesture(selection, step);
                 }
@@ -364,10 +389,12 @@ impl GestureFsm {
         &mut self,
         dt_ms: u16,
         preview_order_diverged: bool,
+        source_allowed: bool,
         selection: &mut SelectionModel,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let Self::BoxSelecting {
+            source,
             view_epoch,
             col_order_epoch,
             last_x_subpx,
@@ -377,8 +404,11 @@ impl GestureFsm {
         else {
             return Ok(DirtyFlags::NONE);
         };
+        if !source_allowed || source != step.ctx.token.source {
+            return Ok(DirtyFlags::NONE);
+        }
         if preview_order_diverged
-            || !Self::can_extend_selection(selection, view_epoch, col_order_epoch, step.ctx)
+            || !Self::can_extend_selection(selection, source, view_epoch, col_order_epoch, step.ctx)
         {
             return self.cancel_gesture(selection, step);
         }

@@ -429,9 +429,13 @@ fn diverged_preview_blocks_all_selection_navigation_and_focus_hint_paths() {
         DirtyFlags::NONE
     );
 
-    // Cancel preview: order returns to [1, 2], original selection & focus_hit_hint recover cleanly!
+    // Cancel preview: order returns to [1, 2], stale preview token is rejected by *_with_token,
+    // while fresh token & original focus_hit_hint recover cleanly!
+    let stale_preview_token = snap_div.token;
     engine.cancel_column_width_preview().unwrap();
     assert_eq!(engine.solved_columns().cols[0].col_id, ColId(1));
+    assert!(!engine.begin_selection_range_with_token(stale_preview_token, 0, 0, false));
+    assert!(!engine.extend_selection_range_with_token(stale_preview_token, 0, 1));
     assert!(matches!(
         engine.focus_hit_hint(&src).unwrap(),
         HitHint::BodyCell {
@@ -439,7 +443,10 @@ fn diverged_preview_blocks_all_selection_navigation_and_focus_hint_paths() {
             ..
         }
     ));
-    assert!(engine.begin_selection_range(0, 0, false));
+    bufs.ensure_capacity(engine.frame_requirements().unwrap());
+    let fresh_token = engine.project_into(&mut bufs).unwrap().token;
+    assert!(engine.begin_selection_range_with_token(fresh_token, 0, 0, false));
+    assert!(engine.extend_selection_range_with_token(fresh_token, 0, 1));
 }
 
 #[test]
@@ -507,7 +514,8 @@ fn prebind_height_precedence_and_clear_symmetry() {
     eng_b.prepare(&src_b, &mut effects).unwrap();
     assert_eq!(eng_b.row_axis().height_at(0), Some(90 * SUBPX_PER_PX));
 
-    // Symmetry: source-specific override cleared by generic clear, or overwritten by later generic set.
+    // Symmetry: source-specific override cleared by generic clear; later generic set never erases
+    // an existing source-specific override (source override > generic override > measurement > default).
     let mut eng_sym_clear = GridEngine::new(editable_cols(), 24 * SUBPX_PER_PX).unwrap();
     eng_sym_clear
         .set_row_height_override_with_source(&src_a, occ1, 80 * SUBPX_PER_PX)
@@ -519,17 +527,36 @@ fn prebind_height_precedence_and_clear_symmetry() {
         Some(24 * SUBPX_PER_PX)
     );
 
-    let mut eng_sym_set = GridEngine::new(editable_cols(), 24 * SUBPX_PER_PX).unwrap();
-    eng_sym_set
+    let mut eng_sym_set_a = GridEngine::new(editable_cols(), 24 * SUBPX_PER_PX).unwrap();
+    eng_sym_set_a
         .set_row_height_override_with_source(&src_a, occ1, 80 * SUBPX_PER_PX)
         .unwrap();
-    eng_sym_set
+    eng_sym_set_a
         .set_row_height_override(occ1, 90 * SUBPX_PER_PX)
         .unwrap();
-    eng_sym_set.prepare(&src_a, &mut effects).unwrap();
-    assert_eq!(eng_sym_set.row_axis().height_at(0), Some(90 * SUBPX_PER_PX));
-    eng_sym_set.prepare(&src_a, &mut effects).unwrap();
-    assert_eq!(eng_sym_set.row_axis().height_at(0), Some(90 * SUBPX_PER_PX));
+    eng_sym_set_a.prepare(&src_a, &mut effects).unwrap();
+    assert_eq!(
+        eng_sym_set_a.row_axis().height_at(0),
+        Some(80 * SUBPX_PER_PX)
+    );
+    eng_sym_set_a.prepare(&src_a, &mut effects).unwrap();
+    assert_eq!(
+        eng_sym_set_a.row_axis().height_at(0),
+        Some(80 * SUBPX_PER_PX)
+    );
+
+    let mut eng_sym_set_b = GridEngine::new(editable_cols(), 24 * SUBPX_PER_PX).unwrap();
+    eng_sym_set_b
+        .set_row_height_override_with_source(&src_a, occ1, 80 * SUBPX_PER_PX)
+        .unwrap();
+    eng_sym_set_b
+        .set_row_height_override(occ1, 90 * SUBPX_PER_PX)
+        .unwrap();
+    eng_sym_set_b.prepare(&src_b, &mut effects).unwrap();
+    assert_eq!(
+        eng_sym_set_b.row_axis().height_at(0),
+        Some(90 * SUBPX_PER_PX)
+    );
 }
 
 struct MutableTree {
@@ -711,6 +738,8 @@ fn tree_base_toggles_survive_filter_churn_and_visible_toggle_is_remount_proof() 
     assert_eq!(p_before.depth, 1);
     assert!(!p_before.expanded);
 
+    // Repeated no-op set_filter(None) must NOT mark expansion_policy_dirty or break remount-proof toggle!
+    remount_eng.set_filter(None);
     // User clicks P to expand it.
     remount_eng.toggle_expand(occ_p);
     // Before next prepare(), P is remounted to root (depth 0).

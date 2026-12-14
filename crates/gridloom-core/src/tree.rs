@@ -345,6 +345,7 @@ pub struct TreeExpansionState {
     filter_collapse_all: bool,
     pending_base_toggles: BTreeSet<OccurrenceId>,
     pending_filter_toggles: BTreeSet<OccurrenceId>,
+    visible_override_fresh: BTreeSet<OccurrenceId>,
 }
 
 impl TreeExpansionState {
@@ -357,6 +358,7 @@ impl TreeExpansionState {
             filter_collapse_all: false,
             pending_base_toggles: BTreeSet::new(),
             pending_filter_toggles: BTreeSet::new(),
+            visible_override_fresh: BTreeSet::new(),
         }
     }
 
@@ -366,6 +368,7 @@ impl TreeExpansionState {
             self.filter_overrides.clear();
             self.filter_collapse_all = false;
             self.pending_filter_toggles.clear();
+            self.visible_override_fresh.clear();
         }
     }
 
@@ -415,6 +418,18 @@ impl TreeExpansionState {
             self.pending_base_toggles.remove(&occ);
             self.base_overrides.insert(occ, expanded);
         }
+        self.visible_override_fresh.insert(occ);
+    }
+
+    pub(crate) fn fresh_visible_override(&self, occ: OccurrenceId) -> Option<bool> {
+        if !self.visible_override_fresh.contains(&occ) {
+            return None;
+        }
+        self.current_override(occ)
+    }
+
+    pub(crate) fn clear_visible_toggle_cache(&mut self) {
+        self.visible_override_fresh.clear();
     }
 
     /// Queues an exact toggle in the active scope (base vs filter) to be resolved against
@@ -507,6 +522,7 @@ impl TreeExpansionState {
 
     /// While filtering, reopens auto-expanded paths without changing the base.
     pub fn expand_all(&mut self) {
+        self.visible_override_fresh.clear();
         if self.active_filter.is_some() {
             self.pending_filter_toggles.clear();
             self.filter_collapse_all = false;
@@ -519,6 +535,7 @@ impl TreeExpansionState {
     }
 
     pub fn collapse_all(&mut self, ancestors_to_close: &[OccurrenceId]) {
+        self.visible_override_fresh.clear();
         if self.active_filter.is_some() {
             self.pending_filter_toggles.clear();
             self.filter_collapse_all = true;
@@ -554,6 +571,7 @@ impl TreeExpansionState {
         self.filter_collapse_all = false;
         self.pending_base_toggles.clear();
         self.pending_filter_toggles.clear();
+        self.visible_override_fresh.clear();
     }
 
     pub(crate) fn for_filter(&self, filter_id: Option<FilterId>) -> Cow<'_, Self> {
@@ -573,6 +591,7 @@ impl TreeExpansionState {
                 filter_collapse_all: false,
                 pending_base_toggles: self.pending_base_toggles.clone(),
                 pending_filter_toggles: BTreeSet::new(),
+                visible_override_fresh: BTreeSet::new(),
             })
         }
     }

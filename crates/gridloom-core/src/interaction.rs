@@ -11,8 +11,8 @@ use crate::edit::{
 use crate::error::{CapacityError, GridError};
 use crate::gesture::{ReduceStep, StagedEffects};
 use crate::id::{
-    DisplayKey, EditSessionId, FieldId, PointerId, RecordVersion, RequestId, RowId, SourceId, TxId,
-    VisualOrigin, WriteTarget,
+    ColId, DisplayKey, EditSessionId, FieldId, PointerId, RecordVersion, RequestId, RowId,
+    SourceId, TxId, VisualOrigin, WriteTarget,
 };
 use crate::selection::{FocusTarget, SelectionModel};
 use crate::source::OwnedValue;
@@ -162,6 +162,37 @@ impl InteractionState {
 
     pub(crate) const fn next_resize_id(&self) -> u64 {
         self.next_resize_id
+    }
+
+    pub(crate) fn advance_resize_id_past(&mut self, gesture_id: u64) {
+        if gesture_id != 0 {
+            self.next_resize_id = self.next_resize_id.max(gesture_id.saturating_add(1));
+        }
+    }
+
+    pub(crate) fn sync_resize_gesture_after_unrelated_commit(
+        &mut self,
+        committed_col: ColId,
+        new_layout_epoch: u64,
+        active_col_committed_width: Option<u32>,
+    ) {
+        if let GestureFsm::ResizingCol {
+            col,
+            layout_epoch,
+            initial_width_subpx,
+            current_width_subpx,
+            previewed,
+            ..
+        } = &mut self.gesture
+            && *col != committed_col
+            && let Some(width) = active_col_committed_width
+        {
+            *layout_epoch = new_layout_epoch;
+            if !*previewed {
+                *initial_width_subpx = width;
+                *current_width_subpx = width;
+            }
+        }
     }
 
     pub(crate) const fn has_pending_nav_focus(&self) -> bool {
@@ -376,22 +407,30 @@ impl InteractionState {
                 preview_order_diverged,
                 &mut step,
             ),
-            Input::PointerMove { x_subpx, .. } => self.gesture.handle_pointer_move(
-                x_subpx,
-                preview_order_diverged,
-                &mut self.selection,
-                &mut step,
-            ),
+            Input::PointerMove { x_subpx, .. } => {
+                let source_allowed = self.allows_source(step.ctx.token.source);
+                self.gesture.handle_pointer_move(
+                    x_subpx,
+                    preview_order_diverged,
+                    source_allowed,
+                    &mut self.selection,
+                    &mut step,
+                )
+            }
             Input::PointerUp {
                 button: PointerButton::Primary,
                 x_subpx,
                 ..
-            } => self.gesture.handle_pointer_up(
-                x_subpx,
-                preview_order_diverged,
-                &mut self.selection,
-                &mut step,
-            ),
+            } => {
+                let source_allowed = self.allows_source(step.ctx.token.source);
+                self.gesture.handle_pointer_up(
+                    x_subpx,
+                    preview_order_diverged,
+                    source_allowed,
+                    &mut self.selection,
+                    &mut step,
+                )
+            }
             Input::PointerCancel { .. } => self.cancel(false, &mut step),
             Input::FocusLost => self.cancel(true, &mut step),
             Input::Wheel {
@@ -427,12 +466,16 @@ impl InteractionState {
                 ime_composing,
             } => self.edit_draft(Some(text), ime_composing, &mut step),
             Input::ImeComposition { active } => self.edit_draft(None, active, &mut step),
-            Input::AnimationTick { dt_ms } => self.gesture.handle_animation_tick(
-                dt_ms,
-                preview_order_diverged,
-                &mut self.selection,
-                &mut step,
-            ),
+            Input::AnimationTick { dt_ms } => {
+                let source_allowed = self.allows_source(step.ctx.token.source);
+                self.gesture.handle_animation_tick(
+                    dt_ms,
+                    preview_order_diverged,
+                    source_allowed,
+                    &mut self.selection,
+                    &mut step,
+                )
+            }
             Input::ValidationReply {
                 session_id,
                 draft_rev,
@@ -549,6 +592,7 @@ impl InteractionState {
                 self.pending_nav_focus = false;
                 self.select_cell(row, col, modifiers, ctx);
                 self.gesture = GestureFsm::BoxSelecting {
+                    source: ctx.token.source,
                     pointer,
                     view_epoch: ctx.token.view_epoch,
                     col_order_epoch: ctx.col_order_epoch,
@@ -951,10 +995,14 @@ impl InteractionState {
         composing: bool,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
+        if !self.allows_source(step.ctx.token.source) {
+            return Ok(DirtyFlags::NONE);
+        }
         let Some(edit) = &mut self.edit else {
             return Ok(DirtyFlags::NONE);
         };
-        if matches!(edit.phase, EditPhase::Committing { .. })
+        if edit.target.source != step.ctx.token.source
+            || matches!(edit.phase, EditPhase::Committing { .. })
             || (text.is_none() && edit.is_composing() == composing)
         {
             return Ok(DirtyFlags::NONE);
@@ -1072,6 +1120,9 @@ impl InteractionState {
         undo: bool,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
+        if !self.allows_source(step.ctx.token.source) {
+            return Ok(DirtyFlags::NONE);
+        }
         match self.history_owner {
             HistoryOwner::Host => step.commit(
                 &mut self.selection,
@@ -1085,10 +1136,7 @@ impl InteractionState {
             ),
             HistoryOwner::Disabled => Ok(DirtyFlags::NONE),
             HistoryOwner::Grid(budget) => {
-                if !self.allows_source(step.ctx.token.source)
-                    || !step.ctx.can_write_history
-                    || !self.in_flight.is_empty()
-                {
+                if !step.ctx.can_write_history || !self.in_flight.is_empty() {
                     return Ok(DirtyFlags::NONE);
                 }
                 let (Some(stack), Some((tx_id, next_id))) = (&self.undo, self.available_tx_id())

@@ -12,7 +12,7 @@ use crate::axis::{
     AnchorMode, MAX_RESIDENT_ROWS, RowAxis, RowMeasurementStore, ScrollAnchorState,
     reconcile_scroll_anchor,
 };
-use crate::error::{GridError, OverflowError};
+use crate::error::{GridError, OverflowError, PlanError};
 use crate::id::{
     DisplayKey, EditSessionId, FrameToken, MeasurementKey, OccurrenceId, RowId, SourceId, ViewRank,
 };
@@ -593,9 +593,6 @@ impl BoundDataset {
                         for cleared in u.cleared_default_overrides_by_source.values_mut() {
                             cleared.remove(&occurrence);
                         }
-                        for store in u.pending_by_source.values_mut() {
-                            store.clear_override(occurrence);
-                        }
                     }
                     Ok(true)
                 }
@@ -1010,6 +1007,35 @@ impl BoundDataset {
             }
         }
         (buf, len)
+    }
+
+    pub(crate) fn sync_focus_resident(
+        &mut self,
+        source: Option<&dyn DataSource>,
+        focus: FocusTarget,
+    ) -> Result<(), PlanError> {
+        let Self::Bound(b) = self else {
+            return Ok(());
+        };
+        if let Some(src) = source {
+            b.prepared.validate_lease(src)?;
+        }
+        b.cached_focus_rank = None;
+        let focus_occ = match focus {
+            FocusTarget::Row(DisplayKey::Data(occ))
+            | FocusTarget::Cell {
+                key: DisplayKey::Data(occ),
+                ..
+            }
+            | FocusTarget::TreeChevron(occ) => Some(occ),
+            _ => None,
+        };
+        if let Some(occ) = focus_occ
+            && let Some(rank) = b.locate_occurrence_rank(source, occ)
+        {
+            b.cached_focus_rank = Some((focus, rank));
+        }
+        Ok(())
     }
 
     pub(crate) fn update_resident_caches_after_reduce(

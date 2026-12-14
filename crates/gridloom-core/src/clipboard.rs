@@ -8,8 +8,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use crate::error::{CapacityError, CapacityKind, GridError};
-use crate::source::CellValue;
+use crate::column::{ColumnDef, ColumnFlags, SolvedColumns};
+use crate::edit::{CellPatch, DuplicateTargetPolicy, dedup_batch_patches};
+use crate::error::{CapacityError, CapacityKind, GridError, PlanError};
+use crate::id::{ViewRank, WriteTarget};
+use crate::pipeline::PreparedView;
+use crate::selection::CellRange;
+use crate::source::{CellValue, DataSource, OwnedValue, Read};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TsvDialect {
@@ -470,6 +475,117 @@ fn push_cell(
     row.push(core::mem::take(field).into_boxed_str());
     *total_cells += 1;
     Ok(())
+}
+
+pub(crate) fn export_view_range<F>(
+    prepared: &PreparedView,
+    solved: &SolvedColumns,
+    source: &dyn DataSource,
+    range: CellRange,
+    sink: &mut dyn ClipboardSink,
+    mut write_row: F,
+) -> Result<(), GridError>
+where
+    F: FnMut(&[CellValue<'_>], &mut dyn ClipboardSink, bool) -> Result<(), GridError>,
+{
+    if range.is_empty() {
+        return Ok(());
+    }
+    let col_end = (range.col_end as usize).min(solved.cols.len());
+    let col_start = (range.col_start as usize).min(col_end);
+    let row_end = range.row_end.min(prepared.row_count());
+    let row_start = range.row_start.min(row_end);
+    if col_start >= col_end || row_start >= row_end {
+        return Ok(());
+    }
+    let mut scratch: Vec<CellValue<'_>> = Vec::with_capacity(col_end - col_start);
+    for rank in row_start..row_end {
+        scratch.clear();
+        let Some(row_id) = prepared
+            .row_info(ViewRank(rank), Some(source))
+            .and_then(|info| info.row)
+        else {
+            return Err(GridError::IncompleteRead);
+        };
+        for col in &solved.cols[col_start..col_end] {
+            let Read::Value(cell) = source.cell(row_id, col.field) else {
+                return Err(GridError::IncompleteRead);
+            };
+            scratch.push(cell);
+        }
+        write_row(&scratch, sink, rank + 1 == row_end)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn plan_view_paste_patches(
+    prepared: &PreparedView,
+    solved: &SolvedColumns,
+    columns: &[ColumnDef],
+    source: &dyn DataSource,
+    anchor: (ViewRank, u32),
+    grid_cells: &[Vec<Box<str>>],
+    policy: DuplicateTargetPolicy,
+) -> Result<Vec<CellPatch>, GridError> {
+    let (anchor_rank, anchor_display_col) = anchor;
+    let caps = source.capabilities();
+    if !caps.revisioned_write {
+        return Err(PlanError::UnsupportedAtomicBatchWrite.into());
+    }
+    let mut patches = Vec::new();
+    for (dr, row_vals) in grid_cells.iter().enumerate() {
+        let Some(rank) = anchor_rank.0.checked_add(dr as u64) else {
+            break;
+        };
+        if rank >= prepared.row_count() {
+            break;
+        }
+        let Some(info) = prepared.row_info(ViewRank(rank), Some(source)) else {
+            return Err(GridError::IncompleteRead);
+        };
+        if !info.key.is_writable() {
+            continue;
+        }
+        let Some(row_id) = info.row else {
+            return Err(GridError::IncompleteRead);
+        };
+        for (dc, text) in row_vals.iter().enumerate() {
+            let Some(col_idx) = (anchor_display_col as usize).checked_add(dc) else {
+                break;
+            };
+            let Some(solved_col) = solved.cols.get(col_idx) else {
+                break;
+            };
+            let editable = columns
+                .iter()
+                .find(|c| c.id == solved_col.col_id)
+                .is_some_and(|c| c.flags.contains(ColumnFlags::EDITABLE));
+            if !editable {
+                continue;
+            }
+            let Read::Value(version) = source.field_version(row_id, solved_col.field) else {
+                return Err(GridError::IncompleteRead);
+            };
+            let Read::Value(before_cell) = source.cell(row_id, solved_col.field) else {
+                return Err(GridError::IncompleteRead);
+            };
+            patches.push(CellPatch {
+                target: WriteTarget {
+                    source: source.source_id(),
+                    row: row_id,
+                    field: solved_col.field,
+                    expected_version: version,
+                },
+                before: before_cell.to_owned_value(),
+                after: OwnedValue::Text(text.clone()),
+            });
+        }
+    }
+    let deduped = dedup_batch_patches(patches, policy)?;
+    if deduped.len() > 1 && !caps.atomic_batch_write {
+        return Err(PlanError::UnsupportedAtomicBatchWrite.into());
+    }
+    Ok(deduped)
 }
 
 #[cfg(test)]
