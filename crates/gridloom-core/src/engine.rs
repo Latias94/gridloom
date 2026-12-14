@@ -20,7 +20,8 @@ use crate::geometry::{
     project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
 };
 use crate::id::{
-    ColId, DisplayKey, FilterId, FrameToken, MeasurementKey, OccurrenceId, ViewRank, WriteTarget,
+    ColId, DisplayKey, FilterId, FrameToken, MeasurementKey, OccurrenceId, TxId, ViewRank,
+    WriteTarget,
 };
 use crate::interaction::{
     DirtyFlags, Effect, EffectQueue, HitHint, Input, InteractionState, ReduceContext,
@@ -33,7 +34,7 @@ use crate::pipeline::{PreparedView, ViewEpochs};
 use crate::plan::{FilterExpr, PageRequestTracker, ParentMatchPolicy, QuerySpec, SortSpec};
 use crate::selection::{CellRange, FocusTarget};
 use crate::source::{CellValue, DataSource, Read};
-use crate::tree::{ExpandDepth, TreeExpansionState};
+use crate::tree::{ExpandDepth, TreeExpansionState, VisibleTreeNode};
 use crate::units::{PinZone, SUBPX_PER_PX, SubPx};
 
 const DEFAULT_HANDLE_HALF_WIDTH_SUBPX: u32 = 4 * SUBPX_PER_PX;
@@ -345,7 +346,7 @@ impl GridEngine {
     /// Cancels any active live column resize preview, losslessly restoring `Flex`, `Auto`,
     /// the pre-drag horizontal scroll position, and intact visual selections.
     pub fn cancel_column_width_preview(&mut self) -> Result<(), GridError> {
-        if let Some(saved_scroll_x) = self.layout.cancel_preview(self.viewport.width_subpx)? {
+        if let Some(saved_scroll_x) = self.layout.cancel_preview() {
             self.frame_id = self.frame_id.saturating_add(1);
             self.viewport.scroll_x = saved_scroll_x;
             self.clamp_scroll();
@@ -355,10 +356,7 @@ impl GridEngine {
 
     /// Cancels a live resize preview only if it belongs to `col_id`.
     pub fn cancel_column_width_preview_for(&mut self, col_id: ColId) -> Result<(), GridError> {
-        if let Some(saved_scroll_x) = self
-            .layout
-            .cancel_preview_for(col_id, self.viewport.width_subpx)?
-        {
+        if let Some(saved_scroll_x) = self.layout.cancel_preview_for(col_id) {
             self.frame_id = self.frame_id.saturating_add(1);
             self.viewport.scroll_x = saved_scroll_x;
             self.clamp_scroll();
@@ -449,20 +447,22 @@ impl GridEngine {
     /// Toggles explicit expansion state for one occurrence in the active scope.
     pub fn toggle_expand(&mut self, occ: OccurrenceId) {
         let active_filter = self.tree_expansion.active_filter();
-        let currently_expanded = self
-            .tree_expansion
-            .current_override(occ)
-            .or_else(|| {
-                if self.dataset.prepared_filter() == active_filter {
-                    self.dataset
-                        .prepared()
-                        .and_then(|p| p.tree_nodes().iter().find(|n| n.occurrence == occ))
-                        .map(|n| n.expanded)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| self.tree_expansion.base_expanded(occ, 0));
+        let prepared_node = self
+            .dataset
+            .prepared()
+            .and_then(|p| p.tree_nodes().iter().find(|n| n.occurrence == occ));
+        let depth = prepared_node.map_or(0, |n| n.depth);
+        let currently_expanded = if active_filter.is_some() {
+            let has_kept_child = if self.dataset.prepared_filter() == active_filter {
+                prepared_node.is_some_and(VisibleTreeNode::has_kept_child)
+            } else {
+                false
+            };
+            self.tree_expansion
+                .is_expanded(occ, depth, has_kept_child, true)
+        } else {
+            self.tree_expansion.base_expanded(occ, depth)
+        };
         self.tree_expansion.set_expanded(occ, !currently_expanded);
         self.view_dirty = true;
     }
@@ -679,9 +679,12 @@ impl GridEngine {
         // All fallible work succeeded — commit atomically!
         if source_changed {
             self.interaction.on_source_changed(effects)?;
+            self.layout.discard_preview();
             self.viewport.scroll_x = SubPx::ZERO;
             self.viewport.scroll_y = SubPx::ZERO;
         }
+        self.interaction
+            .bind_source(source.source_id(), source.version_scope());
         self.tree_expansion = candidate_expansion;
         self.frame_id = next_frame_id;
         self.view_dirty = false;
@@ -719,6 +722,9 @@ impl GridEngine {
     }
 
     fn active_selection_ranges(&self) -> (&[CellRange], Option<CellRange>) {
+        if self.layout.preview_order_diverged() {
+            return (&[], None);
+        }
         let ranges = &self.interaction.selection.ranges;
         if ranges.view_epoch == self.dataset.view_epoch()
             && ranges.col_order_epoch == self.layout.col_order_epoch()
@@ -902,38 +908,66 @@ impl GridEngine {
         }
     }
 
-    /// Resolves the currently focused row/cell into a token-stamped [`HitHint::BodyCell`]
-    /// under a validated read lease so keyboard inputs (`F2`, type-to-edit, `Space` select)
-    /// operate with the same anti-ABA guarantees as pointer hits.
+    /// Resolves the currently focused row/cell (or the active visual lead cell after keyboard
+    /// navigation) into a token-stamped [`HitHint::BodyCell`] under a validated read lease so
+    /// keyboard inputs (`F2`, type-to-edit, `Space` select) preserve full anti-ABA guarantees.
     pub fn focus_hit_hint(&self, source: &dyn DataSource) -> Result<HitHint, PlanError> {
         let Some(prepared) = self.dataset.prepared() else {
             return Ok(HitHint::Empty);
         };
         prepared.validate_lease(source)?;
         let solved = self.layout.solved_columns();
-        let (occ, col_id) = match self.interaction.selection.focus {
+        let (rank, occ, row, col_id, display_col) = match self.interaction.selection.focus {
             FocusTarget::Cell {
                 key: DisplayKey::Data(occ),
                 col,
-            } => (occ, col),
+            } => {
+                let Some(rank) = self.dataset.locate_occurrence_rank(Some(source), occ) else {
+                    return Ok(HitHint::Empty);
+                };
+                let Some(row) = prepared.row_info(rank, Some(source)).and_then(|i| i.row) else {
+                    return Ok(HitHint::Empty);
+                };
+                let Some(col_idx) = solved.col_index_by_id(col) else {
+                    return Ok(HitHint::Empty);
+                };
+                (rank, occ, row, col, solved.cols[col_idx].display_index)
+            }
             FocusTarget::Row(DisplayKey::Data(occ)) => {
                 let Some(first) = solved.cols.first() else {
                     return Ok(HitHint::Empty);
                 };
-                (occ, first.col_id)
+                let Some(rank) = self.dataset.locate_occurrence_rank(Some(source), occ) else {
+                    return Ok(HitHint::Empty);
+                };
+                let Some(row) = prepared.row_info(rank, Some(source)).and_then(|i| i.row) else {
+                    return Ok(HitHint::Empty);
+                };
+                (rank, occ, row, first.col_id, first.display_index)
+            }
+            FocusTarget::None if !self.layout.preview_order_diverged() => {
+                let Some((lead_row, lead_col)) = self.interaction.visual_lead_cell(
+                    self.dataset.view_epoch(),
+                    self.layout.col_order_epoch(),
+                    prepared.row_count(),
+                    solved.cols.len() as u32,
+                ) else {
+                    return Ok(HitHint::Empty);
+                };
+                let rank = ViewRank(lead_row);
+                let Some(info) = prepared.row_info(rank, Some(source)) else {
+                    return Ok(HitHint::Empty);
+                };
+                let (DisplayKey::Data(occ), Some(row)) = (info.key, info.row) else {
+                    return Ok(HitHint::Empty);
+                };
+                let Some(solved_col) = solved.cols.get(lead_col as usize) else {
+                    return Ok(HitHint::Empty);
+                };
+                (rank, occ, row, solved_col.col_id, solved_col.display_index)
             }
             _ => return Ok(HitHint::Empty),
         };
-        let Some(rank) = self.dataset.locate_occurrence_rank(Some(source), occ) else {
-            return Ok(HitHint::Empty);
-        };
-        let Some(row) = prepared.row_info(rank, Some(source)).and_then(|i| i.row) else {
-            return Ok(HitHint::Empty);
-        };
-        let Some(col_idx) = solved.col_index_by_id(col_id) else {
-            return Ok(HitHint::Empty);
-        };
-        let display_col = solved.cols[col_idx].display_index;
         let Some(col_def) = self.layout.columns().iter().find(|c| c.id == col_id) else {
             return Ok(HitHint::Empty);
         };
@@ -971,8 +1005,9 @@ impl GridEngine {
             .dataset
             .capabilities()
             .is_some_and(|c| c.revisioned_write && c.atomic_batch_write);
+        let current_token = self.current_token();
         let ctx = ReduceContext {
-            token: self.current_token(),
+            token: current_token,
             col_order_epoch: self.layout.col_order_epoch(),
             row_count: self.dataset.row_axis().len(),
             col_count: self.layout.solved_columns().cols.len() as u32,
@@ -982,16 +1017,40 @@ impl GridEngine {
             hit,
         };
         let dirty = self.interaction.reduce(input, &ctx, effects)?;
-        let hit_rank = match hit {
-            HitHint::BodyCell { rank, .. } => Some(rank),
+        let valid_hit = match hit {
+            HitHint::BodyCell {
+                token,
+                rank,
+                key,
+                col_id,
+                ..
+            } if token == current_token => Some((rank, key, col_id)),
             _ => None,
         };
+        let focus_hit_rank =
+            valid_hit.and_then(
+                |(rank, key, col_id)| match self.interaction.selection.focus {
+                    FocusTarget::Cell { key: fk, col: fc } if fk == key && fc == col_id => {
+                        Some(rank)
+                    }
+                    FocusTarget::Row(fk) if fk == key => Some(rank),
+                    FocusTarget::TreeChevron(occ) if key == DisplayKey::Data(occ) => Some(rank),
+                    _ => None,
+                },
+            );
+        let edit_hit_rank = valid_hit.and_then(|(rank, key, col_id)| {
+            self.interaction.edit.as_ref().and_then(|e| {
+                (DisplayKey::Data(e.origin.occurrence) == key && e.origin.col == col_id)
+                    .then_some(rank)
+            })
+        });
         self.dataset.update_resident_caches_after_reduce(
             self.interaction.selection.focus,
             dirty.contains(DirtyFlags::FOCUS),
+            focus_hit_rank,
             self.interaction.edit.as_ref().map(|e| e.session_id),
             dirty.contains(DirtyFlags::EDIT),
-            hit_rank,
+            edit_hit_rank,
         );
         Ok(dirty)
     }
@@ -1073,6 +1132,9 @@ impl GridEngine {
             return Ok(());
         };
         prepared.validate_lease(source)?;
+        if self.layout.preview_order_diverged() {
+            return Err(GridError::InvalidInput);
+        }
         if range.is_empty() {
             return Ok(());
         }
@@ -1118,6 +1180,9 @@ impl GridEngine {
             return Ok(Vec::new());
         };
         prepared.validate_lease(source)?;
+        if self.layout.preview_order_diverged() {
+            return Err(GridError::InvalidInput);
+        }
         let caps = source.capabilities();
         if !caps.revisioned_write {
             return Err(PlanError::UnsupportedAtomicBatchWrite.into());
@@ -1178,5 +1243,23 @@ impl GridEngine {
             return Err(PlanError::UnsupportedAtomicBatchWrite.into());
         }
         Ok(deduped)
+    }
+
+    /// Validates that `patches` belong to the currently bound dataset and submits them
+    /// atomically into the interaction write pipeline.
+    pub fn submit_paste_write(
+        &mut self,
+        patches: Vec<CellPatch>,
+        atomic: bool,
+        effects: &mut EffectQueue,
+    ) -> Result<TxId, GridError> {
+        let Some(bound) = self.dataset.source_id() else {
+            return Err(GridError::InvalidInput);
+        };
+        if patches.first().is_none_or(|p| p.target.source != bound) {
+            return Err(GridError::InvalidInput);
+        }
+        self.interaction
+            .submit_paste_write(patches, atomic, effects)
     }
 }

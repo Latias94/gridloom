@@ -314,5 +314,42 @@ mod tests {
         assert!(tbl.remove_row(r2));
         let _ = tbl.insert_row(alloc::vec![OwnedValue::Int(3)]);
         assert_ne!(tbl.order_revision(), ord_before);
+
+        // P2-6: SliceSource defaults to conservative order_revision() == None (so same-length
+        // reorders invalidate view_epoch), and allows explicit opt-in via with_order_revision().
+        let rows_a = [(10_u64, "a"), (20_u64, "b")];
+        let rows_b = [(20_u64, "b"), (10_u64, "a")];
+        let s1 = SliceSource::new(SourceId(57), 1, &rows_a, |r, _| CellValue::Text(r.1))
+            .with_row_id_indexed(|r, _| RowId(r.0));
+        let s2 = SliceSource::new(SourceId(57), 2, &rows_b, |r, _| CellValue::Text(r.1))
+            .with_row_id_indexed(|r, _| RowId(r.0));
+        assert_eq!(s1.order_revision(), None);
+        let mut effects = EffectQueue::new(16);
+        let mut slice_eng = GridEngine::new(cols_for_slice_test(), 24 * SUBPX_PER_PX).unwrap();
+        slice_eng.prepare(&s1, &mut effects).unwrap();
+        let ve1 = slice_eng.epochs().view_epoch;
+        slice_eng.prepare(&s2, &mut effects).unwrap();
+        assert!(slice_eng.epochs().view_epoch > ve1);
+        let s3 = SliceSource::new(SourceId(57), 3, &rows_b, |r, _| CellValue::Text(r.1))
+            .with_order_revision(7)
+            .with_row_id_indexed(|r, _| RowId(r.0));
+        assert_eq!(s3.order_revision(), Some(7));
+    }
+
+    fn cols_for_slice_test() -> alloc::vec::Vec<ColumnDef> {
+        alloc::vec![ColumnDef {
+            id: ColId(1),
+            field: FieldId(0),
+            width: WidthPolicy::Fixed(100 * SUBPX_PER_PX),
+            min_subpx: 40 * SUBPX_PER_PX,
+            max_subpx: 400 * SUBPX_PER_PX,
+            pin: PinZone::Center,
+            visible: true,
+            pin_priority: 0,
+            flags: ColumnFlags::SORTABLE,
+            format_id: 0,
+            compare_id: 0,
+            editor_id: None,
+        }]
     }
 }

@@ -208,6 +208,29 @@ impl ValidatedPatchBatch {
         Ok(Self { source, patches })
     }
 
+    /// Validates batch structural invariants AND per-row pre-version consistency under [`VersionScope::Row`].
+    pub fn try_new_for_scope(
+        patches: Vec<CellPatch>,
+        scope: VersionScope,
+    ) -> Result<Self, GridError> {
+        let batch = Self::try_new(patches)?;
+        if scope == VersionScope::Row {
+            let mut row_versions: BTreeMap<RowId, RecordVersion> = BTreeMap::new();
+            for patch in &batch.patches {
+                if let Some(&prev) = row_versions.get(&patch.target.row)
+                    && prev != patch.target.expected_version
+                {
+                    return Err(GridError::BatchVersionMismatch {
+                        row: patch.target.row,
+                        field: patch.target.field,
+                    });
+                }
+                row_versions.insert(patch.target.row, patch.target.expected_version);
+            }
+        }
+        Ok(batch)
+    }
+
     pub const fn source(&self) -> SourceId {
         self.source
     }
@@ -337,6 +360,8 @@ pub struct InFlightWrite {
     pub origin_kind: WriteOriginKind,
     /// Whether this transaction requested atomic all-or-nothing execution from the backend.
     pub atomic: bool,
+    /// Version granularity captured when this write was submitted.
+    pub version_scope: VersionScope,
     pub patches: Vec<CellPatch>,
 }
 
@@ -362,11 +387,8 @@ impl InFlightWrite {
     ///
     /// Returns `None` for spoofed, misrouted, or structurally invalid receipts so the pending
     /// transaction remains intact awaiting the genuine reply.
-    pub(crate) fn verify_outcome(
-        &self,
-        outcome: &WriteOutcome,
-        scope: VersionScope,
-    ) -> Option<VerifiedSettlement> {
+    pub(crate) fn verify_outcome(&self, outcome: &WriteOutcome) -> Option<VerifiedSettlement> {
+        let scope = self.version_scope;
         match outcome {
             WriteOutcome::Committed { new_versions } => {
                 validate_receipt(&self.patches, new_versions, scope)
@@ -375,18 +397,12 @@ impl InFlightWrite {
             WriteOutcome::Conflict {
                 target,
                 actual_version,
-            } => self
-                .patches
-                .iter()
-                .any(|p| {
-                    p.target.source == target.source
-                        && p.target.row == target.row
-                        && p.target.field == target.field
-                })
-                .then_some(VerifiedSettlement::Conflict {
+            } => self.patches.iter().any(|p| p.target == *target).then_some(
+                VerifiedSettlement::Conflict {
                     target: *target,
                     actual_version: *actual_version,
-                }),
+                },
+            ),
             WriteOutcome::PartialCommit {
                 committed,
                 failed_target,
@@ -496,8 +512,8 @@ fn scope_key(target: WriteTarget, scope: VersionScope) -> ScopeKey {
 }
 
 /// Validates that `new_versions` matches `patches` 1-to-1 with unique canonical patch targets,
-/// single source identity, no duplicate or extra receipt targets, and consistent per-row versions
-/// when `scope == VersionScope::Row`.
+/// single source identity, no duplicate or extra receipt targets, and consistent per-row pre-
+/// and post-commit versions when `scope == VersionScope::Row`.
 pub(crate) fn validate_receipt(
     patches: &[CellPatch],
     new_versions: &[(RowId, FieldId, RecordVersion)],
@@ -508,6 +524,7 @@ pub(crate) fn validate_receipt(
     }
     let expected_source = patches[0].target.source;
     let mut patch_cells: BTreeSet<(RowId, FieldId)> = BTreeSet::new();
+    let mut pre_by_row: BTreeMap<RowId, RecordVersion> = BTreeMap::new();
     for patch in patches {
         if patch.target.source != expected_source {
             return None;
@@ -515,6 +532,13 @@ pub(crate) fn validate_receipt(
         if !patch_cells.insert((patch.target.row, patch.target.field)) {
             return None;
         }
+        if scope == VersionScope::Row
+            && let Some(&prev) = pre_by_row.get(&patch.target.row)
+            && prev != patch.target.expected_version
+        {
+            return None;
+        }
+        pre_by_row.insert(patch.target.row, patch.target.expected_version);
     }
     let mut by_cell: BTreeMap<(RowId, FieldId), RecordVersion> = BTreeMap::new();
     let mut by_row: BTreeMap<RowId, RecordVersion> = BTreeMap::new();
@@ -537,7 +561,8 @@ pub(crate) fn validate_receipt(
 }
 
 /// Validates that a `PartialCommit` receipt matches a strict non-empty committed prefix
-/// of `patches` and that `failed_target` belongs to the uncommitted remainder.
+/// of `patches` and that `failed_target` exactly matches an uncommitted remainder target
+/// (including its OCC `expected_version`).
 pub(crate) fn validate_partial_commit(
     patches: &[CellPatch],
     committed: &[(RowId, FieldId, RecordVersion)],
@@ -556,11 +581,9 @@ pub(crate) fn validate_partial_commit(
             return false;
         }
     }
-    patches[committed.len()..].iter().any(|patch| {
-        patch.target.source == failed_target.source
-            && patch.target.row == failed_target.row
-            && patch.target.field == failed_target.field
-    })
+    patches[committed.len()..]
+        .iter()
+        .any(|patch| patch.target == failed_target)
 }
 
 fn validate_undo_receipt(
@@ -573,6 +596,8 @@ fn validate_undo_receipt(
     }
     let expected_source = patches[0].patch.target.source;
     let mut patch_cells: BTreeSet<(RowId, FieldId)> = BTreeSet::new();
+    let mut row_links: BTreeMap<RowId, (RecordVersion, RecordVersion, RecordVersion)> =
+        BTreeMap::new();
     for item in patches {
         if item.patch.target.source != expected_source {
             return None;
@@ -580,6 +605,18 @@ fn validate_undo_receipt(
         if !patch_cells.insert((item.patch.target.row, item.patch.target.field)) {
             return None;
         }
+        let tuple = (
+            item.pre_commit_version,
+            item.post_commit_version,
+            item.patch.target.expected_version,
+        );
+        if scope == VersionScope::Row
+            && let Some(&prev) = row_links.get(&item.patch.target.row)
+            && prev != tuple
+        {
+            return None;
+        }
+        row_links.insert(item.patch.target.row, tuple);
     }
     let mut by_cell: BTreeMap<(RowId, FieldId), RecordVersion> = BTreeMap::new();
     let mut by_row: BTreeMap<RowId, RecordVersion> = BTreeMap::new();
@@ -796,10 +833,11 @@ impl UndoStack {
     }
 }
 
-/// Shared atomic ScopeKey-grouped rebasing engine for both Undo and Redo stacks.
+/// Shared atomic `ScopeKey`-grouped rebasing engine for both Undo and Redo stacks.
 ///
-/// For each entry walking downward from the confirmed top, all patches sharing a `ScopeKey`
-/// must agree on the unbroken expected version before they rebase together and consume the link.
+/// Runs in `O(P log K)` per entry: pass 1 aggregates per-`ScopeKey` unbroken-version agreement
+/// across all patches in the entry, consumes every touched link so deeper entries cannot jump
+/// over an intervening entry, and pass 2 applies approved rebases atomically.
 fn rebase_entries<'a>(
     entries: impl Iterator<Item = &'a mut UndoEntry>,
     scope: VersionScope,
@@ -810,36 +848,42 @@ fn rebase_entries<'a>(
         if links.is_empty() {
             break;
         }
-        let mut touched: BTreeMap<ScopeKey, (RecordVersion, RecordVersion)> = BTreeMap::new();
+        let mut decisions: BTreeMap<ScopeKey, Option<RecordVersion>> = BTreeMap::new();
         for item in &entry.patches {
             let key = scope_key(item.patch.target, scope);
-            if let Some(&link) = links.get(&key) {
-                touched.insert(key, link);
-            }
+            let Some(&(expected_version, new_live)) = links.get(&key) else {
+                continue;
+            };
+            let matches = if is_undo_stack {
+                item.post_commit_version == expected_version
+            } else {
+                item.patch.target.expected_version == expected_version
+            };
+            decisions
+                .entry(key)
+                .and_modify(|state| {
+                    if !matches {
+                        *state = None;
+                    }
+                })
+                .or_insert(matches.then_some(new_live));
         }
-        for (key, (expected_version, new_live)) in touched {
+        if decisions.is_empty() {
+            continue;
+        }
+        for &key in decisions.keys() {
             links.remove(&key);
-            let all_match = entry
-                .patches
-                .iter()
-                .filter(|item| scope_key(item.patch.target, scope) == key)
-                .all(|item| {
+        }
+        if decisions.values().any(Option::is_some) {
+            for item in &mut entry.patches {
+                let key = scope_key(item.patch.target, scope);
+                if let Some(Some(new_live)) = decisions.get(&key).copied() {
                     if is_undo_stack {
-                        item.post_commit_version == expected_version
+                        item.post_commit_version = new_live;
                     } else {
-                        item.patch.target.expected_version == expected_version
+                        item.pre_commit_version = new_live;
                     }
-                });
-            if all_match {
-                for item in &mut entry.patches {
-                    if scope_key(item.patch.target, scope) == key {
-                        if is_undo_stack {
-                            item.post_commit_version = new_live;
-                        } else {
-                            item.pre_commit_version = new_live;
-                        }
-                        item.patch.target.expected_version = new_live;
-                    }
+                    item.patch.target.expected_version = new_live;
                 }
             }
         }
@@ -1032,6 +1076,7 @@ mod tests {
             session_id: Some(EditSessionId(2)),
             origin_kind: WriteOriginKind::Edit,
             atomic: true,
+            version_scope: VersionScope::Row,
             patches: vec![patch(1, 1, 0, 1, 1)],
         };
         assert!(writes.insert(entry.clone()));

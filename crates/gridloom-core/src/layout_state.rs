@@ -124,13 +124,15 @@ pub(crate) fn toggle_sort_in_query(
     true
 }
 
-/// Active live column-resize preview isolated from committed `manual_widths` and epochs.
+/// Active live column-resize preview isolated from committed `manual_widths`, committed layout, and epochs.
 #[derive(Clone, Debug)]
 struct ResizePreviewState {
     col_id: ColId,
     width_subpx: u32,
-    baseline_order: Vec<ColId>,
     saved_scroll_x: SubPx,
+    solved_columns: SolvedColumns,
+    compiled_headers: CompiledHeaders,
+    order_diverged: bool,
 }
 
 /// Outcome of a committed column-layout mutation.
@@ -148,8 +150,8 @@ pub(crate) struct ColumnLayoutState {
     manual_widths: BTreeMap<ColId, u32>,
     preview: Option<ResizePreviewState>,
     min_center_subpx: u64,
-    solved_columns: SolvedColumns,
-    compiled_headers: CompiledHeaders,
+    committed_solved: SolvedColumns,
+    committed_headers: CompiledHeaders,
     layout_epoch: u64,
     col_order_epoch: u64,
 }
@@ -160,21 +162,21 @@ impl ColumnLayoutState {
         viewport_width_subpx: u32,
         min_center_subpx: u64,
     ) -> Result<Self, GridError> {
-        let solved_columns = solve_column_widths(
+        let committed_solved = solve_column_widths(
             &columns,
             u64::from(viewport_width_subpx),
             min_center_subpx,
             &[],
         )?;
-        let compiled_headers = compile_solved_headers(&columns, &solved_columns, &[])?;
+        let committed_headers = compile_solved_headers(&columns, &committed_solved, &[])?;
         Ok(Self {
             columns,
             header_groups: Vec::new(),
             manual_widths: BTreeMap::new(),
             preview: None,
             min_center_subpx,
-            solved_columns,
-            compiled_headers,
+            committed_solved,
+            committed_headers,
             layout_epoch: 1,
             col_order_epoch: 1,
         })
@@ -185,11 +187,21 @@ impl ColumnLayoutState {
     }
 
     pub(crate) fn solved_columns(&self) -> &SolvedColumns {
-        &self.solved_columns
+        self.preview
+            .as_ref()
+            .map_or(&self.committed_solved, |p| &p.solved_columns)
     }
 
     pub(crate) fn compiled_headers(&self) -> &CompiledHeaders {
-        &self.compiled_headers
+        self.preview
+            .as_ref()
+            .map_or(&self.committed_headers, |p| &p.compiled_headers)
+    }
+
+    /// Returns `true` when an active live resize preview temporarily diverges from the
+    /// committed display column order (for example via temporary pin demotion).
+    pub(crate) fn preview_order_diverged(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.order_diverged)
     }
 
     pub(crate) fn manual_width(&self, col_id: ColId) -> Option<u32> {
@@ -210,11 +222,10 @@ impl ColumnLayoutState {
 
     /// Computes horizontal bounds of the center scroll pane for `viewport_width_subpx`.
     pub(crate) fn center_pane_bounds_subpx(&self, viewport_width_subpx: u32) -> (i64, i64) {
+        let solved = self.solved_columns();
         let width = u64::from(viewport_width_subpx);
-        let left_clip = self.solved_columns.left_width.0.min(width);
-        let right_clip = width
-            .saturating_sub(self.solved_columns.right_width.0)
-            .max(left_clip);
+        let left_clip = solved.left_width.0.min(width);
+        let right_clip = width.saturating_sub(solved.right_width.0).max(left_clip);
         (left_clip as i64, right_clip as i64)
     }
 
@@ -227,10 +238,6 @@ impl ColumnLayoutState {
             merged.insert(col_id, width);
         }
         merged.into_iter().collect()
-    }
-
-    fn current_preview_pair(&self) -> Option<(ColId, u32)> {
-        self.preview.as_ref().map(|p| (p.col_id, p.width_subpx))
     }
 
     fn solve_candidate(
@@ -252,15 +259,13 @@ impl ColumnLayoutState {
 
     fn apply_committed(
         &mut self,
-        solved: SolvedColumns,
-        compiled: CompiledHeaders,
+        committed_solved: SolvedColumns,
+        committed_headers: CompiledHeaders,
     ) -> LayoutMutation {
-        let order_changed = match self.preview.take() {
-            Some(prev) => display_order_differs_from_ids(&prev.baseline_order, &solved),
-            None => display_order_changed(&self.solved_columns, &solved),
-        };
-        self.solved_columns = solved;
-        self.compiled_headers = compiled;
+        let order_changed = display_order_changed(&self.committed_solved, &committed_solved);
+        self.preview = None;
+        self.committed_solved = committed_solved;
+        self.committed_headers = committed_headers;
         self.layout_epoch = self.layout_epoch.saturating_add(1);
         if order_changed {
             self.col_order_epoch = self.col_order_epoch.saturating_add(1);
@@ -272,8 +277,10 @@ impl ColumnLayoutState {
     }
 
     pub(crate) fn set_header_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), GridError> {
-        let compiled = compile_solved_headers(&self.columns, &self.solved_columns, &groups)?;
-        self.compiled_headers = compiled;
+        let committed_headers =
+            compile_solved_headers(&self.columns, &self.committed_solved, &groups)?;
+        self.preview = None;
+        self.committed_headers = committed_headers;
         self.header_groups = groups;
         self.layout_epoch = self.layout_epoch.saturating_add(1);
         Ok(())
@@ -284,7 +291,7 @@ impl ColumnLayoutState {
         min_center_subpx: u64,
         viewport_width_subpx: u32,
     ) -> Result<LayoutMutation, GridError> {
-        let overrides = Self::effective_overrides(&self.manual_widths, self.current_preview_pair());
+        let overrides = Self::effective_overrides(&self.manual_widths, None);
         let (solved, compiled) = Self::solve_candidate(
             &self.columns,
             &self.header_groups,
@@ -300,7 +307,7 @@ impl ColumnLayoutState {
         &mut self,
         viewport_width_subpx: u32,
     ) -> Result<LayoutMutation, GridError> {
-        let overrides = Self::effective_overrides(&self.manual_widths, self.current_preview_pair());
+        let overrides = Self::effective_overrides(&self.manual_widths, None);
         let (solved, compiled) = Self::solve_candidate(
             &self.columns,
             &self.header_groups,
@@ -311,7 +318,8 @@ impl ColumnLayoutState {
         Ok(self.apply_committed(solved, compiled))
     }
 
-    /// Applies a live resize preview without bumping `layout_epoch`, `col_order_epoch`, or `manual_widths`.
+    /// Applies a live resize preview without mutating committed layout, `layout_epoch`,
+    /// `col_order_epoch`, or `manual_widths`.
     pub(crate) fn preview_width(
         &mut self,
         col_id: ColId,
@@ -333,55 +341,40 @@ impl ColumnLayoutState {
             self.min_center_subpx,
             &overrides,
         )?;
-        let (baseline_order, saved_scroll_x) = match &self.preview {
-            Some(existing) => (existing.baseline_order.clone(), existing.saved_scroll_x),
-            None => (display_order_ids(&self.solved_columns), current_scroll_x),
-        };
+        let saved_scroll_x = self
+            .preview
+            .as_ref()
+            .map_or(current_scroll_x, |existing| existing.saved_scroll_x);
+        let order_diverged = display_order_changed(&self.committed_solved, &solved);
         self.preview = Some(ResizePreviewState {
             col_id,
             width_subpx,
-            baseline_order,
             saved_scroll_x,
+            solved_columns: solved,
+            compiled_headers: compiled,
+            order_diverged,
         });
-        self.solved_columns = solved;
-        self.compiled_headers = compiled;
         Ok(())
     }
 
-    /// Cancels any active resize preview, restoring pre-drag layout and returning saved `scroll_x`.
-    pub(crate) fn cancel_preview(
-        &mut self,
-        viewport_width_subpx: u32,
-    ) -> Result<Option<SubPx>, GridError> {
-        let Some(active) = self.preview.as_ref() else {
-            return Ok(None);
-        };
-        let saved_scroll_x = active.saved_scroll_x;
-        let overrides = Self::effective_overrides(&self.manual_widths, None);
-        let (solved, compiled) = Self::solve_candidate(
-            &self.columns,
-            &self.header_groups,
-            viewport_width_subpx,
-            self.min_center_subpx,
-            &overrides,
-        )?;
-        self.preview = None;
-        self.solved_columns = solved;
-        self.compiled_headers = compiled;
-        Ok(Some(saved_scroll_x))
+    /// Cancels any active resize preview in `O(1)`, losslessly restoring committed layout
+    /// and returning the saved pre-drag `scroll_x`.
+    pub(crate) fn cancel_preview(&mut self) -> Option<SubPx> {
+        self.preview.take().map(|p| p.saved_scroll_x)
     }
 
     /// Cancels an active resize preview only when it targets `col_id`.
-    pub(crate) fn cancel_preview_for(
-        &mut self,
-        col_id: ColId,
-        viewport_width_subpx: u32,
-    ) -> Result<Option<SubPx>, GridError> {
+    pub(crate) fn cancel_preview_for(&mut self, col_id: ColId) -> Option<SubPx> {
         if self.preview.as_ref().is_some_and(|p| p.col_id == col_id) {
-            self.cancel_preview(viewport_width_subpx)
+            self.cancel_preview()
         } else {
-            Ok(None)
+            None
         }
+    }
+
+    /// Synchronously discards any active preview (and its old `saved_scroll_x`), e.g. on source switch.
+    pub(crate) fn discard_preview(&mut self) -> bool {
+        self.preview.take().is_some()
     }
 
     /// Commits a manual width override transactionally and clears any live preview.
@@ -411,7 +404,8 @@ impl ColumnLayoutState {
         Ok(self.apply_committed(solved, compiled))
     }
 
-    /// Clears a manual width override for `col_id` transactionally without disturbing unrelated previews.
+    /// Clears a manual width override for `col_id` transactionally without disturbing unrelated previews,
+    /// comparing `col_order_epoch` strictly against the committed baseline.
     pub(crate) fn clear_width(
         &mut self,
         col_id: ColId,
@@ -422,25 +416,41 @@ impl ColumnLayoutState {
         }
         let mut next_manual = self.manual_widths.clone();
         next_manual.remove(&col_id);
-        let keep_preview = self
-            .preview
-            .as_ref()
-            .filter(|p| p.col_id != col_id)
-            .map(|p| (p.col_id, p.width_subpx));
-        let overrides = Self::effective_overrides(&next_manual, keep_preview);
-        let (solved, compiled) = Self::solve_candidate(
+        let committed_overrides = Self::effective_overrides(&next_manual, None);
+        let (committed_solved, committed_headers) = Self::solve_candidate(
             &self.columns,
             &self.header_groups,
             viewport_width_subpx,
             self.min_center_subpx,
-            &overrides,
+            &committed_overrides,
         )?;
-        self.manual_widths = next_manual;
-        if keep_preview.is_some() {
-            // Preserve the unrelated active preview while applying the manual-width removal.
-            let order_changed = display_order_changed(&self.solved_columns, &solved);
-            self.solved_columns = solved;
-            self.compiled_headers = compiled;
+
+        if let Some(prev) = self.preview.as_ref().filter(|p| p.col_id != col_id) {
+            let prev_overrides =
+                Self::effective_overrides(&next_manual, Some((prev.col_id, prev.width_subpx)));
+            let (prev_solved, prev_headers) = Self::solve_candidate(
+                &self.columns,
+                &self.header_groups,
+                viewport_width_subpx,
+                self.min_center_subpx,
+                &prev_overrides,
+            )?;
+            let order_changed = display_order_changed(&self.committed_solved, &committed_solved);
+            let order_diverged = display_order_changed(&committed_solved, &prev_solved);
+            let saved_scroll_x = prev.saved_scroll_x;
+            let prev_col = prev.col_id;
+            let prev_width = prev.width_subpx;
+            self.manual_widths = next_manual;
+            self.committed_solved = committed_solved;
+            self.committed_headers = committed_headers;
+            self.preview = Some(ResizePreviewState {
+                col_id: prev_col,
+                width_subpx: prev_width,
+                saved_scroll_x,
+                solved_columns: prev_solved,
+                compiled_headers: prev_headers,
+                order_diverged,
+            });
             self.layout_epoch = self.layout_epoch.saturating_add(1);
             if order_changed {
                 self.col_order_epoch = self.col_order_epoch.saturating_add(1);
@@ -450,7 +460,8 @@ impl ColumnLayoutState {
                 layout_changed: true,
             })
         } else {
-            Ok(self.apply_committed(solved, compiled))
+            self.manual_widths = next_manual;
+            Ok(self.apply_committed(committed_solved, committed_headers))
         }
     }
 
@@ -468,7 +479,7 @@ impl ColumnLayoutState {
         }
         let mut candidate = self.columns.clone();
         candidate[pos].visible = visible;
-        let overrides = Self::effective_overrides(&self.manual_widths, self.current_preview_pair());
+        let overrides = Self::effective_overrides(&self.manual_widths, None);
         let (solved, compiled) = Self::solve_candidate(
             &candidate,
             &self.header_groups,
@@ -494,7 +505,7 @@ impl ColumnLayoutState {
         }
         let mut candidate = self.columns.clone();
         candidate[pos].pin = pin;
-        let overrides = Self::effective_overrides(&self.manual_widths, self.current_preview_pair());
+        let overrides = Self::effective_overrides(&self.manual_widths, None);
         let (solved, compiled) = Self::solve_candidate(
             &candidate,
             &self.header_groups,
@@ -524,7 +535,7 @@ impl ColumnLayoutState {
         let mut candidate = self.columns.clone();
         let col = candidate.remove(old_index);
         candidate.insert(new_index, col);
-        let overrides = Self::effective_overrides(&self.manual_widths, self.current_preview_pair());
+        let overrides = Self::effective_overrides(&self.manual_widths, None);
         let (solved, compiled) = Self::solve_candidate(
             &candidate,
             &self.header_groups,
@@ -549,14 +560,6 @@ fn compile_solved_headers(
         .map(|c| (c.col_id, c.effective_pin))
         .collect();
     Ok(compile_headers_for_schema(&all_ids, &leaves, groups)?)
-}
-
-fn display_order_ids(solved: &SolvedColumns) -> Vec<ColId> {
-    solved.cols.iter().map(|c| c.col_id).collect()
-}
-
-fn display_order_differs_from_ids(old: &[ColId], new: &SolvedColumns) -> bool {
-    old.len() != new.cols.len() || old.iter().zip(new.cols.iter()).any(|(&a, b)| a != b.col_id)
 }
 
 fn display_order_changed(old: &SolvedColumns, new: &SolvedColumns) -> bool {

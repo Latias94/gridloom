@@ -276,6 +276,17 @@ pub trait DataSource {
     fn field_version(&self, row: RowId, _field: FieldId) -> Read<RecordVersion> {
         self.record_version(row)
     }
+
+    /// Optional optimistic-concurrency version granularity advertised by this source.
+    ///
+    /// Returns `Some(VersionScope::Row)` for strictly row-versioned backends and
+    /// `Some(VersionScope::Field)` for per-field-versioned backends. When `None`
+    /// (the default), `HistoryOwner::Host` and `HistoryOwner::Disabled` accept any
+    /// 1-to-1 per-cell receipt without forcing row-wide post-version equality.
+    fn version_scope(&self) -> Option<crate::edit::VersionScope> {
+        None
+    }
+
     fn cell(&self, row: RowId, field: FieldId) -> Read<CellValue<'_>>;
 
     /// Optional structural row-order revision.

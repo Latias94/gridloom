@@ -476,6 +476,13 @@ pub struct VisibleTreeNode {
     pub has_children: bool,
     pub expanded: bool,
     pub keep: Keep,
+    pub(crate) has_kept_child: bool,
+}
+
+impl VisibleTreeNode {
+    pub(crate) const fn has_kept_child(&self) -> bool {
+        self.has_kept_child
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -572,13 +579,9 @@ pub fn flatten_tree(
         let occurrence = index.occurrences[idx];
         let has_children = index.has_children[idx];
         let child_slots = &children[index.child_range_unchecked(slot)];
+        let has_kept_child = state.has_kept_child || (include_subtree && !child_slots.is_empty());
         let expanded = has_children
-            && expansion.expanded_at_depth(
-                occurrence,
-                depth,
-                state.has_kept_child || (include_subtree && !child_slots.is_empty()),
-                matched.is_some(),
-            );
+            && expansion.expanded_at_depth(occurrence, depth, has_kept_child, matched.is_some());
         visible.push(VisibleTreeNode {
             slot,
             occurrence,
@@ -588,6 +591,7 @@ pub fn flatten_tree(
             has_children,
             expanded,
             keep,
+            has_kept_child,
         });
         if expanded && !child_slots.is_empty() {
             walk.push((child_slots.iter(), include_subtree));

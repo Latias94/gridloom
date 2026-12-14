@@ -83,6 +83,7 @@ pub(crate) struct BoundViewState {
     measurements: RowMeasurementStore,
     scroll_anchor: Option<ScrollAnchorState>,
     cached_anchor: Option<CachedAnchor>,
+    anchor_scroll_y: Option<SubPx>,
     cached_focus_rank: Option<(FocusTarget, ViewRank)>,
     cached_edit_rank: Option<(EditSessionId, ViewRank)>,
     page_tracker: PageRequestTracker,
@@ -169,8 +170,16 @@ impl BoundViewState {
 
     fn capture_scroll_anchor(&mut self, scroll_y: SubPx, source: Option<&dyn DataSource>) {
         let (anchor, cached) = self.compute_scroll_anchor(scroll_y, source);
+        if source.is_none()
+            && cached.is_none()
+            && self.cached_anchor.is_some()
+            && self.anchor_scroll_y == Some(scroll_y)
+        {
+            return;
+        }
         self.scroll_anchor = anchor;
         self.cached_anchor = cached;
+        self.anchor_scroll_y = Some(scroll_y);
     }
 
     fn resolve_anchor_rank(
@@ -332,6 +341,13 @@ impl BoundDataset {
         }
     }
 
+    pub(crate) fn source_id(&self) -> Option<SourceId> {
+        match self {
+            Self::Unbound(_) => None,
+            Self::Bound(b) => Some(b.source_id),
+        }
+    }
+
     pub(crate) fn prepared(&self) -> Option<&PreparedView> {
         match self {
             Self::Unbound(_) => None,
@@ -480,42 +496,68 @@ impl BoundDataset {
             Self::Unbound(u) => &u.pending_measurements,
             Self::Bound(b) => &b.measurements,
         };
-        let mut candidate_store = store_ref.clone();
+        let bound_source = self.source_id();
         let (occurrence, target_height) = match op {
             RowHeightOp::SetOverride {
                 occurrence,
                 height_subpx,
-            } => {
-                candidate_store.set_override(occurrence, height_subpx)?;
-                (occurrence, height_subpx)
-            }
-            RowHeightOp::ClearOverride { occurrence } => {
-                candidate_store.clear_override(occurrence);
-                let fallback = match &*self {
-                    Self::Unbound(_) => candidate_store.latest_height_for(occurrence),
-                    Self::Bound(b) => {
-                        candidate_store.latest_height_for_source(b.source_id, occurrence)
-                    }
-                };
-                (occurrence, fallback)
-            }
+            } => (
+                occurrence,
+                RowMeasurementStore::preview_set_override(height_subpx)?,
+            ),
+            RowHeightOp::ClearOverride { occurrence } => (
+                occurrence,
+                store_ref.preview_clear_override(bound_source, occurrence),
+            ),
             RowHeightOp::RecordMeasurement {
                 key,
                 height_subpx,
                 reported,
             } => {
-                if !candidate_store.insert_measurement(key, height_subpx, reported) {
+                let Some(effective) = store_ref.preview_measurement(key, height_subpx, reported)
+                else {
                     return Ok(false);
-                }
-                let effective = candidate_store.height_for(key);
+                };
                 (key.occurrence, effective)
             }
         };
 
         match self {
-            Self::Unbound(u) => {
-                u.pending_measurements = candidate_store;
-            }
+            Self::Unbound(u) => match op {
+                RowHeightOp::SetOverride {
+                    occurrence,
+                    height_subpx,
+                } => {
+                    if let Some(src) = source {
+                        u.pending_measurements.set_override_for_source(
+                            src.source_id(),
+                            occurrence,
+                            height_subpx,
+                        )?;
+                    } else {
+                        u.pending_measurements
+                            .set_override(occurrence, height_subpx)?;
+                    }
+                }
+                RowHeightOp::ClearOverride { occurrence } => {
+                    if let Some(src) = source {
+                        u.pending_measurements
+                            .clear_override_for_source(src.source_id(), occurrence);
+                    } else {
+                        u.pending_measurements.clear_override(occurrence);
+                    }
+                }
+                RowHeightOp::RecordMeasurement {
+                    key,
+                    height_subpx,
+                    reported,
+                } => {
+                    let applied =
+                        u.pending_measurements
+                            .insert_measurement(key, height_subpx, reported);
+                    debug_assert!(applied);
+                }
+            },
             Self::Bound(b) => {
                 if let Some(rank) = b.locate_occurrence_rank(source, occurrence) {
                     let anchor_pair = b.resolve_anchor_rank(source);
@@ -530,7 +572,31 @@ impl BoundDataset {
                     );
                     b.capture_scroll_anchor(*scroll_y, source);
                 }
-                b.measurements = candidate_store;
+                match op {
+                    RowHeightOp::SetOverride {
+                        occurrence,
+                        height_subpx,
+                    } => {
+                        let _ = b.measurements.set_override_for_source(
+                            b.source_id,
+                            occurrence,
+                            height_subpx,
+                        )?;
+                    }
+                    RowHeightOp::ClearOverride { occurrence } => {
+                        b.measurements.clear_override(occurrence);
+                    }
+                    RowHeightOp::RecordMeasurement {
+                        key,
+                        height_subpx,
+                        reported,
+                    } => {
+                        let applied =
+                            b.measurements
+                                .insert_measurement(key, height_subpx, reported);
+                        debug_assert!(applied);
+                    }
+                }
             }
         }
         Ok(true)
@@ -546,7 +612,13 @@ impl BoundDataset {
         let source_changed = self.is_source_switch(incoming_source);
         let pre_prepare_anchor = match self {
             Self::Bound(b) if !source_changed => {
-                b.compute_scroll_anchor(ctx.scroll_y, Some(source))
+                if b.prepared.validate_lease(source).is_ok() {
+                    b.compute_scroll_anchor(ctx.scroll_y, Some(source))
+                } else if b.cached_anchor.is_some() && b.anchor_scroll_y == Some(ctx.scroll_y) {
+                    (b.scroll_anchor, b.cached_anchor)
+                } else {
+                    b.compute_scroll_anchor(ctx.scroll_y, None)
+                }
             }
             _ => (None, None),
         };
@@ -681,11 +753,11 @@ impl BoundDataset {
         scroll_y: &mut SubPx,
     ) -> &PreparedView {
         let default_h = self.default_row_height_subpx();
-        if candidate.source_changed {
+        let bound = if candidate.source_changed {
             // Atomic full replacement: physically impossible to leak any old-source field.
             let fresh_measurements =
                 RowMeasurementStore::new(default_h).expect("validated default row height");
-            let mut bound = Box::new(BoundViewState {
+            *self = Self::Bound(Box::new(BoundViewState {
                 default_row_height_subpx: default_h,
                 source_id: candidate.incoming_source,
                 prepared: candidate.prepared,
@@ -696,17 +768,19 @@ impl BoundDataset {
                 measurements: fresh_measurements,
                 scroll_anchor: None,
                 cached_anchor: None,
+                anchor_scroll_y: None,
                 cached_focus_rank: None,
                 cached_edit_rank: None,
                 page_tracker: PageRequestTracker::new(DEFAULT_PAGE_IN_FLIGHT),
                 view_epoch: candidate.view_epoch,
-            });
+            }));
             *scroll_y = SubPx::ZERO;
-            bound.capture_scroll_anchor(*scroll_y, Some(source));
-            bound.refresh_resident_caches(source, ctx.focus, ctx.edit);
-            *self = Self::Bound(bound);
+            match self {
+                Self::Bound(b) => b,
+                Self::Unbound(_) => unreachable!(),
+            }
         } else {
-            let bound = match self {
+            match self {
                 Self::Bound(b) => {
                     b.measurements.retain_source(candidate.incoming_source);
                     if candidate.data_changed || candidate.view_epoch != b.view_epoch {
@@ -759,6 +833,7 @@ impl BoundDataset {
                         measurements,
                         scroll_anchor: None,
                         cached_anchor: None,
+                        anchor_scroll_y: None,
                         cached_focus_rank: None,
                         cached_edit_rank: None,
                         page_tracker,
@@ -769,19 +844,19 @@ impl BoundDataset {
                         Self::Unbound(_) => unreachable!(),
                     }
                 }
-            };
-            let anchor_pair = bound.resolve_anchor_rank(Some(source));
-            *scroll_y = reconcile_scroll_anchor(
-                &bound.row_axis,
-                ctx.body_height_subpx,
-                *scroll_y,
-                ctx.anchor_mode,
-                anchor_pair,
-                0,
-            );
-            bound.capture_scroll_anchor(*scroll_y, Some(source));
-            bound.refresh_resident_caches(source, ctx.focus, ctx.edit);
-        }
+            }
+        };
+        let anchor_pair = bound.resolve_anchor_rank(Some(source));
+        *scroll_y = reconcile_scroll_anchor(
+            &bound.row_axis,
+            ctx.body_height_subpx,
+            *scroll_y,
+            ctx.anchor_mode,
+            anchor_pair,
+            0,
+        );
+        bound.capture_scroll_anchor(*scroll_y, Some(source));
+        bound.refresh_resident_caches(source, ctx.focus, ctx.edit);
         match self {
             Self::Bound(b) => &b.prepared,
             Self::Unbound(_) => unreachable!("just bound"),
@@ -839,25 +914,25 @@ impl BoundDataset {
         &mut self,
         focus: FocusTarget,
         focus_changed: bool,
+        focus_hit_rank: Option<ViewRank>,
         edit: Option<EditSessionId>,
         edit_changed: bool,
-        hit_rank: Option<ViewRank>,
+        edit_hit_rank: Option<ViewRank>,
     ) {
         let Self::Bound(b) = self else {
             return;
         };
-        if let Some(rank) = hit_rank {
-            if focus_changed {
-                b.cached_focus_rank = Some((focus, rank));
-            }
-            if let Some(sid) = edit
-                && edit_changed
+        if focus_changed {
+            b.cached_focus_rank = focus_hit_rank.map(|rank| (focus, rank));
+        }
+        if let Some(sid) = edit {
+            if edit_changed
+                && let Some(rank) = edit_hit_rank
                 && b.cached_edit_rank.is_none_or(|(cached, _)| cached != sid)
             {
                 b.cached_edit_rank = Some((sid, rank));
             }
-        }
-        if edit.is_none() {
+        } else {
             b.cached_edit_rank = None;
         }
     }

@@ -14,7 +14,7 @@ use core::mem::size_of;
 use gridloom_core::{
     CellPatch, CellValue, Count, DataSource, FieldId, GridError, OccurrenceId, OwnedValue, Read,
     RecordVersion, RowId, SourceCapabilities, SourceId, SubtreeCoverage, TreeNodeMeta,
-    TreeTopologySource, WriteOutcome,
+    TreeTopologySource, VersionScope, WriteOutcome,
 };
 
 /// Zero-copy **read-only** lease over an existing slice `&[T]`.
@@ -28,6 +28,7 @@ use gridloom_core::{
 pub struct SliceSource<'a, T, F, K = fn(&T, usize) -> RowId> {
     source_id: SourceId,
     revision: u64,
+    order_revision: Option<u64>,
     rows: &'a [T],
     cell_fn: F,
     key_fn: K,
@@ -58,6 +59,7 @@ where
         Self {
             source_id,
             revision,
+            order_revision: None,
             rows,
             cell_fn,
             key_fn: default_slice_row_id::<T>,
@@ -71,6 +73,14 @@ where
     F: for<'r> Fn(&'r T, FieldId) -> CellValue<'r>,
     K: Fn(&T, usize) -> RowId,
 {
+    /// Declares an explicit structural order revision when the host tracks row insertions,
+    /// removals, and reorders independently from cell-value revisions.
+    #[must_use]
+    pub const fn with_order_revision(mut self, order_revision: u64) -> Self {
+        self.order_revision = Some(order_revision);
+        self
+    }
+
     /// Replaces the row-ID extractor with a stable primary-key function (linear fallback on non-ordinal IDs).
     pub fn with_row_id<K2>(self, key_fn: K2) -> SliceSource<'a, T, F, K2>
     where
@@ -79,6 +89,7 @@ where
         SliceSource {
             source_id: self.source_id,
             revision: self.revision,
+            order_revision: self.order_revision,
             rows: self.rows,
             cell_fn: self.cell_fn,
             key_fn,
@@ -99,6 +110,7 @@ where
         SliceSource {
             source_id: self.source_id,
             revision: self.revision,
+            order_revision: self.order_revision,
             rows: self.rows,
             cell_fn: self.cell_fn,
             key_fn,
@@ -177,7 +189,7 @@ where
     }
 
     fn order_revision(&self) -> Option<u64> {
-        Some(0)
+        self.order_revision
     }
 }
 
@@ -457,6 +469,10 @@ impl DataSource for OwnedTableSource {
     fn record_version(&self, row: RowId) -> Read<RecordVersion> {
         self.find_row_index(row)
             .map_or(Read::Missing, |idx| Read::Value(self.rows[idx].version))
+    }
+
+    fn version_scope(&self) -> Option<VersionScope> {
+        Some(VersionScope::Row)
     }
 
     fn cell(&self, row: RowId, field: FieldId) -> Read<CellValue<'_>> {
@@ -745,6 +761,10 @@ impl DataSource for OwnedTreeSource {
 
     fn record_version(&self, row: RowId) -> Read<RecordVersion> {
         self.entities.record_version(row)
+    }
+
+    fn version_scope(&self) -> Option<VersionScope> {
+        Some(VersionScope::Row)
     }
 
     fn cell(&self, row: RowId, field: FieldId) -> Read<CellValue<'_>> {

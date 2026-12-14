@@ -15,7 +15,7 @@ Gridloom is a pure-Rust (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`), rende
      ├── Identity & Contracts   (id, units, error, source)
      ├── Table View Pipeline    (column, plan, tree, pipeline)
      ├── Axis & Geometry        (axis, geometry)
-     ├── Interaction & Edits    (selection, edit, gesture, interaction, clipboard)
+     ├── Interaction & Edits    (selection, edit, protocol, gesture, interaction, clipboard)
      └── State Machines & API   (layout_state, dataset, table_view, engine)
 ```
 

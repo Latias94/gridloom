@@ -2,394 +2,27 @@
 
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
-use core::ops::{BitOr, BitOrAssign};
 
 use crate::edit::{
     CellPatch, EditPhase, EditSession, HistoryConflict, HistoryDirection, HistoryOwner,
     InFlightWrite, InFlightWriteTable, UndoStack, ValidatedPatchBatch, VerifiedSettlement,
     VersionScope, WriteOriginKind, WriteOutcome,
 };
-use crate::error::{CapacityError, CapacityKind, GridError};
+use crate::error::{CapacityError, GridError};
 use crate::gesture::{ReduceStep, StagedEffects};
 use crate::id::{
-    ColId, DisplayKey, EditSessionId, FieldId, FrameToken, OccurrenceId, PointerId, RecordVersion,
-    RequestId, RowId, TxId, ViewRank, VisualOrigin, WriteTarget,
+    DisplayKey, EditSessionId, FieldId, PointerId, RecordVersion, RequestId, RowId, SourceId, TxId,
+    VisualOrigin, WriteTarget,
 };
 use crate::selection::{FocusTarget, SelectionModel};
 use crate::source::OwnedValue;
-use crate::units::{PinZone, SUBPX_PER_PX};
+use crate::units::SUBPX_PER_PX;
 
 pub use crate::gesture::GestureFsm;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Modifiers(pub u8);
-
-impl Modifiers {
-    pub const NONE: Self = Self(0);
-    pub const SHIFT: Self = Self(1 << 0);
-    pub const CTRL: Self = Self(1 << 1);
-    pub const ALT: Self = Self(1 << 2);
-    pub const META: Self = Self(1 << 3);
-
-    pub const fn contains(self, flag: Self) -> bool {
-        self.0 & flag.0 == flag.0
-    }
-
-    pub const fn primary(self) -> bool {
-        self.contains(Self::CTRL) || self.contains(Self::META)
-    }
-}
-
-impl BitOr for Modifiers {
-    type Output = Self;
-
-    fn bitor(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PointerButton {
-    Primary,
-    Secondary,
-    Middle,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CursorHint {
-    #[default]
-    Default,
-    ColResize,
-    Grab,
-    Grabbing,
-    Text,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KeyCode {
-    ArrowUp,
-    ArrowDown,
-    ArrowLeft,
-    ArrowRight,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Enter,
-    Escape,
-    Tab,
-    F2,
-    Space,
-    Copy,
-    Paste,
-    Cut,
-    Undo,
-    Redo,
-    SelectAll,
-    Char(char),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WheelUnit {
-    SubPx,
-    Lines,
-    Pages,
-}
-
-/// The hit resolved against the current frame, carrying its originating [`FrameToken`]
-/// so stale or cross-source hits are rejected before touching reducer state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum HitHint {
-    #[default]
-    Empty,
-    ResizeHandle {
-        token: FrameToken,
-        col_id: ColId,
-        pin: PinZone,
-        current_width_subpx: u32,
-    },
-    Header {
-        token: FrameToken,
-        col_id: ColId,
-        pin: PinZone,
-        display_col: u32,
-    },
-    TreeChevron {
-        token: FrameToken,
-        occurrence: OccurrenceId,
-    },
-    BodyCell {
-        token: FrameToken,
-        rank: ViewRank,
-        key: DisplayKey,
-        row: RowId,
-        version: RecordVersion,
-        display_col: u32,
-        col_id: ColId,
-        field: FieldId,
-        editable: bool,
-    },
-}
-
-impl HitHint {
-    /// Returns the originating [`FrameToken`] for any non-empty hit.
-    pub const fn token(&self) -> Option<FrameToken> {
-        match *self {
-            Self::Empty => None,
-            Self::ResizeHandle { token, .. }
-            | Self::Header { token, .. }
-            | Self::TreeChevron { token, .. }
-            | Self::BodyCell { token, .. } => Some(token),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReduceContext {
-    pub token: FrameToken,
-    pub col_order_epoch: u64,
-    pub row_count: u64,
-    pub col_count: u32,
-    pub center_x0_subpx: i64,
-    pub center_x1_subpx: i64,
-    /// Whether the active data source supports atomic revisioned writes for Grid-owned history.
-    pub can_write_history: bool,
-    pub hit: HitHint,
-}
-
-impl Default for ReduceContext {
-    fn default() -> Self {
-        Self {
-            token: FrameToken::default(),
-            col_order_epoch: 0,
-            row_count: 0,
-            col_count: 0,
-            center_x0_subpx: 0,
-            center_x1_subpx: 0,
-            can_write_history: true,
-            hit: HitHint::Empty,
-        }
-    }
-}
-
-impl ReduceContext {
-    pub(crate) fn cell_position(&self) -> Option<(u64, u32)> {
-        match self.hit {
-            HitHint::BodyCell {
-                rank, display_col, ..
-            } if rank.0 < self.row_count && display_col < self.col_count => {
-                Some((rank.0, display_col))
-            }
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Input<'a> {
-    PointerDown {
-        pointer: PointerId,
-        x_subpx: i64,
-        y_subpx: i64,
-        button: PointerButton,
-        click_count: u8,
-        modifiers: Modifiers,
-    },
-    PointerMove {
-        pointer: PointerId,
-        x_subpx: i64,
-        y_subpx: i64,
-        modifiers: Modifiers,
-    },
-    PointerUp {
-        pointer: PointerId,
-        x_subpx: i64,
-        y_subpx: i64,
-        button: PointerButton,
-        modifiers: Modifiers,
-    },
-    PointerCancel {
-        pointer: PointerId,
-    },
-    Wheel {
-        dx_subpx: i64,
-        dy_subpx: i64,
-        unit: WheelUnit,
-        modifiers: Modifiers,
-    },
-    KeyDown {
-        key: KeyCode,
-        modifiers: Modifiers,
-        ime_composing: bool,
-    },
-    /// The overlay's current draft, including any in-progress composition.
-    TextInput {
-        text: &'a str,
-        ime_composing: bool,
-    },
-    ImeComposition {
-        active: bool,
-    },
-    AnimationTick {
-        dt_ms: u16,
-    },
-    ValidationReply {
-        session_id: EditSessionId,
-        draft_rev: u64,
-        req_id: RequestId,
-        valid: bool,
-    },
-    WriteReply {
-        tx_id: TxId,
-        outcome: WriteOutcome,
-    },
-    FocusLost,
-}
-
-impl Input<'_> {
-    fn pointer(&self) -> Option<PointerId> {
-        match *self {
-            Self::PointerDown { pointer, .. }
-            | Self::PointerMove { pointer, .. }
-            | Self::PointerUp { pointer, .. }
-            | Self::PointerCancel { pointer } => Some(pointer),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct DirtyFlags(pub u16);
-
-impl DirtyFlags {
-    pub const NONE: Self = Self(0);
-    pub const GEOMETRY: Self = Self(1 << 0);
-    pub const SELECTION: Self = Self(1 << 1);
-    pub const FOCUS: Self = Self(1 << 2);
-    pub const EDIT: Self = Self(1 << 3);
-    pub const HISTORY: Self = Self(1 << 4);
-    pub const VIEW: Self = Self(1 << 5);
-    pub const COLUMNS: Self = Self(1 << 6);
-
-    pub const fn contains(self, flag: Self) -> bool {
-        self.0 & flag.0 == flag.0
-    }
-
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-impl BitOr for DirtyFlags {
-    type Output = Self;
-
-    fn bitor(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-}
-
-impl BitOrAssign for DirtyFlags {
-    fn bitor_assign(&mut self, other: Self) {
-        *self = *self | other;
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effect {
-    NeedsRedraw,
-    CapturePointer(PointerId),
-    ReleasePointer(PointerId),
-    RequestTick(bool),
-    CursorChanged(CursorHint),
-    ScrollBy {
-        dx_subpx: i64,
-        dy_subpx: i64,
-    },
-    /// The owner resolves the original value under a read lease before accepting editor input.
-    BeginEditOverlay {
-        session_id: EditSessionId,
-        origin: VisualOrigin,
-        seed_char: Option<char>,
-    },
-    CloseEditOverlay {
-        session_id: EditSessionId,
-    },
-    RequestValidation {
-        session_id: EditSessionId,
-        draft_rev: u64,
-        req_id: RequestId,
-    },
-    ApplyWrite {
-        tx_id: TxId,
-        atomic: bool,
-    },
-    RequestClipboardCopy {
-        max_bytes: usize,
-    },
-    ColumnResizePreview {
-        col: ColId,
-        width_subpx: u32,
-    },
-    ColumnResizeCommit {
-        col: ColId,
-        width_subpx: u32,
-    },
-    ColumnResizeCancel {
-        col: ColId,
-        original_width_subpx: u32,
-    },
-    ToggleSort {
-        col: ColId,
-        additive: bool,
-    },
-    ToggleExpand {
-        occurrence: OccurrenceId,
-    },
-    HostUndoRequest,
-    HostRedoRequest,
-    HistoryConflict(HistoryConflict),
-    InvalidateSourceCache,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EffectQueue {
-    max_capacity: usize,
-    items: Vec<Effect>,
-}
-
-impl EffectQueue {
-    pub const fn new(max_capacity: usize) -> Self {
-        Self {
-            max_capacity,
-            items: Vec::new(),
-        }
-    }
-
-    pub fn remaining(&self) -> usize {
-        self.max_capacity - self.items.len()
-    }
-
-    pub fn as_slice(&self) -> &[Effect] {
-        &self.items
-    }
-
-    pub fn clear(&mut self) {
-        self.items.clear();
-    }
-
-    pub fn try_push_slice(&mut self, batch: &[Effect]) -> Result<(), CapacityError> {
-        let available = self.remaining();
-        if batch.len() > available {
-            return Err(CapacityError {
-                kind: CapacityKind::Effects,
-                required: batch.len(),
-                available,
-            });
-        }
-        self.items.extend_from_slice(batch);
-        Ok(())
-    }
-}
+pub use crate::protocol::{
+    CursorHint, DirtyFlags, Effect, EffectQueue, HitHint, Input, KeyCode, Modifiers, PointerButton,
+    ReduceContext, WheelUnit,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InteractionState {
@@ -398,6 +31,8 @@ pub struct InteractionState {
     pub edit: Option<EditSession>,
     pub in_flight: InFlightWriteTable,
     history_owner: HistoryOwner,
+    bound_source: Option<SourceId>,
+    source_version_scope: Option<VersionScope>,
     undo: Option<UndoStack>,
     last_history_conflict: Option<HistoryConflict>,
     next_session_id: u64,
@@ -420,6 +55,8 @@ impl InteractionState {
             edit: None,
             in_flight: InFlightWriteTable::default(),
             history_owner,
+            bound_source: None,
+            source_version_scope: None,
             undo: match history_owner {
                 HistoryOwner::Grid(budget) => Some(UndoStack::new(budget)),
                 HistoryOwner::Host | HistoryOwner::Disabled => None,
@@ -434,6 +71,32 @@ impl InteractionState {
 
     pub const fn history_owner(&self) -> HistoryOwner {
         self.history_owner
+    }
+
+    pub const fn version_scope(&self) -> Option<VersionScope> {
+        self.source_version_scope
+    }
+
+    /// Configures an explicit [`VersionScope`] for write receipt validation when
+    /// `history_owner` is [`HistoryOwner::Host`] or [`HistoryOwner::Disabled`].
+    pub fn set_version_scope(&mut self, scope: Option<VersionScope>) {
+        self.source_version_scope = scope;
+    }
+
+    /// Returns the effective [`VersionScope`] applied to newly submitted writes.
+    pub const fn effective_version_scope(&self) -> VersionScope {
+        match self.history_owner {
+            HistoryOwner::Grid(budget) => budget.version_scope,
+            HistoryOwner::Host | HistoryOwner::Disabled => match self.source_version_scope {
+                Some(scope) => scope,
+                None => VersionScope::Field,
+            },
+        }
+    }
+
+    pub(crate) fn bind_source(&mut self, source: SourceId, version_scope: Option<VersionScope>) {
+        self.bound_source = Some(source);
+        self.source_version_scope = version_scope;
     }
 
     pub fn undo(&self) -> Option<&UndoStack> {
@@ -479,7 +142,14 @@ impl InteractionState {
         {
             return Err(GridError::InvalidInput);
         }
-        let batch = ValidatedPatchBatch::try_new(patches)?;
+        let scope = self.effective_version_scope();
+        let batch = ValidatedPatchBatch::try_new_for_scope(patches, scope)?;
+        if self
+            .bound_source
+            .is_some_and(|bound| bound != batch.source())
+        {
+            return Err(GridError::InvalidInput);
+        }
         let Some((tx_id, next_id)) = self.available_tx_id() else {
             return Err(GridError::IdExhausted);
         };
@@ -490,6 +160,7 @@ impl InteractionState {
             session_id: None,
             origin_kind: WriteOriginKind::Paste,
             atomic,
+            version_scope: scope,
             patches: batch.into_patches(),
         });
         debug_assert!(inserted);
@@ -565,7 +236,7 @@ impl InteractionState {
     }
 
     /// Stage the complete effect batch before committing any reducer state.
-    /// Rejects any non-empty [`HitHint`] whose originating [`FrameToken`] does not match `ctx.token`.
+    /// Rejects any non-empty [`HitHint`] whose originating [`FrameToken`](crate::id::FrameToken) does not match `ctx.token`.
     pub fn reduce(
         &mut self,
         input: Input<'_>,
@@ -578,7 +249,11 @@ impl InteractionState {
         {
             return Ok(DirtyFlags::NONE);
         }
-        let sanitized_ctx = if ctx.hit.token().is_some_and(|token| token != ctx.token) {
+        let stale_hit = ctx.hit.token().is_some_and(|token| token != ctx.token);
+        if stale_hit && matches!(input, Input::PointerDown { .. }) {
+            return Ok(DirtyFlags::NONE);
+        }
+        let sanitized_ctx = if stale_hit {
             ReduceContext {
                 hit: HitHint::Empty,
                 ..*ctx
@@ -693,6 +368,7 @@ impl InteractionState {
                     start_x_subpx: x_subpx,
                     initial_width_subpx: current_width_subpx,
                     current_width_subpx,
+                    previewed: false,
                 };
                 Ok(dirty)
             }
@@ -756,6 +432,7 @@ impl InteractionState {
                     pointer,
                     view_epoch: ctx.token.view_epoch,
                     col_order_epoch: ctx.col_order_epoch,
+                    last_x_subpx: x_subpx,
                     auto_scroll_x_per_sec: 0,
                 };
                 Ok(dirty)
@@ -826,14 +503,15 @@ impl InteractionState {
             KeyCode::Escape => self.cancel(self.gesture == GestureFsm::Idle, step),
             KeyCode::Enter | KeyCode::Tab if self.edit.is_some() => self.request_validation(step),
             KeyCode::Undo | KeyCode::Redo => self.request_history(key == KeyCode::Undo, step),
-            KeyCode::Copy => step.commit(
-                &mut self.selection,
-                DirtyFlags::NONE,
-                [Effect::RequestClipboardCopy {
-                    max_bytes: self.clipboard_max_bytes,
-                }]
-                .into(),
-            ),
+            KeyCode::Copy if !matches!(self.gesture, GestureFsm::ResizingCol { .. }) => step
+                .commit(
+                    &mut self.selection,
+                    DirtyFlags::NONE,
+                    [Effect::RequestClipboardCopy {
+                        max_bytes: self.clipboard_max_bytes,
+                    }]
+                    .into(),
+                ),
             KeyCode::SelectAll => {
                 let dirty = step.commit(&mut self.selection, DirtyFlags::SELECTION, [].into())?;
                 self.selection
@@ -915,6 +593,29 @@ impl InteractionState {
                 );
                 Ok(dirty)
             }
+            FocusTarget::None => {
+                let HitHint::BodyCell {
+                    key, row, col_id, ..
+                } = step.ctx.hit
+                else {
+                    return Ok(DirtyFlags::NONE);
+                };
+                if !key.is_writable() || self.lead_cell(step.ctx) != step.ctx.cell_position() {
+                    return Ok(DirtyFlags::NONE);
+                }
+                let dirty = step.commit(
+                    &mut self.selection,
+                    DirtyFlags::SELECTION | DirtyFlags::FOCUS,
+                    [].into(),
+                )?;
+                self.selection.focus = FocusTarget::Cell { key, col: col_id };
+                self.selection.toggle_row_selection(
+                    row,
+                    step.ctx.token.source,
+                    step.ctx.token.view_epoch,
+                );
+                Ok(dirty)
+            }
             _ => Ok(DirtyFlags::NONE),
         }
     }
@@ -934,11 +635,16 @@ impl InteractionState {
         }
     }
 
-    fn lead_cell(&self, ctx: &ReduceContext) -> Option<(u64, u32)> {
+    pub(crate) fn visual_lead_cell(
+        &self,
+        view_epoch: u64,
+        col_order_epoch: u64,
+        row_count: u64,
+        col_count: u32,
+    ) -> Option<(u64, u32)> {
         let ranges = &self.selection.ranges;
         let ((anchor_row, anchor_col), current) = ranges.anchor.zip(ranges.current)?;
-        if (ranges.view_epoch, ranges.col_order_epoch)
-            != (ctx.token.view_epoch, ctx.col_order_epoch)
+        if (ranges.view_epoch, ranges.col_order_epoch) != (view_epoch, col_order_epoch)
             || current.is_empty()
         {
             return None;
@@ -953,7 +659,16 @@ impl InteractionState {
         } else {
             current.col_start
         };
-        (row < ctx.row_count && col < ctx.col_count).then_some((row, col))
+        (row < row_count && col < col_count).then_some((row, col))
+    }
+
+    fn lead_cell(&self, ctx: &ReduceContext) -> Option<(u64, u32)> {
+        self.visual_lead_cell(
+            ctx.token.view_epoch,
+            ctx.col_order_epoch,
+            ctx.row_count,
+            ctx.col_count,
+        )
     }
 
     fn navigate(
@@ -1137,6 +852,7 @@ impl InteractionState {
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let tx = self.available_tx_id();
+        let version_scope = self.effective_version_scope();
         let blocked_by_in_flight = self.in_flight.history_write_pending()
             || (matches!(self.history_owner, HistoryOwner::Grid(_)) && !self.in_flight.is_empty());
         let Some(edit) = self.edit.as_mut().filter(|edit| {
@@ -1164,6 +880,7 @@ impl InteractionState {
                 session_id: Some(session_id),
                 origin_kind: WriteOriginKind::Edit,
                 atomic: true,
+                version_scope,
                 patches: vec![patch],
             });
             debug_assert!(inserted);
@@ -1242,6 +959,7 @@ impl InteractionState {
                     tx_id,
                     session_id: None,
                     atomic: true,
+                    version_scope: budget.version_scope,
                     patches,
                     origin_kind: if undo {
                         WriteOriginKind::Undo
@@ -1264,12 +982,16 @@ impl InteractionState {
         let Some(write) = self.in_flight.get(tx_id) else {
             return Ok(DirtyFlags::NONE);
         };
-        let version_scope = match self.history_owner {
-            HistoryOwner::Grid(budget) => budget.version_scope,
-            HistoryOwner::Host | HistoryOwner::Disabled => VersionScope::Row,
-        };
+        let write_source = write.patches.first().map(|p| p.target.source);
+        if write_source != Some(step.ctx.token.source)
+            || self
+                .bound_source
+                .is_some_and(|bound| Some(bound) != write_source)
+        {
+            return Ok(DirtyFlags::NONE);
+        }
         // Single verification gate: rejects spoofed/misrouted receipts BEFORE mutating state.
-        let Some(verified) = write.verify_outcome(&outcome, version_scope) else {
+        let Some(verified) = write.verify_outcome(&outcome) else {
             return Ok(DirtyFlags::NONE);
         };
 
@@ -1286,30 +1008,49 @@ impl InteractionState {
             WriteOriginKind::Redo => Some(HistoryDirection::Redo),
             WriteOriginKind::Edit | WriteOriginKind::Paste => None,
         };
-        let history_conflict = match verified {
+        let (history_conflict, atomic_violation_effect) = match verified {
             VerifiedSettlement::Conflict {
                 target,
                 actual_version,
-            } => history_direction.map(|direction| HistoryConflict {
-                direction,
-                tx_id,
-                target,
-                actual_version,
-            }),
+            } => (
+                history_direction.map(|direction| HistoryConflict {
+                    direction,
+                    tx_id,
+                    target,
+                    actual_version,
+                }),
+                None,
+            ),
             VerifiedSettlement::PartialCommit {
                 failed_target,
                 actual_version,
                 atomic_violation,
                 ..
-            } => history_direction
-                .or(atomic_violation.then_some(HistoryDirection::Undo))
-                .map(|direction| HistoryConflict {
-                    direction,
-                    tx_id,
-                    target: failed_target,
-                    actual_version,
-                }),
-            VerifiedSettlement::Committed | VerifiedSettlement::CancelledByBackend => None,
+            } => {
+                if let Some(direction) = history_direction {
+                    (
+                        Some(HistoryConflict {
+                            direction,
+                            tx_id,
+                            target: failed_target,
+                            actual_version,
+                        }),
+                        None,
+                    )
+                } else if atomic_violation {
+                    (
+                        None,
+                        Some(Effect::AtomicWriteViolated {
+                            tx_id,
+                            target: failed_target,
+                            actual_version,
+                        }),
+                    )
+                } else {
+                    (None, None)
+                }
+            }
+            VerifiedSettlement::Committed | VerifiedSettlement::CancelledByBackend => (None, None),
         };
         let committed = matches!(verified, VerifiedSettlement::Committed);
         let partially_committed = matches!(verified, VerifiedSettlement::PartialCommit { .. });
@@ -1328,6 +1069,9 @@ impl InteractionState {
         }
         if let Some(conflict) = history_conflict {
             staged.push(Effect::HistoryConflict(conflict));
+        }
+        if let Some(violation) = atomic_violation_effect {
+            staged.push(violation);
         }
         if matches!(self.history_owner, HistoryOwner::Grid(_))
             && (committed || partially_committed || history_direction.is_some())
@@ -1444,7 +1188,9 @@ mod tests {
 
     use super::*;
     use crate::edit::HistoryBudget;
-    use crate::id::SourceId;
+    use crate::error::CapacityKind;
+    use crate::id::{ColId, FrameToken, OccurrenceId, ViewRank};
+    use crate::units::PinZone;
 
     fn base_token() -> FrameToken {
         FrameToken {

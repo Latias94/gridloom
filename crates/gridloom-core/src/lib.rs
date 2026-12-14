@@ -21,6 +21,7 @@ pub mod interaction;
 mod layout_state;
 pub mod pipeline;
 pub mod plan;
+mod protocol;
 pub mod selection;
 pub mod source;
 pub mod table_view;

@@ -2,7 +2,7 @@
 
 use crate::error::CapacityError;
 use crate::id::{ColId, PointerId};
-use crate::interaction::{CursorHint, DirtyFlags, Effect, EffectQueue, HitHint, ReduceContext};
+use crate::protocol::{CursorHint, DirtyFlags, Effect, EffectQueue, HitHint, ReduceContext};
 use crate::selection::SelectionModel;
 use crate::units::SUBPX_PER_PX;
 
@@ -93,11 +93,13 @@ pub enum GestureFsm {
         start_x_subpx: i64,
         initial_width_subpx: u32,
         current_width_subpx: u32,
+        previewed: bool,
     },
     BoxSelecting {
         pointer: PointerId,
         view_epoch: u64,
         col_order_epoch: u64,
+        last_x_subpx: i64,
         auto_scroll_x_per_sec: i64,
     },
 }
@@ -195,9 +197,7 @@ impl GestureFsm {
                 if layout_epoch != ctx.token.layout_epoch {
                     return self.cancel_gesture(selection, step);
                 }
-                let width = (i128::from(initial_width_subpx) + i128::from(x_subpx)
-                    - i128::from(start_x_subpx))
-                .clamp(1, i128::from(u32::MAX)) as u32;
+                let width = resized_width_subpx(initial_width_subpx, start_x_subpx, x_subpx);
                 if width == current_width_subpx {
                     return Ok(DirtyFlags::NONE);
                 }
@@ -212,10 +212,12 @@ impl GestureFsm {
                 )?;
                 if let Self::ResizingCol {
                     current_width_subpx,
+                    previewed,
                     ..
                 } = self
                 {
                     *current_width_subpx = width;
+                    *previewed = true;
                 }
                 Ok(dirty)
             }
@@ -244,10 +246,12 @@ impl GestureFsm {
                     staged,
                 )?;
                 if let Self::BoxSelecting {
+                    last_x_subpx,
                     auto_scroll_x_per_sec,
                     ..
                 } = self
                 {
+                    *last_x_subpx = x_subpx;
                     *auto_scroll_x_per_sec = speed;
                 }
                 if let Some((row, col)) = position {
@@ -276,17 +280,30 @@ impl GestureFsm {
             Self::ResizingCol {
                 col,
                 layout_epoch,
-                current_width_subpx,
+                start_x_subpx,
+                initial_width_subpx,
+                previewed,
                 ..
             } => {
                 if layout_epoch != ctx.token.layout_epoch {
                     return self.cancel_gesture(selection, step);
                 }
-                staged.push(Effect::ColumnResizeCommit {
-                    col,
-                    width_subpx: current_width_subpx,
-                });
-                DirtyFlags::GEOMETRY | DirtyFlags::COLUMNS
+                let final_width = resized_width_subpx(initial_width_subpx, start_x_subpx, x_subpx);
+                if final_width != initial_width_subpx {
+                    staged.push(Effect::ColumnResizeCommit {
+                        col,
+                        width_subpx: final_width,
+                    });
+                    DirtyFlags::GEOMETRY | DirtyFlags::COLUMNS
+                } else if previewed {
+                    staged.push(Effect::ColumnResizeCancel {
+                        col,
+                        original_width_subpx: initial_width_subpx,
+                    });
+                    DirtyFlags::GEOMETRY | DirtyFlags::COLUMNS
+                } else {
+                    DirtyFlags::NONE
+                }
             }
             Self::PressingHeader {
                 col,
@@ -327,7 +344,7 @@ impl GestureFsm {
         Ok(dirty)
     }
 
-    /// Drives horizontal drag auto-scrolling on `AnimationTick`.
+    /// Drives horizontal drag auto-scrolling on `AnimationTick`, revalidating the current hot zone.
     pub(crate) fn handle_animation_tick(
         &mut self,
         dt_ms: u16,
@@ -337,6 +354,7 @@ impl GestureFsm {
         let Self::BoxSelecting {
             view_epoch,
             col_order_epoch,
+            last_x_subpx,
             auto_scroll_x_per_sec,
             ..
         } = *self
@@ -346,35 +364,62 @@ impl GestureFsm {
         if !Self::can_extend_selection(selection, view_epoch, col_order_epoch, step.ctx) {
             return self.cancel_gesture(selection, step);
         }
-        if auto_scroll_x_per_sec != 0 && hot_zone_width(step.ctx) == 0 {
-            let dirty = step.commit(
-                selection,
-                DirtyFlags::NONE,
-                [Effect::RequestTick(false)].into(),
-            )?;
-            if let Self::BoxSelecting {
-                auto_scroll_x_per_sec,
-                ..
-            } = self
-            {
-                *auto_scroll_x_per_sec = 0;
+        let speed = auto_scroll_speed(last_x_subpx, step.ctx);
+        if speed == 0 {
+            if auto_scroll_x_per_sec != 0 {
+                let dirty = step.commit(
+                    selection,
+                    DirtyFlags::NONE,
+                    [Effect::RequestTick(false)].into(),
+                )?;
+                if let Self::BoxSelecting {
+                    auto_scroll_x_per_sec,
+                    ..
+                } = self
+                {
+                    *auto_scroll_x_per_sec = 0;
+                }
+                return Ok(dirty);
             }
-            return Ok(dirty);
-        }
-        let dx = auto_scroll_x_per_sec.saturating_mul(i64::from(dt_ms)) / 1_000;
-        if dx == 0 {
             return Ok(DirtyFlags::NONE);
         }
-        step.commit(
-            selection,
-            DirtyFlags::GEOMETRY,
-            [Effect::ScrollBy {
+        let dx = speed.saturating_mul(i64::from(dt_ms)) / 1_000;
+        let position = step.ctx.cell_position();
+        let mut staged = StagedEffects::from([]);
+        let mut dirty = DirtyFlags::NONE;
+        if dx != 0 {
+            staged.push(Effect::ScrollBy {
                 dx_subpx: dx,
                 dy_subpx: 0,
-            }]
-            .into(),
-        )
+            });
+            dirty |= DirtyFlags::GEOMETRY;
+        }
+        if position.is_some() {
+            dirty |= DirtyFlags::SELECTION;
+        }
+        if dirty.is_empty() && speed == auto_scroll_x_per_sec {
+            return Ok(DirtyFlags::NONE);
+        }
+        let dirty = step.commit(selection, dirty, staged)?;
+        if let Self::BoxSelecting {
+            auto_scroll_x_per_sec,
+            ..
+        } = self
+        {
+            *auto_scroll_x_per_sec = speed;
+        }
+        if let Some((row, col)) = position {
+            selection
+                .ranges
+                .extend(view_epoch, col_order_epoch, row, col);
+        }
+        Ok(dirty)
     }
+}
+
+fn resized_width_subpx(initial_width_subpx: u32, start_x_subpx: i64, x_subpx: i64) -> u32 {
+    (i128::from(initial_width_subpx) + i128::from(x_subpx) - i128::from(start_x_subpx))
+        .clamp(1, i128::from(u32::MAX)) as u32
 }
 
 pub(crate) fn hot_zone_width(ctx: &ReduceContext) -> i64 {

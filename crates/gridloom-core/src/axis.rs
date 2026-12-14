@@ -458,11 +458,17 @@ struct MeasurementSlot {
     value: Option<Measurement>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OverrideEntry {
+    source: Option<SourceId>,
+    height_subpx: u32,
+}
+
 /// Keeps only the current measurement key per occurrence, separate from user overrides.
 #[derive(Clone, Debug)]
 pub struct RowMeasurementStore {
     default_height_subpx: u32,
-    override_height: BTreeMap<OccurrenceId, u32>,
+    override_height: BTreeMap<OccurrenceId, OverrideEntry>,
     measured: BTreeMap<OccurrenceId, MeasurementSlot>,
 }
 
@@ -482,11 +488,116 @@ impl RowMeasurementStore {
         height_subpx: u32,
     ) -> Result<Option<u32>, OverflowError> {
         validate_chunked_height(height_subpx)?;
-        Ok(self.override_height.insert(occurrence, height_subpx))
+        Ok(self
+            .override_height
+            .insert(
+                occurrence,
+                OverrideEntry {
+                    source: None,
+                    height_subpx,
+                },
+            )
+            .map(|e| e.height_subpx))
+    }
+
+    /// Records a source-scoped override so pre-bind overrides for one source cannot leak
+    /// into a different source on initial bind.
+    pub(crate) fn set_override_for_source(
+        &mut self,
+        source: SourceId,
+        occurrence: OccurrenceId,
+        height_subpx: u32,
+    ) -> Result<Option<u32>, OverflowError> {
+        validate_chunked_height(height_subpx)?;
+        Ok(self
+            .override_height
+            .insert(
+                occurrence,
+                OverrideEntry {
+                    source: Some(source),
+                    height_subpx,
+                },
+            )
+            .map(|e| e.height_subpx))
     }
 
     pub fn clear_override(&mut self, occurrence: OccurrenceId) -> Option<u32> {
-        self.override_height.remove(&occurrence)
+        self.override_height
+            .remove(&occurrence)
+            .map(|e| e.height_subpx)
+    }
+
+    pub(crate) fn clear_override_for_source(
+        &mut self,
+        source: SourceId,
+        occurrence: OccurrenceId,
+    ) -> Option<u32> {
+        if self
+            .override_height
+            .get(&occurrence)
+            .is_some_and(|e| e.source.is_none_or(|s| s == source))
+        {
+            self.override_height
+                .remove(&occurrence)
+                .map(|e| e.height_subpx)
+        } else {
+            None
+        }
+    }
+
+    /// Zero-clone validation helper for transactional `set_override`.
+    pub(crate) fn preview_set_override(height_subpx: u32) -> Result<u32, OverflowError> {
+        validate_chunked_height(height_subpx)?;
+        Ok(height_subpx)
+    }
+
+    /// Zero-clone fallback height computation for transactional `clear_override`.
+    pub(crate) fn preview_clear_override(
+        &self,
+        source: Option<SourceId>,
+        occurrence: OccurrenceId,
+    ) -> u32 {
+        match source {
+            Some(src) => self
+                .measured
+                .get(&occurrence)
+                .filter(|slot| slot.key.source == src)
+                .and_then(|slot| slot.value.map(|m| m.height_subpx))
+                .unwrap_or(self.default_height_subpx),
+            None => self
+                .measured
+                .get(&occurrence)
+                .and_then(|slot| slot.value.map(|m| m.height_subpx))
+                .unwrap_or(self.default_height_subpx),
+        }
+    }
+
+    /// Zero-clone validation and effective-height preview for transactional `insert_measurement`.
+    pub(crate) fn preview_measurement(
+        &self,
+        key: MeasurementKey,
+        height_subpx: u32,
+        reported: bool,
+    ) -> Option<u32> {
+        if validate_chunked_height(height_subpx).is_err() {
+            return None;
+        }
+        let slot = self.measured.get(&key.occurrence)?;
+        if slot.key != key {
+            return None;
+        }
+        let effective_measured = if reported || !slot.value.is_some_and(|v| v.reported) {
+            height_subpx
+        } else {
+            slot.value
+                .map_or(self.default_height_subpx, |v| v.height_subpx)
+        };
+        let effective = self
+            .override_height
+            .get(&key.occurrence)
+            .filter(|e| e.source.is_none_or(|s| s == key.source))
+            .map_or(effective_measured, |e| e.height_subpx);
+        Some(effective)
     }
 
     /// Registers the expected key before measurements are requested. Older revisions
@@ -543,7 +654,8 @@ impl RowMeasurementStore {
     pub fn height_for(&self, key: MeasurementKey) -> u32 {
         self.override_height
             .get(&key.occurrence)
-            .copied()
+            .filter(|e| e.source.is_none_or(|s| s == key.source))
+            .map(|e| e.height_subpx)
             .or_else(|| {
                 let slot = self.measured.get(&key.occurrence)?;
                 (slot.key == key)
@@ -558,7 +670,7 @@ impl RowMeasurementStore {
     pub fn latest_height_for(&self, occurrence: OccurrenceId) -> u32 {
         self.override_height
             .get(&occurrence)
-            .copied()
+            .map(|e| e.height_subpx)
             .or_else(|| {
                 self.measured
                     .get(&occurrence)
@@ -572,7 +684,8 @@ impl RowMeasurementStore {
     pub fn latest_height_for_source(&self, source: SourceId, occurrence: OccurrenceId) -> u32 {
         self.override_height
             .get(&occurrence)
-            .copied()
+            .filter(|e| e.source.is_none_or(|s| s == source))
+            .map(|e| e.height_subpx)
             .or_else(|| {
                 self.measured
                     .get(&occurrence)
@@ -596,15 +709,19 @@ impl RowMeasurementStore {
 
     /// Returns `true` when explicit overrides or concrete measured heights exist for `source`.
     pub fn has_resolved_heights_for(&self, source: SourceId) -> bool {
-        !self.override_height.is_empty()
+        self.override_height
+            .values()
+            .any(|e| e.source.is_none_or(|s| s == source))
             || self
                 .measured
                 .values()
                 .any(|s| s.key.source == source && s.value.is_some())
     }
 
-    /// Drops any recorded measurements belonging to a different [`SourceId`].
+    /// Drops any recorded measurements and source-tagged overrides belonging to a different [`SourceId`].
     pub fn retain_source(&mut self, source: SourceId) {
+        self.override_height
+            .retain(|_, entry| entry.source.is_none_or(|s| s == source));
         self.measured.retain(|_, slot| slot.key.source == source);
     }
 
