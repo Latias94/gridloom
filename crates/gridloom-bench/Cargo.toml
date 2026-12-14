@@ -1,0 +1,28 @@
+[package]
+name = "gridloom-bench"
+description = "Criterion benchmarks and steady-state allocation suites for Gridloom."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+gridloom-core = { workspace = true }
+gridloom = { workspace = true }
+gridloom-testkit = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "gridloom_bench"
+harness = false

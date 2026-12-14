@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gridloom-core",
+    "crates/gridloom",
+    "crates/gridloom-testkit",
+    "crates/gridloom-bench",
+]
+default-members = [
+    "crates/gridloom-core",
+    "crates/gridloom",
+    "crates/gridloom-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Latias94/gridloom"
+keywords = ["data-grid", "table", "treegrid", "virtualization", "no-std"]
+categories = ["data-structures", "gui", "no-std"]
+
+[workspace.dependencies]
+gridloom-core = { version = "0.1.0", path = "crates/gridloom-core", default-features = false }
+gridloom = { version = "0.1.0", path = "crates/gridloom", default-features = false }
+gridloom-testkit = { path = "crates/gridloom-testkit" }
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+proptest = "1.7"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support", "html_reports"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+too_many_lines = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.production]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

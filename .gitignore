@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.codex/
+codex-*/
+repo-ref/

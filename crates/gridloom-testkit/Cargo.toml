@@ -1,0 +1,18 @@
+[package]
+name = "gridloom-testkit"
+description = "Reference oracles, zero-allocation allocator, and deterministic replay harness for Gridloom."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+gridloom-core = { workspace = true }
+gridloom = { workspace = true }
+proptest = { workspace = true }

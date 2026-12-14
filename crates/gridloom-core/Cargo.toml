@@ -1,0 +1,21 @@
+[package]
+name = "gridloom-core"
+description = "Pure-Rust no_std, zero-dependency headless Data Grid and TreeGrid kernel."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Intentionally empty: gridloom-core must stay zero-dependency (#![no_std] + alloc).
+# Verified mechanically by scripts/check_boundaries.py.
+
+[dev-dependencies]
+proptest = { workspace = true }

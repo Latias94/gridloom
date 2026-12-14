@@ -1,0 +1,269 @@
+//! Recoverable, `#![no_std]` error types for Gridloom.
+
+use core::fmt;
+
+use crate::id::{
+    ColId, FieldId, HeaderId, OccurrenceId, RecordVersion, RowId, SourceId, WriteTarget,
+};
+
+/// Identifies which bounded buffer or budget was exhausted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CapacityKind {
+    Rows,
+    Cols,
+    Headers,
+    Sticky,
+    Selections,
+    HitRegions,
+    Effects,
+    ClipboardBytes,
+    HistoryBytes,
+    HistoryEntries,
+    TreeNodes,
+}
+
+/// Returned when a caller-supplied buffer or configured budget is too small.
+///
+/// Operations returning `CapacityError` preserve strong atomicity: no partial
+/// snapshot is published and no partial reducer state is committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CapacityError {
+    pub kind: CapacityKind,
+    pub required: usize,
+    pub available: usize,
+}
+
+impl fmt::Display for CapacityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "capacity exhausted for {:?}: required {}, available {}",
+            self.kind, self.required, self.available
+        )
+    }
+}
+
+impl core::error::Error for CapacityError {}
+
+/// Arithmetic or coordinate limit violation in fixed-point axis/geometry calculations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum OverflowError {
+    RowCountLimit,
+    RowHeightZero,
+    RowHeightLimit,
+    TotalExtentOverflow,
+    ViewportOverflow,
+    ScaleFactorInvalid,
+}
+
+impl fmt::Display for OverflowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RowCountLimit => f.write_str("row count exceeds bounded resident axis limit"),
+            Self::RowHeightZero => f.write_str("visible row or column extent must be positive"),
+            Self::RowHeightLimit => {
+                f.write_str("row height exceeds chunked block safe upper bound")
+            }
+            Self::TotalExtentOverflow => f.write_str("cumulative subpixel extent overflowed u64"),
+            Self::ViewportOverflow => {
+                f.write_str("viewport dimensions overflowed fixed-point bounds")
+            }
+            Self::ScaleFactorInvalid => {
+                f.write_str("display scale factor must be finite and positive")
+            }
+        }
+    }
+}
+
+impl core::error::Error for OverflowError {}
+
+/// Structural error in column schema, header groups, or tree topology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TopologyError {
+    DuplicateOccurrence(OccurrenceId),
+    MissingParent {
+        occurrence: OccurrenceId,
+        parent: OccurrenceId,
+    },
+    ParentCycle(OccurrenceId),
+    NonPreorderParent {
+        child_slot: u32,
+        parent_slot: u32,
+    },
+    DuplicateColumn(ColId),
+    InvalidColumnSize(ColId),
+    DuplicateHeaderGroup(HeaderId),
+    UnknownGroupLeaf(ColId),
+    RepeatedGroupLeaf(ColId),
+}
+
+impl fmt::Display for TopologyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateOccurrence(id) => write!(f, "duplicate tree occurrence {}", id.0),
+            Self::MissingParent { occurrence, parent } => {
+                write!(
+                    f,
+                    "occurrence {} refers to missing parent {}",
+                    occurrence.0, parent.0
+                )
+            }
+            Self::ParentCycle(id) => {
+                write!(f, "parent cycle detected involving occurrence {}", id.0)
+            }
+            Self::NonPreorderParent {
+                child_slot,
+                parent_slot,
+            } => write!(
+                f,
+                "non-preorder parent slot {parent_slot} >= child slot {child_slot}"
+            ),
+            Self::DuplicateColumn(id) => write!(f, "duplicate column id {}", id.0),
+            Self::InvalidColumnSize(id) => {
+                write!(f, "invalid width constraints for column {}", id.0)
+            }
+            Self::DuplicateHeaderGroup(id) => write!(f, "duplicate header group id {}", id.0),
+            Self::UnknownGroupLeaf(id) => {
+                write!(f, "header group references unknown column {}", id.0)
+            }
+            Self::RepeatedGroupLeaf(id) => {
+                write!(f, "column {} appears in multiple header groups", id.0)
+            }
+        }
+    }
+}
+
+impl core::error::Error for TopologyError {}
+
+/// Query negotiation, capability, or staleness error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PlanError {
+    UnsupportedGlobalSort,
+    UnsupportedGlobalFilter,
+    UnsupportedExactSeek,
+    UnsupportedTreeClosure,
+    UnsupportedGrouping,
+    UnsupportedAtomicBatchWrite,
+    StaleFrameToken,
+    SourceMismatch {
+        expected: SourceId,
+        actual: SourceId,
+    },
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedGlobalSort => {
+                f.write_str("global client sort is unsupported on an incomplete data source")
+            }
+            Self::UnsupportedGlobalFilter => {
+                f.write_str("global client filter is unsupported on an incomplete data source")
+            }
+            Self::UnsupportedExactSeek => f.write_str(
+                "exact ordinal seek is unsupported on a cursor-only or unknown-count source",
+            ),
+            Self::UnsupportedTreeClosure => f.write_str(
+                "tree ancestor closure cannot be evaluated without complete or remote support",
+            ),
+            Self::UnsupportedGrouping => {
+                f.write_str("client grouping is unsupported on an incomplete data source")
+            }
+            Self::UnsupportedAtomicBatchWrite => {
+                f.write_str("data source does not advertise atomic batch write capability")
+            }
+            Self::StaleFrameToken => {
+                f.write_str("frame token no longer matches the current prepared view")
+            }
+            Self::SourceMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "source id mismatch: expected {}, got {}",
+                    expected.0, actual.0
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for PlanError {}
+
+/// Top-level recoverable error returned by Gridloom operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GridError {
+    Capacity(CapacityError),
+    Overflow(OverflowError),
+    Topology(TopologyError),
+    Plan(PlanError),
+    PinsDoNotFit,
+    DuplicateWriteTarget {
+        row: RowId,
+        field: FieldId,
+    },
+    Conflict {
+        target: WriteTarget,
+        actual_version: Option<RecordVersion>,
+    },
+    InvalidInput,
+}
+
+impl From<CapacityError> for GridError {
+    fn from(value: CapacityError) -> Self {
+        Self::Capacity(value)
+    }
+}
+
+impl From<OverflowError> for GridError {
+    fn from(value: OverflowError) -> Self {
+        Self::Overflow(value)
+    }
+}
+
+impl From<TopologyError> for GridError {
+    fn from(value: TopologyError) -> Self {
+        Self::Topology(value)
+    }
+}
+
+impl From<PlanError> for GridError {
+    fn from(value: PlanError) -> Self {
+        Self::Plan(value)
+    }
+}
+
+impl fmt::Display for GridError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity(e) => fmt::Display::fmt(e, f),
+            Self::Overflow(e) => fmt::Display::fmt(e, f),
+            Self::Topology(e) => fmt::Display::fmt(e, f),
+            Self::Plan(e) => fmt::Display::fmt(e, f),
+            Self::PinsDoNotFit => {
+                f.write_str("pinned column widths exceed available viewport width")
+            }
+            Self::DuplicateWriteTarget { row, field } => {
+                write!(
+                    f,
+                    "conflicting batch write targeting row {} field {} multiple times",
+                    row.0, field.0
+                )
+            }
+            Self::Conflict {
+                target,
+                actual_version,
+            } => write!(
+                f,
+                "optimistic concurrency conflict on row {} field {}: expected v{}, actual {:?}",
+                target.row.0, target.field.0, target.expected_version.0, actual_version
+            ),
+            Self::InvalidInput => f.write_str("invalid grid input parameter"),
+        }
+    }
+}
+
+impl core::error::Error for GridError {}
