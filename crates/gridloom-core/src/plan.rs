@@ -302,12 +302,15 @@ impl ExecutionPlan {
             caps.remote_grouping,
             PlanError::UnsupportedGrouping,
         )?;
-        let seek = negotiate_stage(
-            query.seek_ordinal.is_some(),
-            complete,
-            !caps.cursor_only && caps.ordinal_seek && count.exact().is_some(),
-            PlanError::UnsupportedExactSeek,
-        )?;
+        let seek = if query.seek_ordinal.is_none() {
+            Bypass
+        } else if caps.cursor_only || !caps.ordinal_seek || count.exact().is_none() {
+            return Err(PlanError::UnsupportedExactSeek);
+        } else if complete {
+            Local
+        } else {
+            Remote
+        };
         let tree = if !has_topology {
             Bypass
         } else if complete {

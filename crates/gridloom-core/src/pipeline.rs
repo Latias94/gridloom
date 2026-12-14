@@ -150,6 +150,22 @@ impl PreparedView {
         self.row_info(rank, None).map(|info| info.key)
     }
 
+    /// Returns a materialized [`DisplayKey::Data`] for mapped flat or tree views,
+    /// or `None` for zero-copy identity-flat views (where [`crate::geometry::resolve_hit`]
+    /// resolves the row directly via `source.row_at(rank)`).
+    pub fn materialized_display_key_at(&self, rank: ViewRank) -> Option<DisplayKey> {
+        let ordinal = usize::try_from(rank.0).ok()?;
+        match &self.rows {
+            PreparedRows::IdentityFlat { .. } => None,
+            PreparedRows::MappedFlat { order, row_ids, .. } => order
+                .get(ordinal)
+                .map(|&slot| DisplayKey::Data(OccurrenceId::from_flat_row(row_ids[slot as usize]))),
+            PreparedRows::Tree { nodes, .. } => nodes
+                .get(ordinal)
+                .map(|node| DisplayKey::Data(node.occurrence)),
+        }
+    }
+
     pub fn locate_display_key(&self, key: DisplayKey) -> Option<ViewRank> {
         match (&self.rows, key) {
             (

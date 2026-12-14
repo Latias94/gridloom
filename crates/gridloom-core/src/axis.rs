@@ -545,6 +545,31 @@ impl RowMeasurementStore {
             })
             .unwrap_or(self.default_height_subpx)
     }
+
+    /// Returns the active height for an occurrence using the latest registered key,
+    /// falling back to the explicit override or default height.
+    pub fn latest_height_for(&self, occurrence: OccurrenceId) -> u32 {
+        self.override_height
+            .get(&occurrence)
+            .copied()
+            .or_else(|| {
+                self.measured
+                    .get(&occurrence)
+                    .and_then(|slot| slot.value.map(|m| m.height_subpx))
+            })
+            .unwrap_or(self.default_height_subpx)
+    }
+
+    /// Returns `true` when neither overrides nor measurements are recorded.
+    pub fn is_empty(&self) -> bool {
+        self.override_height.is_empty() && self.measured.is_empty()
+    }
+
+    /// Clears all overrides and recorded measurements (used when switching data sources).
+    pub fn clear(&mut self) {
+        self.override_height.clear();
+        self.measured.clear();
+    }
 }
 
 #[cfg(test)]

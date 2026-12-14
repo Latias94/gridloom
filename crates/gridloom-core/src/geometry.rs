@@ -7,6 +7,8 @@ use crate::axis::RowAxis;
 use crate::column::{CompiledHeaders, HeaderKind, HeaderSpan, SolvedColumns};
 use crate::error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError};
 use crate::id::{ColId, DisplayKey, FrameToken, RecordVersion, RowId, ViewRank};
+use crate::pipeline::PreparedView;
+use crate::selection::CellRange;
 use crate::source::DataSource;
 use crate::units::{
     BorderEdges, LocalRect, PhysicalRect, PinZone, SUBPX_PER_PX, ScaleQ16, SubPx, VerticalBand,
@@ -750,10 +752,39 @@ pub fn project_into<'b>(
     input: &ProjectionInput<'_>,
     buffers: &'b mut FrameBuffers,
 ) -> Result<GridViewSnapshot<'b>, GridError> {
+    project_into_with_view_and_selections(input, None, &[], None, buffers)
+}
+
+/// Zero-allocation projection that also populates materialized row [`DisplayKey`]s
+/// from an optional [`PreparedView`] and emits watertight [`SelectionFragment`]s
+/// split across pinned panes without double-stroking pane seams.
+///
+/// Accepting the selection stack and optional active range separately avoids any
+/// temporary heap allocation on the hot path.
+///
+/// On [`CapacityError`], all caller buffers remain untouched.
+pub fn project_into_with_view_and_selections<'b>(
+    input: &ProjectionInput<'_>,
+    prepared: Option<&PreparedView>,
+    selection_stack: &[CellRange],
+    active_selection: Option<CellRange>,
+    buffers: &'b mut FrameBuffers,
+) -> Result<GridViewSnapshot<'b>, GridError> {
     let projection = Projection::new(input)?;
-    buffers.check_capacity(projection.requirements(0)?)?;
+    let selection_count = selection_stack
+        .len()
+        .saturating_add(usize::from(active_selection.is_some()));
+    let req = projection.requirements(selection_count)?;
+    buffers.check_capacity(req)?;
     buffers.clear();
     projection.emit_rows(&mut buffers.rows);
+    if let Some(view) = prepared {
+        for band in &mut buffers.rows {
+            if band.key.is_none() {
+                band.key = view.materialized_display_key_at(band.rank);
+            }
+        }
+    }
     let mut col_splits = [0; 4];
     for (pane_index, pane) in projection.panes.iter().enumerate() {
         for index in pane.projected.clone() {
@@ -771,6 +802,14 @@ pub fn project_into<'b>(
     for handle in projection.resize_handles() {
         buffers.handles.push(handle);
     }
+    emit_selection_fragments(
+        &buffers.rows,
+        &buffers.cols,
+        col_splits,
+        selection_stack,
+        active_selection,
+        &mut buffers.selections,
+    );
     let viewport_y = Span {
         start: 0,
         end: i64::from(input.viewport.height_subpx),
@@ -793,6 +832,100 @@ pub fn project_into<'b>(
         content_size: (input.columns.total_width, input.rows.total_extent()),
         token: input.token,
     })
+}
+
+fn emit_selection_fragments(
+    rows: &[RowBand],
+    cols: &[ColBand],
+    col_splits: [usize; 4],
+    stack: &[CellRange],
+    active: Option<CellRange>,
+    out: &mut Vec<SelectionFragment>,
+) {
+    if (stack.is_empty() && active.is_none()) || rows.is_empty() || cols.is_empty() {
+        return;
+    }
+    let panes = [PinZone::Left, PinZone::Center, PinZone::Right];
+    for range in stack.iter().copied().chain(active) {
+        if range.is_empty() {
+            continue;
+        }
+        let row_start_idx = rows.partition_point(|r| r.rank.0 < range.row_start);
+        let row_end_idx = rows.partition_point(|r| r.rank.0 < range.row_end);
+        let mut vis_row_first: Option<&RowBand> = None;
+        let mut vis_row_last: Option<&RowBand> = None;
+        for row in &rows[row_start_idx..row_end_idx] {
+            if row.visible {
+                if vis_row_first.is_none() {
+                    vis_row_first = Some(row);
+                }
+                vis_row_last = Some(row);
+            }
+        }
+        let (Some(first_row), Some(last_row)) = (vis_row_first, vis_row_last) else {
+            continue;
+        };
+        let top_px = first_row.phys_y0;
+        let bottom_px = last_row.phys_y1;
+        if top_px >= bottom_px {
+            continue;
+        }
+        let top_edge =
+            first_row.rank.0 == range.row_start && first_row.clip_y0 == first_row.local_y0;
+        let bottom_edge =
+            last_row.rank.0 + 1 == range.row_end && last_row.clip_y1 == last_row.local_y1;
+
+        for (pane_idx, pin) in panes.into_iter().enumerate() {
+            let pane_cols = &cols[col_splits[pane_idx]..col_splits[pane_idx + 1]];
+            if pane_cols.is_empty() {
+                continue;
+            }
+            let c_start = pane_cols.partition_point(|c| c.display_col < range.col_start);
+            let c_end = pane_cols.partition_point(|c| c.display_col < range.col_end);
+            let mut vis_col_first: Option<&ColBand> = None;
+            let mut vis_col_last: Option<&ColBand> = None;
+            for col in &pane_cols[c_start..c_end] {
+                if col.visible {
+                    if vis_col_first.is_none() {
+                        vis_col_first = Some(col);
+                    }
+                    vis_col_last = Some(col);
+                }
+            }
+            let (Some(first_col), Some(last_col)) = (vis_col_first, vis_col_last) else {
+                continue;
+            };
+            let left_px = first_col.phys_x0;
+            let right_px = last_col.phys_x1;
+            if left_px >= right_px {
+                continue;
+            }
+            let mut borders = BorderEdges::NONE;
+            if top_edge {
+                borders = borders.union(BorderEdges::TOP);
+            }
+            if bottom_edge {
+                borders = borders.union(BorderEdges::BOTTOM);
+            }
+            if first_col.display_col == range.col_start && first_col.clip_x0 == first_col.local_x0 {
+                borders = borders.union(BorderEdges::LEFT);
+            }
+            if last_col.display_col + 1 == range.col_end && last_col.clip_x1 == last_col.local_x1 {
+                borders = borders.union(BorderEdges::RIGHT);
+            }
+            out.push(SelectionFragment {
+                pin,
+                band: VerticalBand::Body,
+                phys_rect: PhysicalRect {
+                    x0: left_px,
+                    y0: top_px,
+                    x1: right_px,
+                    y1: bottom_px,
+                },
+                borders,
+            });
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

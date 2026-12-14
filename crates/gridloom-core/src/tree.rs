@@ -69,13 +69,11 @@ pub struct TreeIndex {
 impl TreeIndex {
     /// Indexes readable occurrence slots within the topology's known count.
     /// Every indexed non-root must have its parent in those slots.
-    ///
-    /// # Panics
-    ///
-    /// The dense topology count must fit in `u32`, including the exclusive end slot.
     pub fn from_topology(topo: &dyn TreeTopologySource) -> Result<Self, TopologyError> {
         let count = u32::try_from(topo.occurrence_count().known_floor())
-            .expect("dense tree topology count must fit in u32");
+            .ok()
+            .filter(|&n| n < u32::MAX)
+            .ok_or(TopologyError::OccurrenceCountLimit)?;
         let mut nodes = Vec::new();
         let mut original_slots = BTreeMap::new();
         for ordinal in 0..count {

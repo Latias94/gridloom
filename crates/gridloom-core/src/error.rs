@@ -98,6 +98,7 @@ pub enum TopologyError {
     DuplicateHeaderGroup(HeaderId),
     UnknownGroupLeaf(ColId),
     RepeatedGroupLeaf(ColId),
+    OccurrenceCountLimit,
 }
 
 impl fmt::Display for TopologyError {
@@ -131,6 +132,9 @@ impl fmt::Display for TopologyError {
             }
             Self::RepeatedGroupLeaf(id) => {
                 write!(f, "column {} appears in multiple header groups", id.0)
+            }
+            Self::OccurrenceCountLimit => {
+                f.write_str("tree occurrence count exceeds dense u32 index limit")
             }
         }
     }
