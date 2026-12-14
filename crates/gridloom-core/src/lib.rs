@@ -10,11 +10,15 @@ extern crate alloc;
 pub mod axis;
 pub mod clipboard;
 pub mod column;
+mod dataset;
 pub mod edit;
+pub mod engine;
 pub mod error;
 pub mod geometry;
+mod gesture;
 pub mod id;
 pub mod interaction;
+mod layout_state;
 pub mod pipeline;
 pub mod plan;
 pub mod selection;
@@ -39,8 +43,10 @@ pub use column::{
 pub use edit::{
     CellPatch, DuplicateTargetPolicy, EditPhase, EditSession, HistoryBudget, HistoryConflict,
     HistoryDirection, HistoryOwner, InFlightWrite, InFlightWriteTable, UndoEntry, UndoPatch,
-    UndoStack, VersionScope, WriteOriginKind, WriteOutcome, dedup_batch_patches,
+    UndoStack, ValidatedPatchBatch, VersionScope, WriteOriginKind, WriteOutcome,
+    dedup_batch_patches,
 };
+pub use engine::GridEngine;
 pub use error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError, TopologyError};
 pub use geometry::{
     ColBand, FrameBuffers, FrameRequirements, GridViewSnapshot, HeaderFragment, HitTarget,
@@ -71,7 +77,7 @@ pub use source::{
     BatchSink, BatchSource, CellValue, ColumnSlice, Count, DataCoverage, DataSource, OwnedValue,
     Read, SourceCapabilities, SubtreeCoverage, TreeNodeMeta, TreeTopologySource,
 };
-pub use table_view::{GridEngine, TableView};
+pub use table_view::TableView;
 pub use tree::{ExpandDepth, Keep, TreeExpansionState, TreeIndex, VisibleTreeNode, flatten_tree};
 pub use units::{
     BorderEdges, LocalRect, PhysicalRect, PinZone, SUBPX_PER_PX, ScaleQ16, SortDirection, SubPx,

@@ -12,11 +12,11 @@ Gridloom is a pure-Rust (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`), rende
          │
          ▼
   gridloom-core (#![no_std] + alloc, #![forbid(unsafe_code)], 0 runtime deps)
-     ├── Identity & Contracts   (id, error, source)
+     ├── Identity & Contracts   (id, units, error, source)
      ├── Table View Pipeline    (column, plan, tree, pipeline)
      ├── Axis & Geometry        (axis, geometry)
-     ├── Interaction & Edits    (selection, edit, interaction, clipboard)
-     └── Entry Points           (table_view: lightweight TableView & full GridEngine)
+     ├── Interaction & Edits    (selection, edit, gesture, interaction, clipboard)
+     └── State Machines & API   (layout_state, dataset, table_view, engine)
 ```
 
 - `gridloom-testkit`: Linear reference oracles, pixel-by-pixel DPI oracle, `CountingAlloc` 0-alloc steady-state gate, deterministic dual-host trace replay harness, and `proptest` invariant suites.

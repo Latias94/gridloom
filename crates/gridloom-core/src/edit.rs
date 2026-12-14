@@ -164,6 +164,61 @@ impl EditSession {
             && self.draft_rev == draft_rev
             && self.phase == EditPhase::Validating { req_id }
     }
+
+    /// Builds the OCC [`CellPatch`] for this session only when the authoritative baseline
+    /// has been supplied by `initialize_edit`.
+    pub fn try_build_patch(&self) -> Option<CellPatch> {
+        let before = self.original.clone()?;
+        Some(CellPatch {
+            target: self.target,
+            before,
+            after: self.draft.clone(),
+        })
+    }
+}
+
+/// Construction-validated batch of [`CellPatch`]es belonging to a single [`SourceId`]
+/// with strictly unique canonical `(RowId, FieldId)` targets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValidatedPatchBatch {
+    source: SourceId,
+    patches: Vec<CellPatch>,
+}
+
+impl ValidatedPatchBatch {
+    /// Validates that `patches` is non-empty, targets one [`SourceId`], and contains no
+    /// duplicate `(RowId, FieldId)` targets.
+    pub fn try_new(patches: Vec<CellPatch>) -> Result<Self, GridError> {
+        let Some(first) = patches.first() else {
+            return Err(GridError::InvalidInput);
+        };
+        let source = first.target.source;
+        let mut seen = BTreeSet::new();
+        for patch in &patches {
+            if patch.target.source != source {
+                return Err(GridError::InvalidInput);
+            }
+            if !seen.insert((patch.target.row, patch.target.field)) {
+                return Err(GridError::DuplicateWriteTarget {
+                    row: patch.target.row,
+                    field: patch.target.field,
+                });
+            }
+        }
+        Ok(Self { source, patches })
+    }
+
+    pub const fn source(&self) -> SourceId {
+        self.source
+    }
+
+    pub fn patches(&self) -> &[CellPatch] {
+        &self.patches
+    }
+
+    pub fn into_patches(self) -> Vec<CellPatch> {
+        self.patches
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -283,6 +338,69 @@ pub struct InFlightWrite {
     /// Whether this transaction requested atomic all-or-nothing execution from the backend.
     pub atomic: bool,
     pub patches: Vec<CellPatch>,
+}
+
+/// Verified backend settlement ready for atomic state transition in `InteractionState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifiedSettlement {
+    Committed,
+    PartialCommit {
+        committed_len: usize,
+        failed_target: WriteTarget,
+        actual_version: Option<RecordVersion>,
+        atomic_violation: bool,
+    },
+    Conflict {
+        target: WriteTarget,
+        actual_version: Option<RecordVersion>,
+    },
+    CancelledByBackend,
+}
+
+impl InFlightWrite {
+    /// Validates `outcome` against this pending write before any state mutation or overlay close.
+    ///
+    /// Returns `None` for spoofed, misrouted, or structurally invalid receipts so the pending
+    /// transaction remains intact awaiting the genuine reply.
+    pub(crate) fn verify_outcome(
+        &self,
+        outcome: &WriteOutcome,
+        scope: VersionScope,
+    ) -> Option<VerifiedSettlement> {
+        match outcome {
+            WriteOutcome::Committed { new_versions } => {
+                validate_receipt(&self.patches, new_versions, scope)
+                    .map(|_| VerifiedSettlement::Committed)
+            }
+            WriteOutcome::Conflict {
+                target,
+                actual_version,
+            } => self
+                .patches
+                .iter()
+                .any(|p| {
+                    p.target.source == target.source
+                        && p.target.row == target.row
+                        && p.target.field == target.field
+                })
+                .then_some(VerifiedSettlement::Conflict {
+                    target: *target,
+                    actual_version: *actual_version,
+                }),
+            WriteOutcome::PartialCommit {
+                committed,
+                failed_target,
+                actual_version,
+            } => validate_partial_commit(&self.patches, committed, *failed_target, scope)
+                .then_some(VerifiedSettlement::PartialCommit {
+                    committed_len: committed.len(),
+                    failed_target: *failed_target,
+                    actual_version: *actual_version,
+                    atomic_violation: self.atomic,
+                }),
+            WriteOutcome::CancelledByBackend => Some(VerifiedSettlement::CancelledByBackend),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -617,36 +735,8 @@ impl UndoStack {
         }
 
         // Rebase ONLY unbroken adjacent links in the remaining undo stack, grouping
-        // all patches within an UndoEntry that share a ScopeKey so multi-field Row-scope
-        // edits rebase atomically together before consuming the chain link.
-        for prev_entry in self.undo.iter_mut().rev() {
-            if links.is_empty() {
-                break;
-            }
-            let mut touched: BTreeMap<ScopeKey, (RecordVersion, RecordVersion)> = BTreeMap::new();
-            for item in &prev_entry.patches {
-                let key = scope_key(item.patch.target, scope);
-                if let Some(&link) = links.get(&key) {
-                    touched.insert(key, link);
-                }
-            }
-            for (key, (expected_prev_post, new_live)) in touched {
-                links.remove(&key);
-                let all_match = prev_entry
-                    .patches
-                    .iter()
-                    .filter(|item| scope_key(item.patch.target, scope) == key)
-                    .all(|item| item.post_commit_version == expected_prev_post);
-                if all_match {
-                    for item in &mut prev_entry.patches {
-                        if scope_key(item.patch.target, scope) == key {
-                            item.post_commit_version = new_live;
-                            item.patch.target.expected_version = new_live;
-                        }
-                    }
-                }
-            }
-        }
+        // all patches within an UndoEntry that share a ScopeKey atomically together.
+        rebase_entries(self.undo.iter_mut().rev(), scope, links, true);
 
         self.redo.push(entry);
         true
@@ -681,34 +771,7 @@ impl UndoStack {
 
         // Rebase ONLY unbroken adjacent links in the remaining redo stack, grouping
         // all patches within a Redo entry that share a ScopeKey atomically together.
-        for next_redo in self.redo.iter_mut().rev() {
-            if links.is_empty() {
-                break;
-            }
-            let mut touched: BTreeMap<ScopeKey, (RecordVersion, RecordVersion)> = BTreeMap::new();
-            for item in &next_redo.patches {
-                let key = scope_key(item.patch.target, scope);
-                if let Some(&link) = links.get(&key) {
-                    touched.insert(key, link);
-                }
-            }
-            for (key, (expected_next_pre, new_live)) in touched {
-                links.remove(&key);
-                let all_match = next_redo
-                    .patches
-                    .iter()
-                    .filter(|item| scope_key(item.patch.target, scope) == key)
-                    .all(|item| item.patch.target.expected_version == expected_next_pre);
-                if all_match {
-                    for item in &mut next_redo.patches {
-                        if scope_key(item.patch.target, scope) == key {
-                            item.pre_commit_version = new_live;
-                            item.patch.target.expected_version = new_live;
-                        }
-                    }
-                }
-            }
-        }
+        rebase_entries(self.redo.iter_mut().rev(), scope, links, false);
 
         self.undo.push_back(entry);
         true
@@ -730,6 +793,56 @@ impl UndoStack {
 
     pub(crate) fn budget(&self) -> HistoryBudget {
         self.budget
+    }
+}
+
+/// Shared atomic ScopeKey-grouped rebasing engine for both Undo and Redo stacks.
+///
+/// For each entry walking downward from the confirmed top, all patches sharing a `ScopeKey`
+/// must agree on the unbroken expected version before they rebase together and consume the link.
+fn rebase_entries<'a>(
+    entries: impl Iterator<Item = &'a mut UndoEntry>,
+    scope: VersionScope,
+    mut links: BTreeMap<ScopeKey, (RecordVersion, RecordVersion)>,
+    is_undo_stack: bool,
+) {
+    for entry in entries {
+        if links.is_empty() {
+            break;
+        }
+        let mut touched: BTreeMap<ScopeKey, (RecordVersion, RecordVersion)> = BTreeMap::new();
+        for item in &entry.patches {
+            let key = scope_key(item.patch.target, scope);
+            if let Some(&link) = links.get(&key) {
+                touched.insert(key, link);
+            }
+        }
+        for (key, (expected_version, new_live)) in touched {
+            links.remove(&key);
+            let all_match = entry
+                .patches
+                .iter()
+                .filter(|item| scope_key(item.patch.target, scope) == key)
+                .all(|item| {
+                    if is_undo_stack {
+                        item.post_commit_version == expected_version
+                    } else {
+                        item.patch.target.expected_version == expected_version
+                    }
+                });
+            if all_match {
+                for item in &mut entry.patches {
+                    if scope_key(item.patch.target, scope) == key {
+                        if is_undo_stack {
+                            item.post_commit_version = new_live;
+                        } else {
+                            item.pre_commit_version = new_live;
+                        }
+                        item.patch.target.expected_version = new_live;
+                    }
+                }
+            }
+        }
     }
 }
 

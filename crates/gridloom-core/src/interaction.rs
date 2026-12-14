@@ -1,16 +1,16 @@
 //! Clock-free input reduction, pointer gestures, and bounded effects.
 
-use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 use core::ops::{BitOr, BitOrAssign};
 
 use crate::edit::{
     CellPatch, EditPhase, EditSession, HistoryConflict, HistoryDirection, HistoryOwner,
-    InFlightWrite, InFlightWriteTable, UndoStack, VersionScope, WriteOriginKind, WriteOutcome,
-    validate_partial_commit, validate_receipt,
+    InFlightWrite, InFlightWriteTable, UndoStack, ValidatedPatchBatch, VerifiedSettlement,
+    VersionScope, WriteOriginKind, WriteOutcome,
 };
 use crate::error::{CapacityError, CapacityKind, GridError};
+use crate::gesture::{ReduceStep, StagedEffects};
 use crate::id::{
     ColId, DisplayKey, EditSessionId, FieldId, FrameToken, OccurrenceId, PointerId, RecordVersion,
     RequestId, RowId, TxId, ViewRank, VisualOrigin, WriteTarget,
@@ -18,6 +18,8 @@ use crate::id::{
 use crate::selection::{FocusTarget, SelectionModel};
 use crate::source::OwnedValue;
 use crate::units::{PinZone, SUBPX_PER_PX};
+
+pub use crate::gesture::GestureFsm;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Modifiers(pub u8);
@@ -171,7 +173,7 @@ impl Default for ReduceContext {
 }
 
 impl ReduceContext {
-    fn cell_position(&self) -> Option<(u64, u32)> {
+    pub(crate) fn cell_position(&self) -> Option<(u64, u32)> {
         match self.hit {
             HitHint::BodyCell {
                 rank, display_col, ..
@@ -389,75 +391,6 @@ impl EffectQueue {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GestureFsm {
-    #[default]
-    Idle,
-    PressingHeader {
-        pointer: PointerId,
-        col: ColId,
-        display_col: u32,
-        start_x_subpx: i64,
-        additive: bool,
-    },
-    ResizingCol {
-        pointer: PointerId,
-        col: ColId,
-        layout_epoch: u64,
-        start_x_subpx: i64,
-        initial_width_subpx: u32,
-        current_width_subpx: u32,
-    },
-    BoxSelecting {
-        pointer: PointerId,
-        view_epoch: u64,
-        col_order_epoch: u64,
-        auto_scroll_x_per_sec: i64,
-    },
-}
-
-impl GestureFsm {
-    fn pointer(self) -> Option<PointerId> {
-        match self {
-            Self::Idle => None,
-            Self::PressingHeader { pointer, .. }
-            | Self::ResizingCol { pointer, .. }
-            | Self::BoxSelecting { pointer, .. } => Some(pointer),
-        }
-    }
-
-    fn stage_release(self, staged: &mut StagedEffects) {
-        if let Some(pointer) = self.pointer() {
-            if matches!(self, Self::BoxSelecting { auto_scroll_x_per_sec, .. } if auto_scroll_x_per_sec != 0)
-            {
-                staged.push(Effect::RequestTick(false));
-            }
-            staged.push(Effect::ReleasePointer(pointer));
-            staged.push(Effect::CursorChanged(CursorHint::Default));
-        }
-    }
-
-    fn stage_cancel(self, staged: &mut StagedEffects) -> DirtyFlags {
-        let dirty = match self {
-            Self::ResizingCol {
-                col,
-                initial_width_subpx,
-                ..
-            } => {
-                staged.push(Effect::ColumnResizeCancel {
-                    col,
-                    original_width_subpx: initial_width_subpx,
-                });
-                DirtyFlags::GEOMETRY | DirtyFlags::COLUMNS
-            }
-            Self::BoxSelecting { .. } => DirtyFlags::SELECTION,
-            Self::Idle | Self::PressingHeader { .. } => DirtyFlags::NONE,
-        };
-        self.stage_release(staged);
-        dirty
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct InteractionState {
     pub selection: SelectionModel,
@@ -531,7 +464,7 @@ impl InteractionState {
         Ok(())
     }
 
-    /// Submits a deduplicated batch paste write into the in-flight table and emits `ApplyWrite`.
+    /// Submits a validated batch paste write into the in-flight table and emits `ApplyWrite`.
     ///
     /// Rejects empty batches, mixed sources, duplicate `(SourceId, RowId, FieldId)` targets,
     /// or concurrent forward writes while another write is in flight under `HistoryOwner::Grid`.
@@ -541,25 +474,12 @@ impl InteractionState {
         atomic: bool,
         effects: &mut EffectQueue,
     ) -> Result<TxId, GridError> {
-        if patches.is_empty()
-            || self.in_flight.history_write_pending()
+        if self.in_flight.history_write_pending()
             || (matches!(self.history_owner, HistoryOwner::Grid(_)) && !self.in_flight.is_empty())
         {
             return Err(GridError::InvalidInput);
         }
-        let expected_source = patches[0].target.source;
-        let mut seen = BTreeSet::new();
-        for patch in &patches {
-            if patch.target.source != expected_source {
-                return Err(GridError::InvalidInput);
-            }
-            if !seen.insert((patch.target.row, patch.target.field)) {
-                return Err(GridError::DuplicateWriteTarget {
-                    row: patch.target.row,
-                    field: patch.target.field,
-                });
-            }
-        }
+        let batch = ValidatedPatchBatch::try_new(patches)?;
         let Some((tx_id, next_id)) = self.available_tx_id() else {
             return Err(GridError::IdExhausted);
         };
@@ -570,7 +490,7 @@ impl InteractionState {
             session_id: None,
             origin_kind: WriteOriginKind::Paste,
             atomic,
-            patches,
+            patches: batch.into_patches(),
         });
         debug_assert!(inserted);
         Ok(tx_id)
@@ -681,12 +601,17 @@ impl InteractionState {
             } if captured.is_none() => {
                 self.pointer_down(pointer, x_subpx, click_count, modifiers, &mut step)
             }
-            Input::PointerMove { x_subpx, .. } => self.pointer_move(x_subpx, &mut step),
+            Input::PointerMove { x_subpx, .. } => {
+                self.gesture
+                    .handle_pointer_move(x_subpx, &mut self.selection, &mut step)
+            }
             Input::PointerUp {
                 button: PointerButton::Primary,
                 x_subpx,
                 ..
-            } => self.pointer_up(x_subpx, &mut step),
+            } => self
+                .gesture
+                .handle_pointer_up(x_subpx, &mut self.selection, &mut step),
             Input::PointerCancel { .. } => self.cancel(false, &mut step),
             Input::FocusLost => self.cancel(true, &mut step),
             Input::Wheel {
@@ -722,7 +647,10 @@ impl InteractionState {
                 ime_composing,
             } => self.edit_draft(Some(text), ime_composing, &mut step),
             Input::ImeComposition { active } => self.edit_draft(None, active, &mut step),
-            Input::AnimationTick { dt_ms } => self.animation_tick(dt_ms, &mut step),
+            Input::AnimationTick { dt_ms } => {
+                self.gesture
+                    .handle_animation_tick(dt_ms, &mut self.selection, &mut step)
+            }
             Input::ValidationReply {
                 session_id,
                 draft_rev,
@@ -840,162 +768,6 @@ impl InteractionState {
         }
     }
 
-    fn pointer_move(
-        &mut self,
-        x_subpx: i64,
-        step: &mut ReduceStep<'_>,
-    ) -> Result<DirtyFlags, CapacityError> {
-        let ctx = step.ctx;
-        match self.gesture {
-            GestureFsm::ResizingCol {
-                col,
-                layout_epoch,
-                start_x_subpx,
-                initial_width_subpx,
-                current_width_subpx,
-                ..
-            } => {
-                if layout_epoch != ctx.token.layout_epoch {
-                    return self.cancel(false, step);
-                }
-                let width = (i128::from(initial_width_subpx) + i128::from(x_subpx)
-                    - i128::from(start_x_subpx))
-                .clamp(1, i128::from(u32::MAX)) as u32;
-                if width == current_width_subpx {
-                    return Ok(DirtyFlags::NONE);
-                }
-                let dirty = step.commit(
-                    &mut self.selection,
-                    DirtyFlags::GEOMETRY | DirtyFlags::COLUMNS,
-                    [Effect::ColumnResizePreview {
-                        col,
-                        width_subpx: width,
-                    }]
-                    .into(),
-                )?;
-                if let GestureFsm::ResizingCol {
-                    current_width_subpx,
-                    ..
-                } = &mut self.gesture
-                {
-                    *current_width_subpx = width;
-                }
-                Ok(dirty)
-            }
-            GestureFsm::BoxSelecting {
-                view_epoch,
-                col_order_epoch,
-                auto_scroll_x_per_sec,
-                ..
-            } => {
-                if !self.can_extend(view_epoch, col_order_epoch, ctx) {
-                    return self.cancel(false, step);
-                }
-                let speed = auto_scroll_speed(x_subpx, ctx);
-                let mut staged = StagedEffects::from([]);
-                if (speed == 0) != (auto_scroll_x_per_sec == 0) {
-                    staged.push(Effect::RequestTick(speed != 0));
-                }
-                let position = ctx.cell_position();
-                let dirty = step.commit(
-                    &mut self.selection,
-                    if position.is_some() {
-                        DirtyFlags::SELECTION
-                    } else {
-                        DirtyFlags::NONE
-                    },
-                    staged,
-                )?;
-                if let GestureFsm::BoxSelecting {
-                    auto_scroll_x_per_sec,
-                    ..
-                } = &mut self.gesture
-                {
-                    *auto_scroll_x_per_sec = speed;
-                }
-                if let Some((row, col)) = position {
-                    self.selection
-                        .ranges
-                        .extend(view_epoch, col_order_epoch, row, col);
-                }
-                Ok(dirty)
-            }
-            GestureFsm::Idle | GestureFsm::PressingHeader { .. } => Ok(DirtyFlags::NONE),
-        }
-    }
-
-    fn pointer_up(
-        &mut self,
-        x_subpx: i64,
-        step: &mut ReduceStep<'_>,
-    ) -> Result<DirtyFlags, CapacityError> {
-        let ctx = step.ctx;
-        let mut staged = StagedEffects::from([]);
-        let mut endpoint = None;
-        let dirty = match self.gesture {
-            GestureFsm::Idle => return Ok(DirtyFlags::NONE),
-            GestureFsm::ResizingCol {
-                col,
-                layout_epoch,
-                current_width_subpx,
-                ..
-            } => {
-                if layout_epoch != ctx.token.layout_epoch {
-                    return self.cancel(false, step);
-                }
-                staged.push(Effect::ColumnResizeCommit {
-                    col,
-                    width_subpx: current_width_subpx,
-                });
-                DirtyFlags::GEOMETRY | DirtyFlags::COLUMNS
-            }
-            GestureFsm::PressingHeader {
-                col,
-                display_col,
-                start_x_subpx,
-                additive,
-                ..
-            } => {
-                if start_x_subpx.abs_diff(x_subpx) <= 4 * u64::from(SUBPX_PER_PX)
-                    && matches!(ctx.hit, HitHint::Header { col_id, display_col: hit_col, .. } if col_id == col && hit_col == display_col)
-                {
-                    staged.push(Effect::ToggleSort { col, additive });
-                    DirtyFlags::VIEW
-                } else {
-                    DirtyFlags::NONE
-                }
-            }
-            GestureFsm::BoxSelecting {
-                view_epoch,
-                col_order_epoch,
-                ..
-            } => {
-                if !self.can_extend(view_epoch, col_order_epoch, ctx) {
-                    return self.cancel(false, step);
-                }
-                endpoint = ctx.cell_position();
-                DirtyFlags::SELECTION
-            }
-        };
-        self.gesture.stage_release(&mut staged);
-        let dirty = step.commit(&mut self.selection, dirty, staged)?;
-        self.gesture = GestureFsm::Idle;
-        if let Some((row, col)) = endpoint {
-            self.selection
-                .ranges
-                .extend(ctx.token.view_epoch, ctx.col_order_epoch, row, col);
-        }
-        Ok(dirty)
-    }
-
-    fn can_extend(&self, view_epoch: u64, col_order_epoch: u64, ctx: &ReduceContext) -> bool {
-        self.selection.ranges.anchor.is_some()
-            && self.selection.ranges.view_epoch == view_epoch
-            && view_epoch == ctx.token.view_epoch
-            && self.selection.ranges.col_order_epoch == col_order_epoch
-            && col_order_epoch == ctx.col_order_epoch
-    }
-
     fn cancel(
         &mut self,
         close_edit: bool,
@@ -1022,45 +794,6 @@ impl InteractionState {
             self.edit = None;
         }
         Ok(dirty)
-    }
-
-    fn animation_tick(
-        &mut self,
-        dt_ms: u16,
-        step: &mut ReduceStep<'_>,
-    ) -> Result<DirtyFlags, CapacityError> {
-        let GestureFsm::BoxSelecting {
-            view_epoch,
-            col_order_epoch,
-            auto_scroll_x_per_sec,
-            ..
-        } = self.gesture
-        else {
-            return Ok(DirtyFlags::NONE);
-        };
-        if !self.can_extend(view_epoch, col_order_epoch, step.ctx) {
-            return self.cancel(false, step);
-        }
-        if auto_scroll_x_per_sec != 0 && hot_zone_width(step.ctx) == 0 {
-            let dirty = step.commit(
-                &mut self.selection,
-                DirtyFlags::NONE,
-                [Effect::RequestTick(false)].into(),
-            )?;
-            if let GestureFsm::BoxSelecting {
-                auto_scroll_x_per_sec,
-                ..
-            } = &mut self.gesture
-            {
-                *auto_scroll_x_per_sec = 0;
-            }
-            return Ok(dirty);
-        }
-        self.scroll_by(
-            auto_scroll_x_per_sec.saturating_mul(i64::from(dt_ms)) / 1_000,
-            0,
-            step,
-        )
     }
 
     fn scroll_by(
@@ -1412,9 +1145,9 @@ impl InteractionState {
         }) else {
             return Ok(DirtyFlags::NONE);
         };
-        let original = edit.original.clone();
-        if let (Some((tx_id, next_id)), Some(before)) =
-            (tx.filter(|_| valid && !blocked_by_in_flight), original)
+        let patch = edit.try_build_patch();
+        if let (Some((tx_id, next_id)), Some(patch)) =
+            (tx.filter(|_| valid && !blocked_by_in_flight), patch)
         {
             let dirty = step.commit(
                 &mut self.selection,
@@ -1431,11 +1164,7 @@ impl InteractionState {
                 session_id: Some(session_id),
                 origin_kind: WriteOriginKind::Edit,
                 atomic: true,
-                patches: vec![CellPatch {
-                    target: edit.target,
-                    before,
-                    after: edit.draft.clone(),
-                }],
+                patches: vec![patch],
             });
             debug_assert!(inserted);
             edit.phase = EditPhase::Committing { tx_id };
@@ -1539,27 +1268,10 @@ impl InteractionState {
             HistoryOwner::Grid(budget) => budget.version_scope,
             HistoryOwner::Host | HistoryOwner::Disabled => VersionScope::Row,
         };
-        // Pre-validate the backend receipt against the pending InFlightWrite BEFORE
-        // closing the overlay, consuming `tx_id`, or touching history (P1-B, P1-F).
-        let receipt_valid = match &outcome {
-            WriteOutcome::Committed { new_versions } => {
-                validate_receipt(&write.patches, new_versions, version_scope).is_some()
-            }
-            WriteOutcome::Conflict { target, .. } => write.patches.iter().any(|p| {
-                p.target.source == target.source
-                    && p.target.row == target.row
-                    && p.target.field == target.field
-            }),
-            WriteOutcome::PartialCommit {
-                committed,
-                failed_target,
-                ..
-            } => validate_partial_commit(&write.patches, committed, *failed_target, version_scope),
-            WriteOutcome::CancelledByBackend => true,
-        };
-        if !receipt_valid {
+        // Single verification gate: rejects spoofed/misrouted receipts BEFORE mutating state.
+        let Some(verified) = write.verify_outcome(&outcome, version_scope) else {
             return Ok(DirtyFlags::NONE);
-        }
+        };
 
         let session = self
             .edit
@@ -1569,38 +1281,39 @@ impl InteractionState {
                     && edit.phase == EditPhase::Committing { tx_id }
             })
             .map(|edit| edit.session_id);
-        let committed = matches!(outcome, WriteOutcome::Committed { .. });
-        let partially_committed = matches!(outcome, WriteOutcome::PartialCommit { .. });
-        let atomic_protocol_violation = partially_committed && write.atomic;
         let history_direction = match write.origin_kind {
             WriteOriginKind::Undo => Some(HistoryDirection::Undo),
             WriteOriginKind::Redo => Some(HistoryDirection::Redo),
             WriteOriginKind::Edit | WriteOriginKind::Paste => None,
         };
-        let history_conflict = match &outcome {
-            WriteOutcome::Conflict {
+        let history_conflict = match verified {
+            VerifiedSettlement::Conflict {
                 target,
                 actual_version,
             } => history_direction.map(|direction| HistoryConflict {
                 direction,
                 tx_id,
-                target: *target,
-                actual_version: *actual_version,
+                target,
+                actual_version,
             }),
-            WriteOutcome::PartialCommit {
+            VerifiedSettlement::PartialCommit {
                 failed_target,
                 actual_version,
+                atomic_violation,
                 ..
             } => history_direction
-                .or(atomic_protocol_violation.then_some(HistoryDirection::Undo))
+                .or(atomic_violation.then_some(HistoryDirection::Undo))
                 .map(|direction| HistoryConflict {
                     direction,
                     tx_id,
-                    target: *failed_target,
-                    actual_version: *actual_version,
+                    target: failed_target,
+                    actual_version,
                 }),
-            WriteOutcome::Committed { .. } | WriteOutcome::CancelledByBackend => None,
+            VerifiedSettlement::Committed | VerifiedSettlement::CancelledByBackend => None,
         };
+        let committed = matches!(verified, VerifiedSettlement::Committed);
+        let partially_committed = matches!(verified, VerifiedSettlement::PartialCommit { .. });
+
         let mut dirty = DirtyFlags::NONE;
         let mut staged = StagedEffects::from([]);
         if let Some(session_id) = session {
@@ -1623,25 +1336,27 @@ impl InteractionState {
         }
         let dirty = step.commit(&mut self.selection, dirty, staged)?;
         if let Some(write) = self.in_flight.take(tx_id) {
-            match outcome {
-                WriteOutcome::Committed { new_versions } => {
+            match (verified, outcome) {
+                (VerifiedSettlement::Committed, WriteOutcome::Committed { new_versions }) => {
                     self.last_history_conflict = None;
                     self.record_write(write, &new_versions);
                     if session.is_some() {
                         self.edit = None;
                     }
                 }
-                WriteOutcome::PartialCommit {
-                    committed,
-                    actual_version,
-                    ..
-                } => {
+                (
+                    VerifiedSettlement::PartialCommit {
+                        committed_len,
+                        actual_version,
+                        atomic_violation,
+                        ..
+                    },
+                    WriteOutcome::PartialCommit { committed, .. },
+                ) => {
                     if let Some(conflict) = history_conflict {
                         self.last_history_conflict = Some(conflict);
                     }
-                    if write.atomic {
-                        // Atomic contract violated by backend: invalidate grid history so
-                        // diverged state can never rebase or replay stale redo.
+                    if atomic_violation {
                         if let Some(stack) = self.undo.as_mut() {
                             stack.clear();
                         }
@@ -1649,10 +1364,8 @@ impl InteractionState {
                         write.origin_kind,
                         WriteOriginKind::Edit | WriteOriginKind::Paste
                     ) {
-                        // Non-atomic forward write: record the verified committed prefix into
-                        // history (which also drops stale Redo!).
                         let prefix_write = InFlightWrite {
-                            patches: write.patches[..committed.len()].to_vec(),
+                            patches: write.patches[..committed_len].to_vec(),
                             ..write
                         };
                         self.record_write(prefix_write, &committed);
@@ -1665,7 +1378,7 @@ impl InteractionState {
                         edit.phase = EditPhase::Conflict { actual_version };
                     }
                 }
-                WriteOutcome::Conflict { actual_version, .. } => {
+                (VerifiedSettlement::Conflict { actual_version, .. }, _) => {
                     if let Some(conflict) = history_conflict {
                         self.last_history_conflict = Some(conflict);
                     }
@@ -1677,7 +1390,7 @@ impl InteractionState {
                         edit.phase = EditPhase::Conflict { actual_version };
                     }
                 }
-                WriteOutcome::CancelledByBackend => {
+                (VerifiedSettlement::CancelledByBackend, _) => {
                     if let Some(edit) = self
                         .edit
                         .as_mut()
@@ -1686,6 +1399,7 @@ impl InteractionState {
                         edit.phase = EditPhase::Draft { composing: false };
                     }
                 }
+                _ => unreachable!("verified settlement always matches outcome variant"),
             }
         }
         Ok(dirty)
@@ -1723,89 +1437,6 @@ impl InteractionState {
 
 const LINE_SUBPX: i64 = 16 * SUBPX_PER_PX as i64;
 const PAGE_SUBPX: i64 = 24 * LINE_SUBPX;
-
-fn hot_zone_width(ctx: &ReduceContext) -> i64 {
-    (ctx.center_x1_subpx.saturating_sub(ctx.center_x0_subpx) / 4)
-        .clamp(0, 32 * i64::from(SUBPX_PER_PX))
-}
-
-fn auto_scroll_speed(x_subpx: i64, ctx: &ReduceContext) -> i64 {
-    let width = hot_zone_width(ctx);
-    let left = ctx.center_x0_subpx;
-    let right = ctx.center_x1_subpx;
-    let speed = 256 * i64::from(SUBPX_PER_PX);
-    if (left..left.saturating_add(width)).contains(&x_subpx) {
-        -speed
-    } else if (right.saturating_sub(width)..right).contains(&x_subpx) {
-        speed
-    } else {
-        0
-    }
-}
-
-const MAX_STAGED_EFFECTS: usize = 8;
-
-struct StagedEffects {
-    items: [Effect; MAX_STAGED_EFFECTS],
-    len: usize,
-}
-
-impl<const COUNT: usize> From<[Effect; COUNT]> for StagedEffects {
-    fn from(effects: [Effect; COUNT]) -> Self {
-        const {
-            assert!(COUNT <= MAX_STAGED_EFFECTS);
-        }
-        let mut items = [Effect::NeedsRedraw; MAX_STAGED_EFFECTS];
-        items[..COUNT].copy_from_slice(&effects);
-        Self { items, len: COUNT }
-    }
-}
-
-impl StagedEffects {
-    fn push(&mut self, effect: Effect) {
-        debug_assert!(self.len < MAX_STAGED_EFFECTS, "StagedEffects overflow");
-        if self.len < MAX_STAGED_EFFECTS {
-            self.items[self.len] = effect;
-            self.len += 1;
-        }
-    }
-
-    fn as_slice(&self) -> &[Effect] {
-        &self.items[..self.len]
-    }
-}
-
-struct ReduceStep<'a> {
-    ctx: &'a ReduceContext,
-    effects: &'a mut EffectQueue,
-}
-
-impl ReduceStep<'_> {
-    fn commit(
-        &mut self,
-        selection: &mut SelectionModel,
-        mut dirty: DirtyFlags,
-        mut staged: StagedEffects,
-    ) -> Result<DirtyFlags, CapacityError> {
-        let view_epoch = self.ctx.token.view_epoch;
-        let col_epoch = self.ctx.col_order_epoch;
-        let rows_changed = selection.ranges.view_epoch != view_epoch;
-        let cols_changed = selection.ranges.col_order_epoch != col_epoch;
-        if (rows_changed && !selection.visual_rows.is_empty())
-            || (cols_changed && !selection.visual_cols.is_empty())
-            || ((rows_changed || cols_changed)
-                && (selection.ranges.current.is_some() || !selection.ranges.stack.is_empty()))
-        {
-            dirty |= DirtyFlags::SELECTION;
-        }
-        if !dirty.is_empty() {
-            staged.push(Effect::NeedsRedraw);
-        }
-        self.effects.try_push_slice(staged.as_slice())?;
-        selection.on_view_or_columns_changed(view_epoch, col_epoch);
-        Ok(dirty)
-    }
-}
 
 #[cfg(test)]
 mod tests {
