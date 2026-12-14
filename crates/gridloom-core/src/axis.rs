@@ -482,6 +482,10 @@ impl RowMeasurementStore {
         })
     }
 
+    pub(crate) fn has_override_for(&self, occurrence: OccurrenceId) -> bool {
+        self.override_height.contains_key(&occurrence)
+    }
+
     pub fn set_override(
         &mut self,
         occurrence: OccurrenceId,

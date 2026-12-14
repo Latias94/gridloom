@@ -421,6 +421,7 @@ fn convergence_preview_layout_isolation_and_pin_demotion() {
     eng3.prepare(&src_b, &mut effects).unwrap();
     assert_eq!(eng3.viewport().scroll_x, SubPx::ZERO);
     eng3.apply_grid_effect(Effect::ColumnResizeCancel {
+        gesture_id: 0,
         col: ColId(2),
         original_width_subpx: 600 * SUBPX_PER_PX,
     })
@@ -791,6 +792,7 @@ fn convergence_dataset_anchoring_tree_expand_and_gesture_focus() {
         )
         .unwrap();
     assert!(effects.as_slice().contains(&Effect::ColumnResizeCommit {
+        gesture_id: 1,
         col: ColId(2),
         width_subpx: 130 * SUBPX_PER_PX,
     }));

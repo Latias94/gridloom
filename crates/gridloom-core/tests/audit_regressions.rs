@@ -5,13 +5,14 @@
 
 use gridloom_core::{
     CellPatch, CellValue, ColId, ColumnDef, ColumnFlags, Count, DataSource, DisplayKey,
-    DuplicateTargetPolicy, EditPhase, EditSession, EditSessionId, Effect, EffectQueue, FieldId,
-    FrameBuffers, FrameToken, GridEngine, GridError, HistoryBudget, HistoryOwner, HitHint, Input,
-    InteractionState, KeyCode, MAX_RESIDENT_ROWS, MeasurementKey, Modifiers, OccurrenceId,
-    OverflowError, OwnedValue, PageKey, PinZone, PlanError, PointerButton, PointerId, Read,
-    RecordVersion, ReduceContext, RequestId, RouteId, RowId, SUBPX_PER_PX, SourceCapabilities,
-    SourceId, TxId, UndoStack, VersionScope, ViewRank, VisualOrigin, WidthPolicy, WriteOutcome,
-    WriteTarget, dedup_batch_patches,
+    DuplicateTargetPolicy, EditPhase, EditSession, EditSessionId, Effect, EffectQueue, ExpandDepth,
+    FieldId, FilterExpr, FilterId, FilterOp, FocusTarget, FrameBuffers, FrameToken, GridEngine,
+    GridError, HistoryBudget, HistoryOwner, HitHint, Input, InteractionState, KeyCode,
+    MAX_RESIDENT_ROWS, MeasurementKey, Modifiers, OccurrenceId, OverflowError, OwnedValue, PageKey,
+    ParentMatchPolicy, PinZone, PlanError, PointerButton, PointerId, Read, RecordVersion,
+    ReduceContext, RequestId, RouteId, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities, SourceId,
+    SubPx, SubtreeCoverage, TreeNodeMeta, TreeTopologySource, TxId, UndoStack, VersionScope,
+    ViewRank, Viewport, VisualOrigin, WidthPolicy, WriteOutcome, WriteTarget, dedup_batch_patches,
 };
 
 fn target(row: u64, field: u32, version: u64) -> WriteTarget {
@@ -644,6 +645,7 @@ fn second_pass_audit_engine_invariants() {
     assert_eq!(col1_width(&fresh), 750 * SUBPX_PER_PX);
     fresh
         .apply_grid_effect(Effect::ColumnResizeCancel {
+            gesture_id: 0,
             col: ColId(2),
             original_width_subpx: 100 * SUBPX_PER_PX,
         })
@@ -656,6 +658,7 @@ fn second_pass_audit_engine_invariants() {
     assert_eq!(col1_width(&fresh), 750 * SUBPX_PER_PX);
     fresh
         .apply_grid_effect(Effect::ColumnResizeCancel {
+            gesture_id: 0,
             col: ColId(1),
             original_width_subpx: 100 * SUBPX_PER_PX,
         })
@@ -671,4 +674,546 @@ fn second_pass_audit_engine_invariants() {
         Err(GridError::Overflow(OverflowError::RowCountLimit))
     );
     huge_eng.prepare(&HugeIdentitySource, &mut effects).unwrap();
+}
+
+struct DeclaredScopeSource {
+    id: SourceId,
+    rev: u64,
+    scope: Option<VersionScope>,
+}
+
+impl DataSource for DeclaredScopeSource {
+    fn source_id(&self) -> SourceId {
+        self.id
+    }
+    fn revision(&self) -> u64 {
+        self.rev
+    }
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::local_complete()
+    }
+    fn count(&self) -> Count {
+        Count::Exact(2)
+    }
+    fn row_at(&self, ordinal: u64) -> Read<RowId> {
+        if ordinal < 2 {
+            Read::Value(RowId(ordinal + 1))
+        } else {
+            Read::Missing
+        }
+    }
+    fn record_version(&self, _: RowId) -> Read<RecordVersion> {
+        Read::Value(RecordVersion(1))
+    }
+    fn version_scope(&self) -> Option<VersionScope> {
+        self.scope
+    }
+    fn cell(&self, row: RowId, _: FieldId) -> Read<CellValue<'_>> {
+        Read::Value(CellValue::Int(row.0 as i64))
+    }
+}
+
+struct DeepChainTree {
+    len: u32,
+}
+
+impl TreeTopologySource for DeepChainTree {
+    fn topology_revision(&self) -> u64 {
+        1
+    }
+    fn occurrence_count(&self) -> Count {
+        Count::Exact(u64::from(self.len))
+    }
+    fn occurrence_at(&self, slot: u32) -> Read<TreeNodeMeta> {
+        if slot >= self.len {
+            return Read::Missing;
+        }
+        Read::Value(TreeNodeMeta {
+            occurrence: OccurrenceId(u64::from(slot) + 1),
+            row: RowId(u64::from(slot) + 1),
+            parent: slot.checked_sub(1).map(|p| OccurrenceId(u64::from(p) + 1)),
+            sibling_rank: 0,
+            has_children: slot + 1 < self.len,
+            child_coverage: SubtreeCoverage::Complete,
+        })
+    }
+    fn root_count(&self) -> Count {
+        Count::Exact(1)
+    }
+    fn root_at(&self, index: u32) -> Read<TreeNodeMeta> {
+        if index == 0 {
+            self.occurrence_at(0)
+        } else {
+            Read::Missing
+        }
+    }
+    fn child_count(&self, parent: OccurrenceId) -> Count {
+        Count::Exact(u64::from(parent.0 >= 1 && parent.0 < u64::from(self.len)))
+    }
+    fn child_at(&self, parent: OccurrenceId, index: u32) -> Read<TreeNodeMeta> {
+        if index == 0 && parent.0 >= 1 && parent.0 < u64::from(self.len) {
+            self.occurrence_at(parent.0 as u32)
+        } else {
+            Read::Missing
+        }
+    }
+    fn node(&self, occ: OccurrenceId) -> Read<TreeNodeMeta> {
+        occ.0
+            .checked_sub(1)
+            .and_then(|s| u32::try_from(s).ok())
+            .map_or(Read::Missing, |s| self.occurrence_at(s))
+    }
+    fn is_preorder_dense(&self) -> bool {
+        true
+    }
+}
+
+impl DataSource for DeepChainTree {
+    fn source_id(&self) -> SourceId {
+        SourceId(77)
+    }
+    fn revision(&self) -> u64 {
+        1
+    }
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::local_complete()
+    }
+    fn count(&self) -> Count {
+        Count::Exact(u64::from(self.len))
+    }
+    fn row_at(&self, ordinal: u64) -> Read<RowId> {
+        if ordinal < u64::from(self.len) {
+            Read::Value(RowId(ordinal + 1))
+        } else {
+            Read::Missing
+        }
+    }
+    fn record_version(&self, _: RowId) -> Read<RecordVersion> {
+        Read::Value(RecordVersion(1))
+    }
+    fn cell(&self, row: RowId, _: FieldId) -> Read<CellValue<'_>> {
+        Read::Value(CellValue::Int(row.0 as i64))
+    }
+    fn topology(&self) -> Option<&dyn TreeTopologySource> {
+        Some(self)
+    }
+}
+
+#[test]
+fn final_convergence_invariants() {
+    let mut effects = EffectQueue::new(32);
+    let field_src = DeclaredScopeSource {
+        id: SourceId(60),
+        rev: 1,
+        scope: Some(VersionScope::Field),
+    };
+    let row_src = DeclaredScopeSource {
+        id: SourceId(61),
+        rev: 1,
+        scope: Some(VersionScope::Row),
+    };
+    let mut unspec_src = DeclaredScopeSource {
+        id: SourceId(62),
+        rev: 1,
+        scope: None,
+    };
+
+    // P0: Grid HistoryBudget::Row MUST be rejected against a Field-versioned DataSource
+    // both at prepare() and at set_history_owner().
+    let mut grid_row_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX)
+        .unwrap()
+        .with_history_owner(HistoryOwner::Grid(HistoryBudget::default()));
+    assert_eq!(
+        grid_row_eng.prepare(&field_src, &mut effects).err(),
+        Some(GridError::InvalidInput)
+    );
+    let mut host_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
+    host_eng.prepare(&field_src, &mut effects).unwrap();
+    assert_eq!(
+        host_eng.set_history_owner(HistoryOwner::Grid(HistoryBudget::default())),
+        Err(GridError::InvalidInput)
+    );
+    host_eng
+        .set_history_owner(HistoryOwner::Grid(HistoryBudget {
+            version_scope: VersionScope::Field,
+            ..HistoryBudget::default()
+        }))
+        .unwrap();
+
+    // P1-A: Unbound GridEngine rejects interaction_mut().submit_paste_write before first prepare().
+    let mut unbound = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX)
+        .unwrap()
+        .with_history_owner(HistoryOwner::Grid(HistoryBudget::default()));
+    assert_eq!(
+        unbound.interaction_mut().submit_paste_write(
+            vec![patch(1, 0, 1, 2, 1)],
+            true,
+            &mut effects
+        ),
+        Err(GridError::InvalidInput)
+    );
+
+    // P2-1: Explicit set_version_scope survives same-source prepare() when source returns None,
+    // and cannot downgrade an authoritative Row-scoped source.
+    let mut scope_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
+    scope_eng.prepare(&unspec_src, &mut effects).unwrap();
+    scope_eng
+        .interaction_mut()
+        .set_version_scope(Some(VersionScope::Row));
+    assert_eq!(
+        scope_eng.interaction().effective_version_scope(),
+        VersionScope::Row
+    );
+    unspec_src.rev = 2;
+    scope_eng.prepare(&unspec_src, &mut effects).unwrap();
+    assert_eq!(
+        scope_eng.interaction().effective_version_scope(),
+        VersionScope::Row
+    );
+    scope_eng
+        .interaction_mut()
+        .set_version_scope(Some(VersionScope::Field));
+    scope_eng.prepare(&row_src, &mut effects).unwrap();
+    assert_eq!(
+        scope_eng.interaction().effective_version_scope(),
+        VersionScope::Row
+    );
+
+    // P1-B: Diverged preview order refuses writing preview-indexed ranges via BodyCell click or ArrowRight.
+    let mut div_cols = sample_cols();
+    div_cols.swap(0, 1); // schema: [ColId(2)(Center), ColId(1)(Left)] -> initial display [1, 2]
+    let mut div_eng = GridEngine::new(div_cols, 24 * SUBPX_PER_PX).unwrap();
+    div_eng
+        .set_viewport(Viewport {
+            width_subpx: 800 * SUBPX_PER_PX,
+            height_subpx: 200 * SUBPX_PER_PX,
+            scale: ScaleQ16::ONE,
+            ..Viewport::default()
+        })
+        .unwrap();
+    div_eng.prepare(&row_src, &mut effects).unwrap();
+    assert_eq!(div_eng.solved_columns().cols[0].col_id, ColId(1));
+    div_eng
+        .preview_column_width(ColId(1), 750 * SUBPX_PER_PX)
+        .unwrap();
+    assert_eq!(div_eng.solved_columns().cols[0].col_id, ColId(2));
+    let req = div_eng.frame_requirements().unwrap();
+    let mut bufs = FrameBuffers::with_requirements(req);
+    let div_tok = div_eng.project_into(&mut bufs).unwrap().token;
+    let body_hit = HitHint::BodyCell {
+        token: div_tok,
+        rank: ViewRank(0),
+        key: DisplayKey::Data(OccurrenceId::from_flat_row(RowId(1))),
+        row: RowId(1),
+        version: RecordVersion(1),
+        display_col: 0,
+        col_id: ColId(2),
+        field: FieldId(1),
+        editable: true,
+    };
+    effects.clear();
+    assert!(
+        div_eng
+            .reduce(
+                Input::PointerDown {
+                    pointer: PointerId(1),
+                    x_subpx: 10 * i64::from(SUBPX_PER_PX),
+                    y_subpx: 0,
+                    button: PointerButton::Primary,
+                    click_count: 1,
+                    modifiers: Modifiers::NONE,
+                },
+                body_hit,
+                &mut effects,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(div_eng.interaction().selection.ranges.current.is_none());
+    div_eng.cancel_column_width_preview().unwrap();
+
+    // P2-2 & P2-3 & P2-9: Implicit cancel restores saved_scroll_x; delayed source-A cancel cannot
+    // cancel source-B's active preview on same ColId; clamped zero-delta Flex drag preserves Flex.
+    let mut scroll_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
+    scroll_eng
+        .set_viewport(Viewport {
+            width_subpx: 300 * SUBPX_PER_PX,
+            height_subpx: 200 * SUBPX_PER_PX,
+            scale: ScaleQ16::ONE,
+            ..Viewport::default()
+        })
+        .unwrap();
+    scroll_eng
+        .set_column_width(ColId(2), 600 * SUBPX_PER_PX)
+        .unwrap();
+    scroll_eng.prepare(&row_src, &mut effects).unwrap();
+    scroll_eng.scroll_by(200 * i64::from(SUBPX_PER_PX), 0);
+    let saved_x = scroll_eng.viewport().scroll_x;
+    assert!(saved_x.0 > 0);
+    scroll_eng
+        .preview_column_width(ColId(2), 100 * SUBPX_PER_PX)
+        .unwrap();
+    assert_eq!(scroll_eng.viewport().scroll_x, SubPx::ZERO);
+    scroll_eng.set_column_visible(ColId(1), false).unwrap();
+    assert_eq!(scroll_eng.viewport().scroll_x, saved_x);
+    scroll_eng.set_column_visible(ColId(1), true).unwrap();
+    scroll_eng.clear_column_width(ColId(2)).unwrap();
+
+    // P2-3: Source A drag gesture_id=1 -> switch to B -> start drag gesture_id=2 -> old cancel(1) ignored!
+    scroll_eng
+        .set_viewport(Viewport {
+            width_subpx: 800 * SUBPX_PER_PX,
+            height_subpx: 200 * SUBPX_PER_PX,
+            scale: ScaleQ16::ONE,
+            ..Viewport::default()
+        })
+        .unwrap();
+    let req_a = scroll_eng.frame_requirements().unwrap();
+    let mut bufs_a = FrameBuffers::with_requirements(req_a);
+    let tok_a = scroll_eng.project_into(&mut bufs_a).unwrap().token;
+    let handle_a = HitHint::ResizeHandle {
+        token: tok_a,
+        col_id: ColId(1),
+        pin: PinZone::Left,
+        current_width_subpx: 100 * SUBPX_PER_PX,
+    };
+    effects.clear();
+    scroll_eng
+        .reduce(
+            Input::PointerDown {
+                pointer: PointerId(1),
+                x_subpx: 100 * i64::from(SUBPX_PER_PX),
+                y_subpx: 0,
+                button: PointerButton::Primary,
+                click_count: 1,
+                modifiers: Modifiers::NONE,
+            },
+            handle_a,
+            &mut effects,
+        )
+        .unwrap();
+    effects.clear();
+    scroll_eng
+        .reduce(
+            Input::PointerMove {
+                pointer: PointerId(1),
+                x_subpx: 140 * i64::from(SUBPX_PER_PX),
+                y_subpx: 0,
+                modifiers: Modifiers::NONE,
+            },
+            HitHint::Empty,
+            &mut effects,
+        )
+        .unwrap();
+    for eff in effects.as_slice().to_vec() {
+        let _ = scroll_eng.apply_grid_effect(eff).unwrap();
+    }
+    effects.clear();
+    scroll_eng.prepare(&unspec_src, &mut effects).unwrap();
+    let stale_cancel = effects
+        .as_slice()
+        .iter()
+        .copied()
+        .find(|e| matches!(e, Effect::ColumnResizeCancel { .. }))
+        .unwrap();
+    // Start a NEW drag on source B for the same ColId(1) BEFORE stale_cancel is replayed.
+    let req_b = scroll_eng.frame_requirements().unwrap();
+    let mut bufs_b = FrameBuffers::with_requirements(req_b);
+    let tok_b = scroll_eng.project_into(&mut bufs_b).unwrap().token;
+    let handle_b = HitHint::ResizeHandle {
+        token: tok_b,
+        col_id: ColId(1),
+        pin: PinZone::Left,
+        current_width_subpx: 100 * SUBPX_PER_PX,
+    };
+    effects.clear();
+    scroll_eng
+        .reduce(
+            Input::PointerDown {
+                pointer: PointerId(2),
+                x_subpx: 100 * i64::from(SUBPX_PER_PX),
+                y_subpx: 0,
+                button: PointerButton::Primary,
+                click_count: 1,
+                modifiers: Modifiers::NONE,
+            },
+            handle_b,
+            &mut effects,
+        )
+        .unwrap();
+    effects.clear();
+    scroll_eng
+        .reduce(
+            Input::PointerMove {
+                pointer: PointerId(2),
+                x_subpx: 180 * i64::from(SUBPX_PER_PX),
+                y_subpx: 0,
+                modifiers: Modifiers::NONE,
+            },
+            HitHint::Empty,
+            &mut effects,
+        )
+        .unwrap();
+    for eff in effects.as_slice().to_vec() {
+        let _ = scroll_eng.apply_grid_effect(eff).unwrap();
+    }
+    assert_eq!(
+        scroll_eng.solved_columns().cols[0].width_subpx,
+        180 * SUBPX_PER_PX
+    );
+    // Replaying source A's delayed cancel MUST NOT disturb source B's active preview!
+    scroll_eng.apply_grid_effect(stale_cancel).unwrap();
+    assert_eq!(
+        scroll_eng.solved_columns().cols[0].width_subpx,
+        180 * SUBPX_PER_PX
+    );
+
+    // P2-9: Flex column already at max_subpx=800px dragged to 830px -> clamped width unchanged -> manual_width stays None.
+    let mut max_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
+    max_eng
+        .set_viewport(Viewport {
+            width_subpx: 1_000 * SUBPX_PER_PX,
+            height_subpx: 200 * SUBPX_PER_PX,
+            scale: ScaleQ16::ONE,
+            ..Viewport::default()
+        })
+        .unwrap();
+    max_eng.prepare(&row_src, &mut effects).unwrap();
+    assert_eq!(
+        max_eng.solved_columns().cols[1].width_subpx,
+        800 * SUBPX_PER_PX
+    );
+    max_eng
+        .apply_grid_effect(Effect::ColumnResizeCommit {
+            gesture_id: 1,
+            col: ColId(2),
+            width_subpx: 830 * SUBPX_PER_PX,
+        })
+        .unwrap();
+    assert_eq!(max_eng.manual_width(ColId(2)), None);
+
+    // P2-4: Pre-bind source-scoped overrides for A and B never overwrite each other.
+    let mut multi_unbound = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
+    multi_unbound
+        .set_row_height_override_with_source(&row_src, OccurrenceId(1), 90 * SUBPX_PER_PX)
+        .unwrap();
+    multi_unbound
+        .set_row_height_override_with_source(&field_src, OccurrenceId(1), 60 * SUBPX_PER_PX)
+        .unwrap();
+    multi_unbound.prepare(&row_src, &mut effects).unwrap();
+    assert_eq!(
+        multi_unbound.row_axis().height_at(0),
+        Some(90 * SUBPX_PER_PX)
+    );
+
+    // P2-5 & P2-6: Exact u32 depth toggle at depth 70_000 AND unmaterialized ParentMatchPolicy toggle.
+    let deep = DeepChainTree { len: 70_005 };
+    let mut deep_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX)
+        .unwrap()
+        .with_tree_expand_depth(ExpandDepth::Levels(70_000));
+    deep_eng.prepare(&deep, &mut effects).unwrap();
+    assert_eq!(deep_eng.prepared().unwrap().row_count(), 70_001);
+    deep_eng.toggle_expand(OccurrenceId(70_001));
+    deep_eng.prepare(&deep, &mut effects).unwrap();
+    assert_eq!(deep_eng.prepared().unwrap().row_count(), 70_002);
+
+    let tiny = DeepChainTree { len: 2 };
+    let mut policy_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
+    policy_eng.set_filter(Some((
+        FilterId(1),
+        FilterExpr::Predicate {
+            field: FieldId(0),
+            op: FilterOp::Equals(OwnedValue::Int(1)),
+        },
+    )));
+    policy_eng.prepare(&tiny, &mut effects).unwrap();
+    assert_eq!(policy_eng.prepared().unwrap().row_count(), 1);
+    policy_eng.set_parent_match_policy(ParentMatchPolicy::IncludeSubtree);
+    policy_eng.expand_all();
+    policy_eng.toggle_expand(OccurrenceId(1));
+    policy_eng.prepare(&tiny, &mut effects).unwrap();
+    assert_eq!(policy_eng.prepared().unwrap().row_count(), 1);
+
+    // P2-7 & P2-8: Explicit empty-space click prevents focus_hit_hint resurrection;
+    // PointerDown in hot zone without PointerMove does NOT auto-scroll on AnimationTick.
+    let mut focus_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
+    focus_eng
+        .set_viewport(Viewport {
+            width_subpx: 800 * SUBPX_PER_PX,
+            height_subpx: 200 * SUBPX_PER_PX,
+            scale: ScaleQ16::ONE,
+            ..Viewport::default()
+        })
+        .unwrap();
+    focus_eng.prepare(&row_src, &mut effects).unwrap();
+    let req_f = focus_eng.frame_requirements().unwrap();
+    let mut bufs_f = FrameBuffers::with_requirements(req_f);
+    let tok_f = focus_eng.project_into(&mut bufs_f).unwrap().token;
+    let hit_f = HitHint::BodyCell {
+        token: tok_f,
+        rank: ViewRank(0),
+        key: DisplayKey::Data(OccurrenceId::from_flat_row(RowId(1))),
+        row: RowId(1),
+        version: RecordVersion(1),
+        display_col: 0,
+        col_id: ColId(1),
+        field: FieldId(0),
+        editable: true,
+    };
+    effects.clear();
+    focus_eng
+        .reduce(
+            Input::PointerDown {
+                pointer: PointerId(1),
+                x_subpx: 790 * i64::from(SUBPX_PER_PX),
+                y_subpx: 0,
+                button: PointerButton::Primary,
+                click_count: 1,
+                modifiers: Modifiers::NONE,
+            },
+            hit_f,
+            &mut effects,
+        )
+        .unwrap();
+    // P2-8: AnimationTick before any PointerMove MUST NOT auto-scroll!
+    effects.clear();
+    let tick_dirty = focus_eng
+        .reduce(
+            Input::AnimationTick { dt_ms: 16 },
+            HitHint::Empty,
+            &mut effects,
+        )
+        .unwrap();
+    assert!(tick_dirty.is_empty());
+    assert_eq!(effects.as_slice(), []);
+    focus_eng
+        .reduce(
+            Input::PointerUp {
+                pointer: PointerId(1),
+                x_subpx: 790 * i64::from(SUBPX_PER_PX),
+                y_subpx: 0,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+            hit_f,
+            &mut effects,
+        )
+        .unwrap();
+    // Explicit click on empty space clears focus without pending_nav_focus.
+    focus_eng
+        .reduce(
+            Input::PointerDown {
+                pointer: PointerId(2),
+                x_subpx: 0,
+                y_subpx: 0,
+                button: PointerButton::Primary,
+                click_count: 1,
+                modifiers: Modifiers::NONE,
+            },
+            HitHint::Empty,
+            &mut effects,
+        )
+        .unwrap();
+    assert_eq!(focus_eng.interaction().selection.focus, FocusTarget::None);
+    assert_eq!(focus_eng.focus_hit_hint(&row_src).unwrap(), HitHint::Empty);
 }

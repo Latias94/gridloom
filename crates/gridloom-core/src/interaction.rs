@@ -24,6 +24,13 @@ pub use crate::protocol::{
     ReduceContext, WheelUnit,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceBinding {
+    Standalone,
+    UnboundEngine,
+    Bound(SourceId),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct InteractionState {
     pub selection: SelectionModel,
@@ -31,13 +38,16 @@ pub struct InteractionState {
     pub edit: Option<EditSession>,
     pub in_flight: InFlightWriteTable,
     history_owner: HistoryOwner,
-    bound_source: Option<SourceId>,
+    source_binding: SourceBinding,
     source_version_scope: Option<VersionScope>,
+    explicit_version_scope: Option<VersionScope>,
+    pending_nav_focus: bool,
     undo: Option<UndoStack>,
     last_history_conflict: Option<HistoryConflict>,
     next_session_id: u64,
     next_tx_id: u64,
     next_req_id: u64,
+    next_resize_id: u64,
     pub clipboard_max_bytes: usize,
 }
 
@@ -49,14 +59,36 @@ impl Default for InteractionState {
 
 impl InteractionState {
     pub fn new(history_owner: HistoryOwner, clipboard_max_bytes: usize) -> Self {
+        Self::new_with_binding(
+            history_owner,
+            clipboard_max_bytes,
+            SourceBinding::Standalone,
+        )
+    }
+
+    pub(crate) fn new_for_engine(history_owner: HistoryOwner, clipboard_max_bytes: usize) -> Self {
+        Self::new_with_binding(
+            history_owner,
+            clipboard_max_bytes,
+            SourceBinding::UnboundEngine,
+        )
+    }
+
+    fn new_with_binding(
+        history_owner: HistoryOwner,
+        clipboard_max_bytes: usize,
+        source_binding: SourceBinding,
+    ) -> Self {
         Self {
             selection: SelectionModel::default(),
             gesture: GestureFsm::Idle,
             edit: None,
             in_flight: InFlightWriteTable::default(),
             history_owner,
-            bound_source: None,
+            source_binding,
             source_version_scope: None,
+            explicit_version_scope: None,
+            pending_nav_focus: false,
             undo: match history_owner {
                 HistoryOwner::Grid(budget) => Some(UndoStack::new(budget)),
                 HistoryOwner::Host | HistoryOwner::Disabled => None,
@@ -65,6 +97,7 @@ impl InteractionState {
             next_session_id: 1,
             next_tx_id: 1,
             next_req_id: 1,
+            next_resize_id: 1,
             clipboard_max_bytes,
         }
     }
@@ -74,13 +107,20 @@ impl InteractionState {
     }
 
     pub const fn version_scope(&self) -> Option<VersionScope> {
-        self.source_version_scope
+        match self.source_version_scope {
+            Some(scope) => Some(scope),
+            None => self.explicit_version_scope,
+        }
     }
 
-    /// Configures an explicit [`VersionScope`] for write receipt validation when
-    /// `history_owner` is [`HistoryOwner::Host`] or [`HistoryOwner::Disabled`].
+    /// Configures an explicit fallback [`VersionScope`] for write receipt validation when
+    /// `history_owner` is [`HistoryOwner::Host`] or [`HistoryOwner::Disabled`] and the active
+    /// [`DataSource`](crate::source::DataSource) does not declare `version_scope()`.
+    ///
+    /// Preserved across same-source `prepare()` refreshes; an authoritative scope declared by
+    /// the data source always takes precedence over this fallback.
     pub fn set_version_scope(&mut self, scope: Option<VersionScope>) {
-        self.source_version_scope = scope;
+        self.explicit_version_scope = scope;
     }
 
     /// Returns the effective [`VersionScope`] applied to newly submitted writes.
@@ -89,14 +129,25 @@ impl InteractionState {
             HistoryOwner::Grid(budget) => budget.version_scope,
             HistoryOwner::Host | HistoryOwner::Disabled => match self.source_version_scope {
                 Some(scope) => scope,
-                None => VersionScope::Field,
+                None => match self.explicit_version_scope {
+                    Some(scope) => scope,
+                    None => VersionScope::Field,
+                },
             },
         }
     }
 
     pub(crate) fn bind_source(&mut self, source: SourceId, version_scope: Option<VersionScope>) {
-        self.bound_source = Some(source);
+        self.source_binding = SourceBinding::Bound(source);
         self.source_version_scope = version_scope;
+    }
+
+    pub(crate) const fn next_resize_id(&self) -> u64 {
+        self.next_resize_id
+    }
+
+    pub(crate) const fn has_pending_nav_focus(&self) -> bool {
+        self.pending_nav_focus
     }
 
     pub fn undo(&self) -> Option<&UndoStack> {
@@ -113,9 +164,16 @@ impl InteractionState {
 
     /// Changes [`HistoryOwner`] without resetting monotonic transaction/session IDs.
     ///
-    /// Returns [`GridError::InvalidInput`] if an edit session or in-flight write is active.
+    /// Returns [`GridError::InvalidInput`] if an edit session or in-flight write is active,
+    /// or if [`HistoryOwner::Grid`] specifies a [`VersionScope`] conflicting with the bound
+    /// data source's declared `version_scope()`.
     pub fn set_history_owner(&mut self, owner: HistoryOwner) -> Result<(), GridError> {
         if self.edit.is_some() || !self.in_flight.is_empty() {
+            return Err(GridError::InvalidInput);
+        }
+        if let (HistoryOwner::Grid(budget), Some(src_scope)) = (owner, self.source_version_scope)
+            && budget.version_scope != src_scope
+        {
             return Err(GridError::InvalidInput);
         }
         self.history_owner = owner;
@@ -130,7 +188,8 @@ impl InteractionState {
     /// Submits a validated batch paste write into the in-flight table and emits `ApplyWrite`.
     ///
     /// Rejects empty batches, mixed sources, duplicate `(SourceId, RowId, FieldId)` targets,
-    /// or concurrent forward writes while another write is in flight under `HistoryOwner::Grid`.
+    /// unbound engine submissions, cross-source batches, or concurrent forward writes while
+    /// another write is in flight under `HistoryOwner::Grid`.
     pub fn submit_paste_write(
         &mut self,
         patches: Vec<CellPatch>,
@@ -144,11 +203,12 @@ impl InteractionState {
         }
         let scope = self.effective_version_scope();
         let batch = ValidatedPatchBatch::try_new_for_scope(patches, scope)?;
-        if self
-            .bound_source
-            .is_some_and(|bound| bound != batch.source())
-        {
-            return Err(GridError::InvalidInput);
+        match self.source_binding {
+            SourceBinding::UnboundEngine => return Err(GridError::InvalidInput),
+            SourceBinding::Bound(bound) if bound != batch.source() => {
+                return Err(GridError::InvalidInput);
+            }
+            SourceBinding::Standalone | SourceBinding::Bound(_) => {}
         }
         let Some((tx_id, next_id)) = self.available_tx_id() else {
             return Err(GridError::IdExhausted);
@@ -229,6 +289,8 @@ impl InteractionState {
         self.edit = None;
         self.in_flight = InFlightWriteTable::default();
         self.last_history_conflict = None;
+        self.source_version_scope = None;
+        self.pending_nav_focus = false;
         if let Some(undo) = &mut self.undo {
             undo.clear();
         }
@@ -242,6 +304,16 @@ impl InteractionState {
         input: Input<'_>,
         ctx: &ReduceContext,
         effects: &mut EffectQueue,
+    ) -> Result<DirtyFlags, CapacityError> {
+        self.reduce_with_layout_guard(input, ctx, effects, false)
+    }
+
+    pub(crate) fn reduce_with_layout_guard(
+        &mut self,
+        input: Input<'_>,
+        ctx: &ReduceContext,
+        effects: &mut EffectQueue,
+        preview_order_diverged: bool,
     ) -> Result<DirtyFlags, CapacityError> {
         let captured = self.gesture.pointer();
         if let (Some(captured), Some(pointer)) = (captured, input.pointer())
@@ -273,20 +345,30 @@ impl InteractionState {
                 modifiers,
                 button: PointerButton::Primary,
                 ..
-            } if captured.is_none() => {
-                self.pointer_down(pointer, x_subpx, click_count, modifiers, &mut step)
-            }
-            Input::PointerMove { x_subpx, .. } => {
-                self.gesture
-                    .handle_pointer_move(x_subpx, &mut self.selection, &mut step)
-            }
+            } if captured.is_none() => self.pointer_down(
+                pointer,
+                x_subpx,
+                click_count,
+                modifiers,
+                preview_order_diverged,
+                &mut step,
+            ),
+            Input::PointerMove { x_subpx, .. } => self.gesture.handle_pointer_move(
+                x_subpx,
+                preview_order_diverged,
+                &mut self.selection,
+                &mut step,
+            ),
             Input::PointerUp {
                 button: PointerButton::Primary,
                 x_subpx,
                 ..
-            } => self
-                .gesture
-                .handle_pointer_up(x_subpx, &mut self.selection, &mut step),
+            } => self.gesture.handle_pointer_up(
+                x_subpx,
+                preview_order_diverged,
+                &mut self.selection,
+                &mut step,
+            ),
             Input::PointerCancel { .. } => self.cancel(false, &mut step),
             Input::FocusLost => self.cancel(true, &mut step),
             Input::Wheel {
@@ -314,7 +396,7 @@ impl InteractionState {
                 if ime_composing || self.edit.as_ref().is_some_and(EditSession::is_composing) {
                     Ok(DirtyFlags::NONE)
                 } else {
-                    self.key_down(key, modifiers, &mut step)
+                    self.key_down(key, modifiers, preview_order_diverged, &mut step)
                 }
             }
             Input::TextInput {
@@ -322,10 +404,12 @@ impl InteractionState {
                 ime_composing,
             } => self.edit_draft(Some(text), ime_composing, &mut step),
             Input::ImeComposition { active } => self.edit_draft(None, active, &mut step),
-            Input::AnimationTick { dt_ms } => {
-                self.gesture
-                    .handle_animation_tick(dt_ms, &mut self.selection, &mut step)
-            }
+            Input::AnimationTick { dt_ms } => self.gesture.handle_animation_tick(
+                dt_ms,
+                preview_order_diverged,
+                &mut self.selection,
+                &mut step,
+            ),
             Input::ValidationReply {
                 session_id,
                 draft_rev,
@@ -343,6 +427,7 @@ impl InteractionState {
         x_subpx: i64,
         click_count: u8,
         modifiers: Modifiers,
+        preview_order_diverged: bool,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let ctx = step.ctx;
@@ -352,6 +437,10 @@ impl InteractionState {
                 current_width_subpx,
                 ..
             } => {
+                let Some(next_resize_id) = self.next_resize_id.checked_add(1) else {
+                    return Ok(DirtyFlags::NONE);
+                };
+                let gesture_id = self.next_resize_id;
                 let dirty = step.commit(
                     &mut self.selection,
                     DirtyFlags::NONE,
@@ -361,7 +450,10 @@ impl InteractionState {
                     ]
                     .into(),
                 )?;
+                self.next_resize_id = next_resize_id;
+                self.pending_nav_focus = false;
                 self.gesture = GestureFsm::ResizingCol {
+                    gesture_id,
                     pointer,
                     col: col_id,
                     layout_epoch: ctx.token.layout_epoch,
@@ -387,6 +479,7 @@ impl InteractionState {
                     .into(),
                 )?;
                 self.selection.focus = FocusTarget::Header(col_id);
+                self.pending_nav_focus = false;
                 self.gesture = GestureFsm::PressingHeader {
                     pointer,
                     col: col_id,
@@ -403,6 +496,7 @@ impl InteractionState {
                     [Effect::ToggleExpand { occurrence }].into(),
                 )?;
                 self.selection.focus = FocusTarget::TreeChevron(occurrence);
+                self.pending_nav_focus = false;
                 Ok(dirty)
             }
             HitHint::BodyCell {
@@ -411,6 +505,9 @@ impl InteractionState {
                 editable,
                 ..
             } => {
+                if preview_order_diverged {
+                    return Ok(DirtyFlags::NONE);
+                }
                 let Some((row, col)) = ctx.cell_position() else {
                     return Ok(DirtyFlags::NONE);
                 };
@@ -427,6 +524,7 @@ impl InteractionState {
                     .into(),
                 )?;
                 self.selection.focus = FocusTarget::Cell { key, col: col_id };
+                self.pending_nav_focus = false;
                 self.select_cell(row, col, modifiers, ctx);
                 self.gesture = GestureFsm::BoxSelecting {
                     pointer,
@@ -440,6 +538,7 @@ impl InteractionState {
             HitHint::Empty => {
                 let dirty = step.commit(&mut self.selection, DirtyFlags::FOCUS, [].into())?;
                 self.selection.focus = FocusTarget::None;
+                self.pending_nav_focus = false;
                 Ok(dirty)
             }
         }
@@ -452,6 +551,9 @@ impl InteractionState {
     ) -> Result<DirtyFlags, CapacityError> {
         let editor = self.edit.as_ref().filter(|_| close_edit);
         if self.gesture == GestureFsm::Idle && editor.is_none() {
+            if close_edit {
+                self.pending_nav_focus = false;
+            }
             return Ok(DirtyFlags::NONE);
         }
         let mut staged = StagedEffects::from([]);
@@ -469,6 +571,7 @@ impl InteractionState {
         self.gesture = GestureFsm::Idle;
         if close_edit {
             self.edit = None;
+            self.pending_nav_focus = false;
         }
         Ok(dirty)
     }
@@ -497,33 +600,43 @@ impl InteractionState {
         &mut self,
         key: KeyCode,
         modifiers: Modifiers,
+        preview_order_diverged: bool,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         match key {
             KeyCode::Escape => self.cancel(self.gesture == GestureFsm::Idle, step),
             KeyCode::Enter | KeyCode::Tab if self.edit.is_some() => self.request_validation(step),
             KeyCode::Undo | KeyCode::Redo => self.request_history(key == KeyCode::Undo, step),
-            KeyCode::Copy if !matches!(self.gesture, GestureFsm::ResizingCol { .. }) => step
-                .commit(
+            KeyCode::Copy
+                if !preview_order_diverged
+                    && !matches!(self.gesture, GestureFsm::ResizingCol { .. }) =>
+            {
+                step.commit(
                     &mut self.selection,
                     DirtyFlags::NONE,
                     [Effect::RequestClipboardCopy {
                         max_bytes: self.clipboard_max_bytes,
                     }]
                     .into(),
-                ),
-            KeyCode::SelectAll => {
+                )
+            }
+            KeyCode::SelectAll if !preview_order_diverged => {
                 let dirty = step.commit(&mut self.selection, DirtyFlags::SELECTION, [].into())?;
                 self.selection
                     .select_all_matching(step.ctx.token.source, step.ctx.token.view_epoch);
                 Ok(dirty)
             }
-            KeyCode::Space if self.edit.is_none() => self.activate_focus(step),
-            KeyCode::Enter | KeyCode::F2 if self.keyboard_hit_matches_focus(step.ctx) => {
+            KeyCode::Space if !preview_order_diverged && self.edit.is_none() => {
+                self.activate_focus(step)
+            }
+            KeyCode::Enter | KeyCode::F2
+                if !preview_order_diverged && self.keyboard_hit_matches_focus(step.ctx) =>
+            {
                 self.open_edit(None, step)
             }
             KeyCode::Char(character)
-                if !character.is_control()
+                if !preview_order_diverged
+                    && !character.is_control()
                     && !modifiers.primary()
                     && !modifiers.contains(Modifiers::ALT)
                     && self.keyboard_hit_matches_focus(step.ctx) =>
@@ -537,7 +650,7 @@ impl InteractionState {
             | KeyCode::Home
             | KeyCode::End
             | KeyCode::Tab
-                if self.edit.is_none() =>
+                if !preview_order_diverged && self.edit.is_none() =>
             {
                 self.navigate(key, modifiers, step)
             }
@@ -550,9 +663,11 @@ impl InteractionState {
     fn keyboard_hit_matches_focus(&self, ctx: &ReduceContext) -> bool {
         match ctx.hit {
             HitHint::BodyCell { key, col_id, .. } => match self.selection.focus {
-                FocusTarget::None => self
-                    .lead_cell(ctx)
-                    .is_none_or(|lead| Some(lead) == ctx.cell_position()),
+                FocusTarget::None => {
+                    self.pending_nav_focus
+                        && self.lead_cell(ctx).is_some()
+                        && self.lead_cell(ctx) == ctx.cell_position()
+                }
                 focus => focus == FocusTarget::Cell { key, col: col_id },
             },
             _ => false,
@@ -593,14 +708,17 @@ impl InteractionState {
                 );
                 Ok(dirty)
             }
-            FocusTarget::None => {
+            FocusTarget::None if self.pending_nav_focus => {
                 let HitHint::BodyCell {
                     key, row, col_id, ..
                 } = step.ctx.hit
                 else {
                     return Ok(DirtyFlags::NONE);
                 };
-                if !key.is_writable() || self.lead_cell(step.ctx) != step.ctx.cell_position() {
+                if !key.is_writable()
+                    || self.lead_cell(step.ctx).is_none()
+                    || self.lead_cell(step.ctx) != step.ctx.cell_position()
+                {
                     return Ok(DirtyFlags::NONE);
                 }
                 let dirty = step.commit(
@@ -609,6 +727,7 @@ impl InteractionState {
                     [].into(),
                 )?;
                 self.selection.focus = FocusTarget::Cell { key, col: col_id };
+                self.pending_nav_focus = false;
                 self.selection.toggle_row_selection(
                     row,
                     step.ctx.token.source,
@@ -708,6 +827,7 @@ impl InteractionState {
             [].into(),
         )?;
         self.selection.focus = focus;
+        self.pending_nav_focus = focus == FocusTarget::None;
         self.select_cell(
             row,
             col,
@@ -767,6 +887,7 @@ impl InteractionState {
             key: DisplayKey::Data(occurrence),
             col: col_id,
         };
+        self.pending_nav_focus = false;
         self.select_cell(rank, col, Modifiers::NONE, ctx);
         self.edit = Some(EditSession {
             session_id,
@@ -983,12 +1104,15 @@ impl InteractionState {
             return Ok(DirtyFlags::NONE);
         };
         let write_source = write.patches.first().map(|p| p.target.source);
-        if write_source != Some(step.ctx.token.source)
-            || self
-                .bound_source
-                .is_some_and(|bound| Some(bound) != write_source)
-        {
+        if write_source != Some(step.ctx.token.source) {
             return Ok(DirtyFlags::NONE);
+        }
+        match self.source_binding {
+            SourceBinding::UnboundEngine => return Ok(DirtyFlags::NONE),
+            SourceBinding::Bound(bound) if Some(bound) != write_source => {
+                return Ok(DirtyFlags::NONE);
+            }
+            SourceBinding::Standalone | SourceBinding::Bound(_) => {}
         }
         // Single verification gate: rejects spoofed/misrouted receipts BEFORE mutating state.
         let Some(verified) = write.verify_outcome(&outcome) else {
@@ -1644,6 +1768,7 @@ mod tests {
             )
             .unwrap();
         assert!(effects.as_slice().contains(&Effect::ColumnResizePreview {
+            gesture_id: 1,
             col: ColId(7),
             width_subpx: 150 * SUBPX_PER_PX,
         }));
@@ -1663,6 +1788,7 @@ mod tests {
             .unwrap();
         assert_eq!(state.gesture, GestureFsm::Idle);
         assert!(effects.as_slice().contains(&Effect::ColumnResizeCancel {
+            gesture_id: 1,
             col: ColId(7),
             original_width_subpx: initial_width,
         }));

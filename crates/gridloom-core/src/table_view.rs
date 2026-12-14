@@ -70,7 +70,7 @@ impl TableView {
 
     /// Attaches multi-level header groups to this table view.
     pub fn with_header_groups(mut self, groups: Vec<ColumnGroup>) -> Result<Self, GridError> {
-        self.layout.set_header_groups(groups)?;
+        let _ = self.layout.set_header_groups(groups)?;
         self.frame_id = self.frame_id.saturating_add(1);
         Ok(self)
     }
@@ -437,6 +437,7 @@ mod tests {
         let layout_before = engine.epochs().layout_epoch;
         engine
             .apply_grid_effect(Effect::ColumnResizePreview {
+                gesture_id: 1,
                 col: ColId(2),
                 width_subpx: 200 * SUBPX_PER_PX,
             })
@@ -444,6 +445,7 @@ mod tests {
         assert_eq!(engine.epochs().layout_epoch, layout_before);
         engine
             .apply_grid_effect(Effect::ColumnResizeCancel {
+                gesture_id: 1,
                 col: ColId(2),
                 original_width_subpx: 700 * SUBPX_PER_PX,
             })

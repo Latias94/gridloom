@@ -320,14 +320,17 @@ pub enum Effect {
         max_bytes: usize,
     },
     ColumnResizePreview {
+        gesture_id: u64,
         col: ColId,
         width_subpx: u32,
     },
     ColumnResizeCommit {
+        gesture_id: u64,
         col: ColId,
         width_subpx: u32,
     },
     ColumnResizeCancel {
+        gesture_id: u64,
         col: ColId,
         original_width_subpx: u32,
     },

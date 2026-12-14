@@ -87,6 +87,7 @@ pub enum GestureFsm {
         additive: bool,
     },
     ResizingCol {
+        gesture_id: u64,
         pointer: PointerId,
         col: ColId,
         layout_epoch: u64,
@@ -128,11 +129,13 @@ impl GestureFsm {
     pub(crate) fn stage_cancel(self, staged: &mut StagedEffects) -> DirtyFlags {
         let dirty = match self {
             Self::ResizingCol {
+                gesture_id,
                 col,
                 initial_width_subpx,
                 ..
             } => {
                 staged.push(Effect::ColumnResizeCancel {
+                    gesture_id,
                     col,
                     original_width_subpx: initial_width_subpx,
                 });
@@ -181,12 +184,14 @@ impl GestureFsm {
     pub(crate) fn handle_pointer_move(
         &mut self,
         x_subpx: i64,
+        preview_order_diverged: bool,
         selection: &mut SelectionModel,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let ctx = step.ctx;
         match *self {
             Self::ResizingCol {
+                gesture_id,
                 col,
                 layout_epoch,
                 start_x_subpx,
@@ -205,6 +210,7 @@ impl GestureFsm {
                     selection,
                     DirtyFlags::GEOMETRY | DirtyFlags::COLUMNS,
                     [Effect::ColumnResizePreview {
+                        gesture_id,
                         col,
                         width_subpx: width,
                     }]
@@ -227,7 +233,9 @@ impl GestureFsm {
                 auto_scroll_x_per_sec,
                 ..
             } => {
-                if !Self::can_extend_selection(selection, view_epoch, col_order_epoch, ctx) {
+                if preview_order_diverged
+                    || !Self::can_extend_selection(selection, view_epoch, col_order_epoch, ctx)
+                {
                     return self.cancel_gesture(selection, step);
                 }
                 let speed = auto_scroll_speed(x_subpx, ctx);
@@ -269,6 +277,7 @@ impl GestureFsm {
     pub(crate) fn handle_pointer_up(
         &mut self,
         x_subpx: i64,
+        preview_order_diverged: bool,
         selection: &mut SelectionModel,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
@@ -278,6 +287,7 @@ impl GestureFsm {
         let dirty = match *self {
             Self::Idle => return Ok(DirtyFlags::NONE),
             Self::ResizingCol {
+                gesture_id,
                 col,
                 layout_epoch,
                 start_x_subpx,
@@ -291,12 +301,14 @@ impl GestureFsm {
                 let final_width = resized_width_subpx(initial_width_subpx, start_x_subpx, x_subpx);
                 if final_width != initial_width_subpx {
                     staged.push(Effect::ColumnResizeCommit {
+                        gesture_id,
                         col,
                         width_subpx: final_width,
                     });
                     DirtyFlags::GEOMETRY | DirtyFlags::COLUMNS
                 } else if previewed {
                     staged.push(Effect::ColumnResizeCancel {
+                        gesture_id,
                         col,
                         original_width_subpx: initial_width_subpx,
                     });
@@ -326,7 +338,9 @@ impl GestureFsm {
                 col_order_epoch,
                 ..
             } => {
-                if !Self::can_extend_selection(selection, view_epoch, col_order_epoch, ctx) {
+                if preview_order_diverged
+                    || !Self::can_extend_selection(selection, view_epoch, col_order_epoch, ctx)
+                {
                     return self.cancel_gesture(selection, step);
                 }
                 endpoint = ctx.cell_position();
@@ -344,10 +358,12 @@ impl GestureFsm {
         Ok(dirty)
     }
 
-    /// Drives horizontal drag auto-scrolling on `AnimationTick`, revalidating the current hot zone.
+    /// Drives horizontal drag auto-scrolling on `AnimationTick`, revalidating the current hot zone
+    /// only when auto-scrolling has already been activated by pointer movement.
     pub(crate) fn handle_animation_tick(
         &mut self,
         dt_ms: u16,
+        preview_order_diverged: bool,
         selection: &mut SelectionModel,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
@@ -361,27 +377,29 @@ impl GestureFsm {
         else {
             return Ok(DirtyFlags::NONE);
         };
-        if !Self::can_extend_selection(selection, view_epoch, col_order_epoch, step.ctx) {
+        if preview_order_diverged
+            || !Self::can_extend_selection(selection, view_epoch, col_order_epoch, step.ctx)
+        {
             return self.cancel_gesture(selection, step);
+        }
+        if auto_scroll_x_per_sec == 0 {
+            return Ok(DirtyFlags::NONE);
         }
         let speed = auto_scroll_speed(last_x_subpx, step.ctx);
         if speed == 0 {
-            if auto_scroll_x_per_sec != 0 {
-                let dirty = step.commit(
-                    selection,
-                    DirtyFlags::NONE,
-                    [Effect::RequestTick(false)].into(),
-                )?;
-                if let Self::BoxSelecting {
-                    auto_scroll_x_per_sec,
-                    ..
-                } = self
-                {
-                    *auto_scroll_x_per_sec = 0;
-                }
-                return Ok(dirty);
+            let dirty = step.commit(
+                selection,
+                DirtyFlags::NONE,
+                [Effect::RequestTick(false)].into(),
+            )?;
+            if let Self::BoxSelecting {
+                auto_scroll_x_per_sec,
+                ..
+            } = self
+            {
+                *auto_scroll_x_per_sec = 0;
             }
-            return Ok(DirtyFlags::NONE);
+            return Ok(dirty);
         }
         let dx = speed.saturating_mul(i64::from(dt_ms)) / 1_000;
         let position = step.ctx.cell_position();

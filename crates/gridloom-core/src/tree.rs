@@ -1,7 +1,7 @@
 //! DAG-safe CSR `TreeIndex`, explicit boolean expansion overrides, and ancestor-preserving visibility.
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -342,6 +342,8 @@ pub struct TreeExpansionState {
     base_overrides: BTreeMap<OccurrenceId, bool>,
     active_filter: Option<FilterId>,
     filter_overrides: BTreeMap<OccurrenceId, bool>,
+    filter_collapse_all: bool,
+    pending_toggles: BTreeSet<OccurrenceId>,
 }
 
 impl TreeExpansionState {
@@ -351,6 +353,8 @@ impl TreeExpansionState {
             base_overrides: BTreeMap::new(),
             active_filter: None,
             filter_overrides: BTreeMap::new(),
+            filter_collapse_all: false,
+            pending_toggles: BTreeSet::new(),
         }
     }
 
@@ -358,6 +362,8 @@ impl TreeExpansionState {
         if self.active_filter != filter_id {
             self.active_filter = filter_id;
             self.filter_overrides.clear();
+            self.filter_collapse_all = false;
+            self.pending_toggles.clear();
         }
     }
 
@@ -390,16 +396,17 @@ impl TreeExpansionState {
         filtering: bool,
     ) -> bool {
         if filtering {
-            self.filter_overrides
-                .get(&occ)
-                .copied()
-                .unwrap_or_else(|| has_kept_child || self.base_expanded_at_depth(occ, depth))
+            self.filter_overrides.get(&occ).copied().unwrap_or_else(|| {
+                !self.filter_collapse_all
+                    && (has_kept_child || self.base_expanded_at_depth(occ, depth))
+            })
         } else {
             self.base_expanded_at_depth(occ, depth)
         }
     }
 
     pub fn set_expanded(&mut self, occ: OccurrenceId, expanded: bool) {
+        self.pending_toggles.remove(&occ);
         if self.active_filter.is_some() {
             self.filter_overrides.insert(occ, expanded);
         } else {
@@ -407,9 +414,68 @@ impl TreeExpansionState {
         }
     }
 
+    /// Queues an exact toggle to be resolved against true `u32` structural depth and live
+    /// filter closure during the next `prepare` pass (toggling twice cancels out cleanly).
+    pub fn queue_toggle(&mut self, occ: OccurrenceId) {
+        if !self.pending_toggles.remove(&occ) {
+            self.pending_toggles.insert(occ);
+        }
+    }
+
+    pub(crate) fn has_pending_toggles(&self) -> bool {
+        !self.pending_toggles.is_empty()
+    }
+
+    /// Resolves any queued toggles against the authoritative `TreeIndex` (`u32` structural depth)
+    /// and the active filter + [`ParentMatchPolicy`] closure before flattening.
+    pub(crate) fn resolve_pending_toggles(
+        &mut self,
+        index: &TreeIndex,
+        matched: Option<&[TriMatch]>,
+        policy: ParentMatchPolicy,
+    ) {
+        if self.pending_toggles.is_empty() {
+            return;
+        }
+        let closure = matched.map_or_else(Vec::new, |matched| filter_closure(index, matched));
+        let mut exact_depths = vec![0_u32; index.len()];
+        let mut include_subtrees = vec![false; index.len()];
+        for slot in 0..index.len() {
+            let parent_info = index.parent_slot[slot].map(|p| {
+                (
+                    exact_depths[p as usize].saturating_add(1),
+                    include_subtrees[p as usize],
+                )
+            });
+            exact_depths[slot] = parent_info.map_or(0, |(d, _)| d);
+            let inherited = parent_info.is_some_and(|(_, inc)| inc);
+            include_subtrees[slot] = inherited
+                || (policy == ParentMatchPolicy::IncludeSubtree
+                    && matched.is_some_and(|m| own_match(m, slot) == TriMatch::True));
+        }
+        let filtering = matched.is_some();
+        let pending = core::mem::take(&mut self.pending_toggles);
+        for occ in pending {
+            let Some(&slot_u32) = index.occ_to_slot.get(&occ) else {
+                continue;
+            };
+            let idx = slot_u32 as usize;
+            let state = closure.get(idx).copied().unwrap_or(Closure {
+                keep: Keep::Yes,
+                has_kept_child: false,
+            });
+            let has_child_slots = !index.child_range_unchecked(Slot(slot_u32)).is_empty();
+            let has_kept_child = state.has_kept_child || (include_subtrees[idx] && has_child_slots);
+            let cur = self.expanded_at_depth(occ, exact_depths[idx], has_kept_child, filtering);
+            self.set_expanded(occ, !cur);
+        }
+    }
+
     /// While filtering, reopens auto-expanded paths without changing the base.
     pub fn expand_all(&mut self) {
+        self.pending_toggles.clear();
         if self.active_filter.is_some() {
+            self.filter_collapse_all = false;
             self.filter_overrides.retain(|_, expanded| *expanded);
         } else {
             self.default_depth = ExpandDepth::All;
@@ -418,7 +484,9 @@ impl TreeExpansionState {
     }
 
     pub fn collapse_all(&mut self, ancestors_to_close: &[OccurrenceId]) {
+        self.pending_toggles.clear();
         if self.active_filter.is_some() {
+            self.filter_collapse_all = true;
             self.filter_overrides.clear();
             self.filter_overrides
                 .extend(ancestors_to_close.iter().map(|&occ| (occ, false)));
@@ -447,12 +515,14 @@ impl TreeExpansionState {
         self.default_depth = configured_default;
         self.base_overrides.clear();
         self.filter_overrides.clear();
+        self.filter_collapse_all = false;
+        self.pending_toggles.clear();
     }
 
     pub(crate) fn for_filter(&self, filter_id: Option<FilterId>) -> Cow<'_, Self> {
         if filter_id.is_none()
             || self.active_filter == filter_id
-            || self.filter_overrides.is_empty()
+            || (self.filter_overrides.is_empty() && !self.filter_collapse_all)
         {
             Cow::Borrowed(self)
         } else {
@@ -461,6 +531,8 @@ impl TreeExpansionState {
                 base_overrides: self.base_overrides.clone(),
                 active_filter: filter_id,
                 filter_overrides: BTreeMap::new(),
+                filter_collapse_all: false,
+                pending_toggles: BTreeSet::new(),
             })
         }
     }
@@ -476,13 +548,6 @@ pub struct VisibleTreeNode {
     pub has_children: bool,
     pub expanded: bool,
     pub keep: Keep,
-    pub(crate) has_kept_child: bool,
-}
-
-impl VisibleTreeNode {
-    pub(crate) const fn has_kept_child(&self) -> bool {
-        self.has_kept_child
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -591,7 +656,6 @@ pub fn flatten_tree(
             has_children,
             expanded,
             keep,
-            has_kept_child,
         });
         if expanded && !child_slots.is_empty() {
             walk.push((child_slots.iter(), include_subtree));

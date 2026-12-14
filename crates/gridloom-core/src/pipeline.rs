@@ -263,6 +263,56 @@ pub fn prepare_view(
     let rows = if let Some(topology) = topology
         && plan.tree == StageExecutor::Local
     {
+        if let Some(exp) = tree_expansion
+            && exp.has_pending_toggles()
+        {
+            let mut resolved = exp.clone();
+            prepare_tree(source, topology, query, Some(&mut resolved))?
+        } else {
+            prepare_tree_ref(source, topology, query, tree_expansion)?
+        }
+    } else {
+        prepare_flat(source, count.known_floor(), query, plan, token.source)?
+    };
+
+    let (row_count, is_tree) = match &rows {
+        PreparedRows::IdentityFlat { count, .. } => (*count, false),
+        PreparedRows::MappedFlat { order, .. } => (order.len() as u64, false),
+        PreparedRows::Tree { nodes, .. } => (nodes.len() as u64, true),
+    };
+    Ok(PreparedView {
+        token,
+        plan,
+        row_count,
+        is_tree,
+        rows,
+    })
+}
+
+/// Internal variant used by `GridEngine::prepare` that resolves any queued tree toggles
+/// directly into the transactional `candidate_expansion`.
+pub(crate) fn prepare_view_mut(
+    source: &dyn DataSource,
+    query: &QuerySpec,
+    tree_expansion: Option<&mut TreeExpansionState>,
+    epochs: ViewEpochs,
+) -> Result<PreparedView, GridError> {
+    let topology = source.topology();
+    let count = source.count();
+    let plan = ExecutionPlan::negotiate(source.capabilities(), count, topology.is_some(), query)?;
+    let token = FrameToken {
+        instance_id: epochs.instance_id,
+        source: source.source_id(),
+        data_rev: source.revision(),
+        topology_rev: topology.map_or(0, TreeTopologySource::topology_revision),
+        view_epoch: epochs.view_epoch,
+        layout_epoch: epochs.layout_epoch,
+        frame_id: epochs.frame_id,
+    };
+
+    let rows = if let Some(topology) = topology
+        && plan.tree == StageExecutor::Local
+    {
         prepare_tree(source, topology, query, tree_expansion)?
     } else {
         prepare_flat(source, count.known_floor(), query, plan, token.source)?
@@ -341,7 +391,7 @@ fn prepare_flat(
     })
 }
 
-fn prepare_tree(
+fn prepare_tree_ref(
     source: &dyn DataSource,
     topology: &dyn TreeTopologySource,
     query: &QuerySpec,
@@ -368,6 +418,51 @@ fn prepare_tree(
         query.parent_match_policy,
         sibling_order.as_deref(),
     );
+    let mut occ_to_rank = Vec::with_capacity(nodes.len());
+    for (rank, node) in nodes.iter().enumerate() {
+        occ_to_rank.push((node.occurrence, ViewRank(rank as u64)));
+    }
+    occ_to_rank.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(PreparedRows::Tree { nodes, occ_to_rank })
+}
+
+fn prepare_tree(
+    source: &dyn DataSource,
+    topology: &dyn TreeTopologySource,
+    query: &QuerySpec,
+    tree_expansion: Option<&mut TreeExpansionState>,
+) -> Result<PreparedRows, GridError> {
+    u32::try_from(topology.occurrence_count().known_floor())
+        .map_err(|_| OverflowError::RowCountLimit)?;
+    let index = TreeIndex::from_topology(topology)?;
+    let matched = query.filter.as_ref().map(|(_, expr)| {
+        (0..index.len() as u32)
+            .map(|slot| eval_filter(source, index.row_unchecked(Slot(slot)), expr))
+            .collect::<Vec<_>>()
+    });
+    let sibling_order =
+        (!query.sort.is_empty()).then(|| tree_sibling_order(&index, source, &query.sort));
+    let filter_id = query.filter.as_ref().map(|(id, _)| *id);
+    let nodes = if let Some(exp) = tree_expansion {
+        exp.sync_filter(filter_id);
+        exp.resolve_pending_toggles(&index, matched.as_deref(), query.parent_match_policy);
+        flatten_tree(
+            &index,
+            exp,
+            matched.as_deref(),
+            query.parent_match_policy,
+            sibling_order.as_deref(),
+        )
+    } else {
+        let default_expansion = TreeExpansionState::default();
+        flatten_tree(
+            &index,
+            &default_expansion,
+            matched.as_deref(),
+            query.parent_match_policy,
+            sibling_order.as_deref(),
+        )
+    };
     let mut occ_to_rank = Vec::with_capacity(nodes.len());
     for (rank, node) in nodes.iter().enumerate() {
         occ_to_rank.push((node.occurrence, ViewRank(rank as u64)));

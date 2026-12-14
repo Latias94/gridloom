@@ -127,6 +127,7 @@ pub(crate) fn toggle_sort_in_query(
 /// Active live column-resize preview isolated from committed `manual_widths`, committed layout, and epochs.
 #[derive(Clone, Debug)]
 struct ResizePreviewState {
+    gesture_id: Option<u64>,
     col_id: ColId,
     width_subpx: u32,
     saved_scroll_x: SubPx,
@@ -140,6 +141,7 @@ struct ResizePreviewState {
 pub(crate) struct LayoutMutation {
     pub(crate) order_changed: bool,
     pub(crate) layout_changed: bool,
+    pub(crate) restored_scroll_x: Option<SubPx>,
 }
 
 /// Single-authority column schema, width override, live preview, and header state machine.
@@ -149,6 +151,7 @@ pub(crate) struct ColumnLayoutState {
     header_groups: Vec<ColumnGroup>,
     manual_widths: BTreeMap<ColId, u32>,
     preview: Option<ResizePreviewState>,
+    min_valid_resize_gesture_id: u64,
     min_center_subpx: u64,
     committed_solved: SolvedColumns,
     committed_headers: CompiledHeaders,
@@ -174,6 +177,7 @@ impl ColumnLayoutState {
             header_groups: Vec::new(),
             manual_widths: BTreeMap::new(),
             preview: None,
+            min_valid_resize_gesture_id: 0,
             min_center_subpx,
             committed_solved,
             committed_headers,
@@ -261,9 +265,13 @@ impl ColumnLayoutState {
         &mut self,
         committed_solved: SolvedColumns,
         committed_headers: CompiledHeaders,
+        restore_preview_scroll: bool,
     ) -> LayoutMutation {
         let order_changed = display_order_changed(&self.committed_solved, &committed_solved);
-        self.preview = None;
+        let restored_scroll_x = self
+            .preview
+            .take()
+            .and_then(|p| restore_preview_scroll.then_some(p.saved_scroll_x));
         self.committed_solved = committed_solved;
         self.committed_headers = committed_headers;
         self.layout_epoch = self.layout_epoch.saturating_add(1);
@@ -273,17 +281,21 @@ impl ColumnLayoutState {
         LayoutMutation {
             order_changed,
             layout_changed: true,
+            restored_scroll_x,
         }
     }
 
-    pub(crate) fn set_header_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), GridError> {
+    pub(crate) fn set_header_groups(
+        &mut self,
+        groups: Vec<ColumnGroup>,
+    ) -> Result<Option<SubPx>, GridError> {
         let committed_headers =
             compile_solved_headers(&self.columns, &self.committed_solved, &groups)?;
-        self.preview = None;
+        let restored_scroll_x = self.preview.take().map(|p| p.saved_scroll_x);
         self.committed_headers = committed_headers;
         self.header_groups = groups;
         self.layout_epoch = self.layout_epoch.saturating_add(1);
-        Ok(())
+        Ok(restored_scroll_x)
     }
 
     pub(crate) fn set_min_center_subpx(
@@ -300,7 +312,7 @@ impl ColumnLayoutState {
             &overrides,
         )?;
         self.min_center_subpx = min_center_subpx;
-        Ok(self.apply_committed(solved, compiled))
+        Ok(self.apply_committed(solved, compiled, true))
     }
 
     pub(crate) fn on_viewport_width_changed(
@@ -315,7 +327,7 @@ impl ColumnLayoutState {
             self.min_center_subpx,
             &overrides,
         )?;
-        Ok(self.apply_committed(solved, compiled))
+        Ok(self.apply_committed(solved, compiled, true))
     }
 
     /// Applies a live resize preview without mutating committed layout, `layout_epoch`,
@@ -326,7 +338,11 @@ impl ColumnLayoutState {
         width_subpx: u32,
         viewport_width_subpx: u32,
         current_scroll_x: SubPx,
-    ) -> Result<(), GridError> {
+        gesture_id: Option<u64>,
+    ) -> Result<bool, GridError> {
+        if gesture_id.is_some_and(|id| id != 0 && id < self.min_valid_resize_gesture_id) {
+            return Ok(false);
+        }
         if width_subpx == 0 {
             return Err(OverflowError::RowHeightZero.into());
         }
@@ -347,6 +363,7 @@ impl ColumnLayoutState {
             .map_or(current_scroll_x, |existing| existing.saved_scroll_x);
         let order_diverged = display_order_changed(&self.committed_solved, &solved);
         self.preview = Some(ResizePreviewState {
+            gesture_id: gesture_id.filter(|&id| id != 0),
             col_id,
             width_subpx,
             saved_scroll_x,
@@ -354,7 +371,7 @@ impl ColumnLayoutState {
             compiled_headers: compiled,
             order_diverged,
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Cancels any active resize preview in `O(1)`, losslessly restoring committed layout
@@ -363,18 +380,68 @@ impl ColumnLayoutState {
         self.preview.take().map(|p| p.saved_scroll_x)
     }
 
-    /// Cancels an active resize preview only when it targets `col_id`.
-    pub(crate) fn cancel_preview_for(&mut self, col_id: ColId) -> Option<SubPx> {
-        if self.preview.as_ref().is_some_and(|p| p.col_id == col_id) {
-            self.cancel_preview()
-        } else {
-            None
+    /// Cancels an active resize preview only when it targets `col_id` and matches `gesture_id`.
+    pub(crate) fn cancel_preview_for(
+        &mut self,
+        col_id: ColId,
+        gesture_id: Option<u64>,
+    ) -> Option<SubPx> {
+        if gesture_id.is_some_and(|id| id != 0 && id < self.min_valid_resize_gesture_id) {
+            return None;
         }
+        let matches = self.preview.as_ref().is_some_and(|p| {
+            p.col_id == col_id
+                && match gesture_id {
+                    None => true,
+                    Some(0) => p.gesture_id.is_none(),
+                    Some(id) => p.gesture_id == Some(id),
+                }
+        });
+        if matches { self.cancel_preview() } else { None }
     }
 
-    /// Synchronously discards any active preview (and its old `saved_scroll_x`), e.g. on source switch.
-    pub(crate) fn discard_preview(&mut self) -> bool {
+    /// Synchronously discards any active preview on source switch and invalidates all prior
+    /// resize gesture IDs so delayed `ColumnResize*` effects from an old source cannot affect
+    /// a newly started drag on the same `ColId` (anti-ABA).
+    pub(crate) fn discard_preview_on_source_switch(&mut self, next_valid_gesture_id: u64) -> bool {
+        self.min_valid_resize_gesture_id =
+            self.min_valid_resize_gesture_id.max(next_valid_gesture_id);
         self.preview.take().is_some()
+    }
+
+    /// Commits an interactive drag resize, rejecting stale cross-source gesture IDs and
+    /// preserving responsive `Flex`/`Auto` policies when clamping produces zero effective width change.
+    pub(crate) fn commit_resize_drag(
+        &mut self,
+        col_id: ColId,
+        width_subpx: u32,
+        gesture_id: u64,
+        viewport_width_subpx: u32,
+    ) -> Result<Option<LayoutMutation>, GridError> {
+        if gesture_id != 0 && gesture_id < self.min_valid_resize_gesture_id {
+            return Ok(None);
+        }
+        if width_subpx == 0 {
+            return Err(OverflowError::RowHeightZero.into());
+        }
+        let Some(col_def) = self.columns.iter().find(|c| c.id == col_id) else {
+            return Err(GridError::InvalidInput);
+        };
+        let clamped = width_subpx.clamp(col_def.min_subpx, col_def.max_subpx);
+        let committed_width = self
+            .committed_solved
+            .col_index_by_id(col_id)
+            .map(|idx| self.committed_solved.cols[idx].width_subpx);
+        if !self.manual_widths.contains_key(&col_id) && committed_width == Some(clamped) {
+            let restored_scroll_x = self.cancel_preview();
+            return Ok(Some(LayoutMutation {
+                order_changed: false,
+                layout_changed: restored_scroll_x.is_some(),
+                restored_scroll_x,
+            }));
+        }
+        self.commit_width(col_id, clamped, viewport_width_subpx)
+            .map(Some)
     }
 
     /// Commits a manual width override transactionally and clears any live preview.
@@ -401,7 +468,7 @@ impl ColumnLayoutState {
             &overrides,
         )?;
         self.manual_widths = next_manual;
-        Ok(self.apply_committed(solved, compiled))
+        Ok(self.apply_committed(solved, compiled, false))
     }
 
     /// Clears a manual width override for `col_id` transactionally without disturbing unrelated previews,
@@ -438,12 +505,14 @@ impl ColumnLayoutState {
             let order_changed = display_order_changed(&self.committed_solved, &committed_solved);
             let order_diverged = display_order_changed(&committed_solved, &prev_solved);
             let saved_scroll_x = prev.saved_scroll_x;
+            let prev_gesture = prev.gesture_id;
             let prev_col = prev.col_id;
             let prev_width = prev.width_subpx;
             self.manual_widths = next_manual;
             self.committed_solved = committed_solved;
             self.committed_headers = committed_headers;
             self.preview = Some(ResizePreviewState {
+                gesture_id: prev_gesture,
                 col_id: prev_col,
                 width_subpx: prev_width,
                 saved_scroll_x,
@@ -458,10 +527,11 @@ impl ColumnLayoutState {
             Ok(LayoutMutation {
                 order_changed,
                 layout_changed: true,
+                restored_scroll_x: None,
             })
         } else {
             self.manual_widths = next_manual;
-            Ok(self.apply_committed(committed_solved, committed_headers))
+            Ok(self.apply_committed(committed_solved, committed_headers, true))
         }
     }
 
@@ -488,7 +558,7 @@ impl ColumnLayoutState {
             &overrides,
         )?;
         self.columns = candidate;
-        Ok(self.apply_committed(solved, compiled))
+        Ok(self.apply_committed(solved, compiled, true))
     }
 
     pub(crate) fn set_pin(
@@ -514,7 +584,7 @@ impl ColumnLayoutState {
             &overrides,
         )?;
         self.columns = candidate;
-        Ok(self.apply_committed(solved, compiled))
+        Ok(self.apply_committed(solved, compiled, true))
     }
 
     pub(crate) fn reorder(
@@ -544,7 +614,7 @@ impl ColumnLayoutState {
             &overrides,
         )?;
         self.columns = candidate;
-        Ok(self.apply_committed(solved, compiled))
+        Ok(self.apply_committed(solved, compiled, true))
     }
 }
 
