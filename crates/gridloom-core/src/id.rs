@@ -124,9 +124,12 @@ impl DisplayKey {
 }
 
 /// Immutable version stamp tying a published [`GridViewSnapshot`](crate::geometry::GridViewSnapshot)
-/// to the exact data, topology, view, and layout state that produced it.
+/// to the exact engine instance, data, topology, view, and layout state that produced it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FrameToken {
+    /// Engine-instance discriminator preventing snapshots from one view/engine from being
+    /// accepted by another engine reading the same [`SourceId`].
+    pub instance_id: u64,
     pub source: SourceId,
     pub data_rev: u64,
     pub topology_rev: u64,

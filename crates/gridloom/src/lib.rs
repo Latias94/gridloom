@@ -277,7 +277,42 @@ mod tests {
         assert_eq!(k.collation, TextCollation::AsciiCaseInsensitive);
 
         let mut bad = snap;
-        bad.version = 99;
+        bad.version = 1;
         assert!(apply_layout(&mut restored, &bad).is_err());
+
+        // P2-C & P1-H: empty OwnedTreeSource writes do NOT advance combined_rev, and
+        // OwnedTableSource tracks order_revision separately from cell value patches.
+        let mut tree = OwnedTreeSource::new(SourceId(55), 1);
+        let rev_before = tree.revision();
+        let outcome = tree.apply_patches(&[], true);
+        assert_eq!(
+            outcome,
+            WriteOutcome::Committed {
+                new_versions: alloc::vec::Vec::new()
+            }
+        );
+        assert_eq!(tree.revision(), rev_before);
+
+        let mut tbl = OwnedTableSource::new(SourceId(56), 1);
+        let r1 = tbl.insert_row(alloc::vec![OwnedValue::Int(1)]);
+        let r2 = tbl.insert_row(alloc::vec![OwnedValue::Int(2)]);
+        let ord_before = tbl.order_revision();
+        let _ = tbl.apply_patches(
+            &[CellPatch {
+                target: WriteTarget {
+                    source: SourceId(56),
+                    row: r1,
+                    field: FieldId(0),
+                    expected_version: RecordVersion(1),
+                },
+                before: OwnedValue::Int(1),
+                after: OwnedValue::Int(9),
+            }],
+            true,
+        );
+        assert_eq!(tbl.order_revision(), ord_before);
+        assert!(tbl.remove_row(r2));
+        let _ = tbl.insert_row(alloc::vec![OwnedValue::Int(3)]);
+        assert_ne!(tbl.order_revision(), ord_before);
     }
 }

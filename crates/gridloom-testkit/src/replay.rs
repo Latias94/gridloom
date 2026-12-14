@@ -186,7 +186,8 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
     }
     let edit_tag = match engine.interaction().edit.as_ref().map(|e| e.phase) {
         None => 0,
-        Some(EditPhase::AwaitingOriginal) => 1,
+        Some(EditPhase::AwaitingOriginal { composing: false }) => 1,
+        Some(EditPhase::AwaitingOriginal { composing: true }) => 7,
         Some(EditPhase::Draft { composing: false }) => 2,
         Some(EditPhase::Draft { composing: true }) => 3,
         Some(EditPhase::Validating { .. }) => 4,
@@ -598,24 +599,36 @@ impl<B: ReplayBackend> SimHost<B> {
                 key,
                 modifiers,
                 ime_composing,
-            } => self.dispatch_input(
-                Input::KeyDown {
-                    key: *key,
-                    modifiers: *modifiers,
-                    ime_composing: *ime_composing,
-                },
-                HitHint::Empty,
-            ),
+            } => {
+                let hit = self
+                    .engine
+                    .focus_hit_hint(&self.backend)
+                    .expect("focus_hit_hint valid");
+                self.dispatch_input(
+                    Input::KeyDown {
+                        key: *key,
+                        modifiers: *modifiers,
+                        ime_composing: *ime_composing,
+                    },
+                    hit,
+                )
+            }
             TraceStep::TextInput {
                 text,
                 ime_composing,
-            } => self.dispatch_input(
-                Input::TextInput {
-                    text,
-                    ime_composing: *ime_composing,
-                },
-                HitHint::Empty,
-            ),
+            } => {
+                let hit = self
+                    .engine
+                    .focus_hit_hint(&self.backend)
+                    .expect("focus_hit_hint valid");
+                self.dispatch_input(
+                    Input::TextInput {
+                        text,
+                        ime_composing: *ime_composing,
+                    },
+                    hit,
+                )
+            }
             TraceStep::ImeComposition { active } => {
                 self.dispatch_input(Input::ImeComposition { active: *active }, HitHint::Empty)
             }

@@ -1,7 +1,7 @@
 //! Versioned editing sessions, in-flight writes, and bounded OCC history with
 //! unbroken-chain version rebasing.
 
-use alloc::collections::{BTreeMap, VecDeque, btree_map::Entry};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use alloc::vec::Vec;
 use core::mem::size_of;
 
@@ -69,8 +69,11 @@ pub struct HistoryConflict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditPhase {
     /// Overlay opened; host must supply the authoritative baseline via `initialize_edit`
-    /// before validation or commit is allowed.
-    AwaitingOriginal,
+    /// before validation or commit is allowed. Preserves IME composition state across
+    /// asynchronous initialization.
+    AwaitingOriginal {
+        composing: bool,
+    },
     Draft {
         composing: bool,
     },
@@ -90,7 +93,8 @@ pub struct EditSession {
     pub session_id: EditSessionId,
     pub target: WriteTarget,
     pub origin: VisualOrigin,
-    pub original: OwnedValue,
+    /// `None` until `initialize_edit` supplies the authoritative baseline value from the read lease.
+    pub original: Option<OwnedValue>,
     pub draft: OwnedValue,
     pub seed_char: Option<char>,
     pub draft_rev: u64,
@@ -100,13 +104,13 @@ pub struct EditSession {
 impl EditSession {
     /// Returns `true` once `initialize_edit` has supplied the authoritative baseline value.
     pub fn is_initialized(&self) -> bool {
-        self.phase != EditPhase::AwaitingOriginal
+        self.original.is_some() && !matches!(self.phase, EditPhase::AwaitingOriginal { .. })
     }
 
     pub fn update_draft(&mut self, next: OwnedValue) {
         self.draft = next;
         self.draft_rev = self.draft_rev.saturating_add(1);
-        if self.phase != EditPhase::AwaitingOriginal {
+        if !matches!(self.phase, EditPhase::AwaitingOriginal { .. }) {
             self.phase = EditPhase::Draft {
                 composing: self.is_composing(),
             };
@@ -114,23 +118,39 @@ impl EditSession {
     }
 
     pub fn set_composing(&mut self, active: bool) {
-        if matches!(self.phase, EditPhase::Draft { .. })
-            || (active
-                && matches!(
-                    self.phase,
-                    EditPhase::Validating { .. } | EditPhase::Conflict { .. }
-                ))
-        {
-            self.phase = EditPhase::Draft { composing: active };
+        match self.phase {
+            EditPhase::AwaitingOriginal { .. } => {
+                self.phase = EditPhase::AwaitingOriginal { composing: active };
+            }
+            EditPhase::Draft { .. } => {
+                self.phase = EditPhase::Draft { composing: active };
+            }
+            EditPhase::Validating { .. } | EditPhase::Conflict { .. } if active => {
+                self.phase = EditPhase::Draft { composing: true };
+            }
+            EditPhase::Validating { .. }
+            | EditPhase::Committing { .. }
+            | EditPhase::Conflict { .. } => {}
         }
     }
 
     pub fn is_composing(&self) -> bool {
-        matches!(self.phase, EditPhase::Draft { composing: true })
+        matches!(
+            self.phase,
+            EditPhase::Draft { composing: true } | EditPhase::AwaitingOriginal { composing: true }
+        )
     }
 
-    pub fn begin_validation(&mut self, req_id: RequestId) {
+    /// Transitions an initialized, non-composing `Draft` session into `Validating`.
+    ///
+    /// Returns `false` (leaving `phase` untouched) if `original` has not been initialized
+    /// or the session is composing / not in `Draft`.
+    pub fn begin_validation(&mut self, req_id: RequestId) -> bool {
+        if self.original.is_none() || self.phase != (EditPhase::Draft { composing: false }) {
+            return false;
+        }
         self.phase = EditPhase::Validating { req_id };
+        true
     }
 
     pub fn matches_validation(
@@ -139,7 +159,8 @@ impl EditSession {
         draft_rev: u64,
         req_id: RequestId,
     ) -> bool {
-        self.session_id == session_id
+        self.original.is_some()
+            && self.session_id == session_id
             && self.draft_rev == draft_rev
             && self.phase == EditPhase::Validating { req_id }
     }
@@ -172,10 +193,20 @@ pub enum DuplicateTargetPolicy {
     LastWriteWins,
 }
 
+fn owned_value_same_bits(left: &OwnedValue, right: &OwnedValue) -> bool {
+    match (left, right) {
+        (OwnedValue::Float(a), OwnedValue::Float(b)) => {
+            (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+        }
+        _ => left == right,
+    }
+}
+
 /// Deduplicates batch patches targeting the same canonical `(SourceId, RowId, FieldId)`.
 ///
-/// Requires duplicate targets to agree on both `expected_version` and `before` baseline so
-/// patches from incompatible snapshots are never silently merged.
+/// Requires duplicate targets to agree on both `expected_version` and `before` baseline
+/// (using bit-exact/NaN-consistent comparison for floats) so patches from incompatible
+/// snapshots are never silently merged.
 pub fn dedup_batch_patches(
     patches: Vec<CellPatch>,
     policy: DuplicateTargetPolicy,
@@ -192,14 +223,14 @@ pub fn dedup_batch_patches(
             }
         };
         if result[index].target.expected_version != patch.target.expected_version
-            || result[index].before != patch.before
+            || !owned_value_same_bits(&result[index].before, &patch.before)
         {
             return Err(GridError::BatchVersionMismatch {
                 row: patch.target.row,
                 field: patch.target.field,
             });
         }
-        if result[index].after == patch.after {
+        if owned_value_same_bits(&result[index].after, &patch.after) {
             continue;
         }
         match policy {
@@ -249,6 +280,8 @@ pub struct InFlightWrite {
     pub tx_id: TxId,
     pub session_id: Option<EditSessionId>,
     pub origin_kind: WriteOriginKind,
+    /// Whether this transaction requested atomic all-or-nothing execution from the backend.
+    pub atomic: bool,
     pub patches: Vec<CellPatch>,
 }
 
@@ -344,19 +377,33 @@ fn scope_key(target: WriteTarget, scope: VersionScope) -> ScopeKey {
     }
 }
 
-/// Validates that `new_versions` matches `patches` 1-to-1 with no duplicates, no extra targets,
-/// and consistent per-row versions when `scope == VersionScope::Row`.
-fn validate_receipt(
+/// Validates that `new_versions` matches `patches` 1-to-1 with unique canonical patch targets,
+/// single source identity, no duplicate or extra receipt targets, and consistent per-row versions
+/// when `scope == VersionScope::Row`.
+pub(crate) fn validate_receipt(
     patches: &[CellPatch],
     new_versions: &[(RowId, FieldId, RecordVersion)],
     scope: VersionScope,
 ) -> Option<BTreeMap<(RowId, FieldId), RecordVersion>> {
-    if patches.len() != new_versions.len() {
+    if patches.is_empty() || patches.len() != new_versions.len() {
         return None;
+    }
+    let expected_source = patches[0].target.source;
+    let mut patch_cells: BTreeSet<(RowId, FieldId)> = BTreeSet::new();
+    for patch in patches {
+        if patch.target.source != expected_source {
+            return None;
+        }
+        if !patch_cells.insert((patch.target.row, patch.target.field)) {
+            return None;
+        }
     }
     let mut by_cell: BTreeMap<(RowId, FieldId), RecordVersion> = BTreeMap::new();
     let mut by_row: BTreeMap<RowId, RecordVersion> = BTreeMap::new();
     for &(row, field, version) in new_versions {
+        if !patch_cells.contains(&(row, field)) {
+            return None;
+        }
         if by_cell.insert((row, field), version).is_some() {
             return None;
         }
@@ -368,12 +415,34 @@ fn validate_receipt(
         }
         by_row.insert(row, version);
     }
-    for patch in patches {
-        if !by_cell.contains_key(&(patch.target.row, patch.target.field)) {
-            return None;
+    (by_cell.len() == patch_cells.len()).then_some(by_cell)
+}
+
+/// Validates that a `PartialCommit` receipt matches a strict non-empty committed prefix
+/// of `patches` and that `failed_target` belongs to the uncommitted remainder.
+pub(crate) fn validate_partial_commit(
+    patches: &[CellPatch],
+    committed: &[(RowId, FieldId, RecordVersion)],
+    failed_target: WriteTarget,
+    scope: VersionScope,
+) -> bool {
+    if committed.is_empty() || committed.len() >= patches.len() {
+        return false;
+    }
+    let prefix = &patches[..committed.len()];
+    if validate_receipt(prefix, committed, scope).is_none() {
+        return false;
+    }
+    for (patch, &(row, field, _)) in prefix.iter().zip(committed.iter()) {
+        if patch.target.row != row || patch.target.field != field {
+            return false;
         }
     }
-    Some(by_cell)
+    patches[committed.len()..].iter().any(|patch| {
+        patch.target.source == failed_target.source
+            && patch.target.row == failed_target.row
+            && patch.target.field == failed_target.field
+    })
 }
 
 fn validate_undo_receipt(
@@ -381,12 +450,25 @@ fn validate_undo_receipt(
     new_versions: &[(RowId, FieldId, RecordVersion)],
     scope: VersionScope,
 ) -> Option<BTreeMap<(RowId, FieldId), RecordVersion>> {
-    if patches.len() != new_versions.len() {
+    if patches.is_empty() || patches.len() != new_versions.len() {
         return None;
+    }
+    let expected_source = patches[0].patch.target.source;
+    let mut patch_cells: BTreeSet<(RowId, FieldId)> = BTreeSet::new();
+    for item in patches {
+        if item.patch.target.source != expected_source {
+            return None;
+        }
+        if !patch_cells.insert((item.patch.target.row, item.patch.target.field)) {
+            return None;
+        }
     }
     let mut by_cell: BTreeMap<(RowId, FieldId), RecordVersion> = BTreeMap::new();
     let mut by_row: BTreeMap<RowId, RecordVersion> = BTreeMap::new();
     for &(row, field, version) in new_versions {
+        if !patch_cells.contains(&(row, field)) {
+            return None;
+        }
         if by_cell.insert((row, field), version).is_some() {
             return None;
         }
@@ -398,12 +480,7 @@ fn validate_undo_receipt(
         }
         by_row.insert(row, version);
     }
-    for item in patches {
-        if !by_cell.contains_key(&(item.patch.target.row, item.patch.target.field)) {
-            return None;
-        }
-    }
-    Some(by_cell)
+    (by_cell.len() == patch_cells.len()).then_some(by_cell)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -539,18 +616,34 @@ impl UndoStack {
             item.patch.target.expected_version = new_ver;
         }
 
-        // Rebase ONLY unbroken adjacent links in the remaining undo stack.
+        // Rebase ONLY unbroken adjacent links in the remaining undo stack, grouping
+        // all patches within an UndoEntry that share a ScopeKey so multi-field Row-scope
+        // edits rebase atomically together before consuming the chain link.
         for prev_entry in self.undo.iter_mut().rev() {
             if links.is_empty() {
                 break;
             }
-            for item in &mut prev_entry.patches {
+            let mut touched: BTreeMap<ScopeKey, (RecordVersion, RecordVersion)> = BTreeMap::new();
+            for item in &prev_entry.patches {
                 let key = scope_key(item.patch.target, scope);
-                if let Some((expected_prev_post, new_live)) = links.remove(&key)
-                    && item.post_commit_version == expected_prev_post
-                {
-                    item.post_commit_version = new_live;
-                    item.patch.target.expected_version = new_live;
+                if let Some(&link) = links.get(&key) {
+                    touched.insert(key, link);
+                }
+            }
+            for (key, (expected_prev_post, new_live)) in touched {
+                links.remove(&key);
+                let all_match = prev_entry
+                    .patches
+                    .iter()
+                    .filter(|item| scope_key(item.patch.target, scope) == key)
+                    .all(|item| item.post_commit_version == expected_prev_post);
+                if all_match {
+                    for item in &mut prev_entry.patches {
+                        if scope_key(item.patch.target, scope) == key {
+                            item.post_commit_version = new_live;
+                            item.patch.target.expected_version = new_live;
+                        }
+                    }
                 }
             }
         }
@@ -586,18 +679,33 @@ impl UndoStack {
             item.patch.target.expected_version = new_ver;
         }
 
-        // Rebase ONLY unbroken adjacent links in the remaining redo stack.
+        // Rebase ONLY unbroken adjacent links in the remaining redo stack, grouping
+        // all patches within a Redo entry that share a ScopeKey atomically together.
         for next_redo in self.redo.iter_mut().rev() {
             if links.is_empty() {
                 break;
             }
-            for item in &mut next_redo.patches {
+            let mut touched: BTreeMap<ScopeKey, (RecordVersion, RecordVersion)> = BTreeMap::new();
+            for item in &next_redo.patches {
                 let key = scope_key(item.patch.target, scope);
-                if let Some((expected_next_pre, new_live)) = links.remove(&key)
-                    && item.patch.target.expected_version == expected_next_pre
-                {
-                    item.pre_commit_version = new_live;
-                    item.patch.target.expected_version = new_live;
+                if let Some(&link) = links.get(&key) {
+                    touched.insert(key, link);
+                }
+            }
+            for (key, (expected_next_pre, new_live)) in touched {
+                links.remove(&key);
+                let all_match = next_redo
+                    .patches
+                    .iter()
+                    .filter(|item| scope_key(item.patch.target, scope) == key)
+                    .all(|item| item.patch.target.expected_version == expected_next_pre);
+                if all_match {
+                    for item in &mut next_redo.patches {
+                        if scope_key(item.patch.target, scope) == key {
+                            item.pre_commit_version = new_live;
+                            item.patch.target.expected_version = new_live;
+                        }
+                    }
                 }
             }
         }
@@ -810,6 +918,7 @@ mod tests {
             tx_id: TxId(1),
             session_id: Some(EditSessionId(2)),
             origin_kind: WriteOriginKind::Edit,
+            atomic: true,
             patches: vec![patch(1, 1, 0, 1, 1)],
         };
         assert!(writes.insert(entry.clone()));

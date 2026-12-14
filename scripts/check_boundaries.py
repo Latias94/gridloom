@@ -27,10 +27,122 @@ def fail(msg: str) -> None:
     print(f"[check_boundaries] FAIL: {msg}", file=sys.stderr)
 
 
-def strip_comments(src: str) -> str:
-    """Strip Rust `//` line comments and non-nested `/* ... */` block comments."""
-    no_block = re.sub(r"/\*.*?\*/", "", src, flags=re.DOTALL)
-    return re.sub(r"//.*", "", no_block)
+def sanitize_rust_code(src: str) -> str:
+    """Replace Rust comments, string literals, raw strings, and char/byte literals with
+    spaces (preserving newlines) so brace matching, crate attributes, and token checks
+    operate strictly on real Rust syntax (fixes P2-K)."""
+    n = len(src)
+    i = 0
+    out: list[str] = []
+    while i < n:
+        ch = src[i]
+        # 1. Line comment: // ... \n
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        # 2. Nested block comment: /* ... /* ... */ ... */
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        # 3. Raw string literal: r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix = 0
+        if ch == "r" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            raw_prefix = 1
+        elif (
+            ch in ("b", "c")
+            and i + 1 < n
+            and src[i + 1] == "r"
+            and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))
+        ):
+            raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                j += 1
+                closing = '"' + ("#" * hashes)
+                end_idx = src.find(closing, j)
+                if end_idx == -1:
+                    end_idx = n
+                else:
+                    end_idx += len(closing)
+                out.append("\n" * src[i:end_idx].count("\n") + " ")
+                i = end_idx
+                continue
+        # 4. Byte/C string prefix before `"` (e.g. b"...", c"...")
+        if (
+            ch in ("b", "c")
+            and i + 1 < n
+            and src[i + 1] == '"'
+            and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))
+        ):
+            i += 1
+            ch = '"'
+        # 5. Normal quoted string: "..."
+        if ch == '"':
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    if i + 1 < n and src[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    i += 1
+                    break
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            out.append(" ")
+            continue
+        # 6. Byte char prefix before `'` (e.g. b'{')
+        if (
+            ch == "b"
+            and i + 1 < n
+            and src[i + 1] == "'"
+            and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))
+        ):
+            i += 1
+            ch = "'"
+        # 7. Character literal vs lifetime ('a / 'static / '_)
+        if ch == "'":
+            if i + 1 < n and src[i + 1] == "\\":
+                # Escaped char literal: '\'', '\n', '\x7b', '\u{7b}'
+                j = i + 2
+                if j < n:
+                    j += 1
+                while j < n and src[j] != "'" and src[j] != "\n":
+                    j += 1
+                if j < n and src[j] == "'":
+                    i = j + 1
+                    out.append(" ")
+                    continue
+            elif i + 2 < n and src[i + 1] != "\n" and src[i + 2] == "'":
+                # Single-char literal: '{', '}', 'a'
+                i += 3
+                out.append(" ")
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def check_core_cargo() -> list[str]:
@@ -54,9 +166,10 @@ def check_core_cargo() -> list[str]:
 
 
 def split_production_and_test(src: str) -> tuple[str, list[str]]:
-    """Strip `#[cfg(test)] mod <name> { ... }` blocks by brace matching so trailing
-    production items after a test module are still checked (fixes P2-19)."""
-    cleaned = strip_comments(src)
+    """Strip `#[cfg(test)] mod <name> { ... }` blocks by brace matching on lexically
+    sanitized Rust syntax so trailing production items after a test module are still checked
+    and braces inside strings/chars/comments never miscount (fixes P2-19, P2-K)."""
+    cleaned = sanitize_rust_code(src)
     errors: list[str] = []
     out: list[str] = []
     pos = 0
@@ -88,10 +201,10 @@ def check_core_sources() -> list[str]:
     lib_rs = CORE_DIR / "src" / "lib.rs"
     if not lib_rs.is_file():
         return [f"Missing {lib_rs}"]
-    lib_nc = strip_comments(lib_rs.read_text(encoding="utf-8"))
-    if not re.search(r"(?m)^\s*#!\[no_std\]\s*$", lib_nc):
+    lib_clean = sanitize_rust_code(lib_rs.read_text(encoding="utf-8"))
+    if not re.search(r"(?m)^\s*#!\[no_std\]\s*$", lib_clean):
         errors.append("crates/gridloom-core/src/lib.rs must declare crate attribute #![no_std]")
-    if not re.search(r"(?m)^\s*#!\[forbid\(unsafe_code\)\]\s*$", lib_nc):
+    if not re.search(r"(?m)^\s*#!\[forbid\(unsafe_code\)\]\s*$", lib_clean):
         errors.append(
             "crates/gridloom-core/src/lib.rs must declare crate attribute #![forbid(unsafe_code)]"
         )

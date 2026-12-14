@@ -11,10 +11,10 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gridloom_core::{
-    CapacityError, CellRange, ColId, Count, DataSource, DisplayKey, EffectQueue, FieldId,
-    FocusTarget, FrameBuffers, FrameRequirements, GridEngine, GridError, HitTarget, OccurrenceId,
-    PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities, SourceId,
-    SubPx, ViewRank, Viewport,
+    CapacityError, CapacityKind, CellRange, ColId, Count, DataSource, DisplayKey, EffectQueue,
+    FieldId, FocusTarget, FrameBuffers, FrameRequirements, GridEngine, GridError, HitTarget,
+    OccurrenceId, PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities,
+    SourceId, SubPx, ViewRank, Viewport,
 };
 use gridloom_testkit::oracle::{DPI_SCALES, assert_watertight_snapshot};
 use gridloom_testkit::{sample_header_groups, standard_pinned_columns};
@@ -207,23 +207,81 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
         "two cross-pane visible ranges must emit >= 4 selection fragments, got {sel_count}"
     );
 
-    // Verify CapacityError preserves buffers when 1 slot short in rows/cols/headers/selections/handles.
+    // Verify CapacityError reports exact kind/required/available AND preserves pre-filled buffer
+    // contents byte-for-byte when 1 slot short in rows/cols/headers/selections/handles (P2-J).
+    let sentinel_rows = verified_snap.rows.to_vec();
+    let sentinel_cols = verified_snap.cols.to_vec();
+    let sentinel_headers = verified_snap.headers.to_vec();
+    let sentinel_selections = verified_snap.selections.to_vec();
+    let sentinel_handles = verified_snap.handles.to_vec();
     for shrink in 0..5 {
         let mut short_req = exact_req;
-        match shrink {
-            0 if short_req.rows > 0 => short_req.rows -= 1,
-            1 if short_req.cols > 0 => short_req.cols -= 1,
-            2 if short_req.headers > 0 => short_req.headers -= 1,
-            3 if short_req.selections > 0 => short_req.selections -= 1,
-            4 if short_req.handles > 0 => short_req.handles -= 1,
+        let (expected_kind, expected_required, expected_available) = match shrink {
+            0 if short_req.rows > 0 => {
+                short_req.rows -= 1;
+                (CapacityKind::Rows, exact_req.rows, short_req.rows)
+            }
+            1 if short_req.cols > 0 => {
+                short_req.cols -= 1;
+                (CapacityKind::Cols, exact_req.cols, short_req.cols)
+            }
+            2 if short_req.headers > 0 => {
+                short_req.headers -= 1;
+                (CapacityKind::Headers, exact_req.headers, short_req.headers)
+            }
+            3 if short_req.selections > 0 => {
+                short_req.selections -= 1;
+                (
+                    CapacityKind::Selections,
+                    exact_req.selections,
+                    short_req.selections,
+                )
+            }
+            4 if short_req.handles > 0 => {
+                short_req.handles -= 1;
+                (
+                    CapacityKind::HitRegions,
+                    exact_req.handles,
+                    short_req.handles,
+                )
+            }
             _ => continue,
-        }
+        };
         let mut short_bufs = FrameBuffers::with_requirements(short_req);
+        // Pre-populate each buffer within its exact capacity with distinguishable sentinel items.
+        let r_n = short_req.rows.min(sentinel_rows.len());
+        let c_n = short_req.cols.min(sentinel_cols.len());
+        let h_n = short_req.headers.min(sentinel_headers.len());
+        let s_n = short_req.selections.min(sentinel_selections.len());
+        let k_n = short_req.handles.min(sentinel_handles.len());
+        short_bufs.rows.extend_from_slice(&sentinel_rows[..r_n]);
+        short_bufs.cols.extend_from_slice(&sentinel_cols[..c_n]);
+        short_bufs
+            .headers
+            .extend_from_slice(&sentinel_headers[..h_n]);
+        short_bufs
+            .selections
+            .extend_from_slice(&sentinel_selections[..s_n]);
+        short_bufs
+            .handles
+            .extend_from_slice(&sentinel_handles[..k_n]);
+
         let err = engine.project_into(&mut short_bufs);
-        assert!(matches!(
-            err,
-            Err(GridError::Capacity(CapacityError { .. }))
-        ));
+        assert_eq!(
+            err.unwrap_err(),
+            GridError::Capacity(CapacityError {
+                kind: expected_kind,
+                required: expected_required,
+                available: expected_available,
+            }),
+            "shrink={shrink} must report exact CapacityError"
+        );
+        // Existing contents must be 100% preserved (never cleared or partially overwritten).
+        assert_eq!(short_bufs.rows, sentinel_rows[..r_n]);
+        assert_eq!(short_bufs.cols, sentinel_cols[..c_n]);
+        assert_eq!(short_bufs.headers, sentinel_headers[..h_n]);
+        assert_eq!(short_bufs.selections, sentinel_selections[..s_n]);
+        assert_eq!(short_bufs.handles, sentinel_handles[..k_n]);
     }
 
     // 4. Compute exact steady-state high-water requirements across all 5 DPI scales

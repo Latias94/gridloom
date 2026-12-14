@@ -97,35 +97,37 @@ impl ClipboardSink for BoundedStringSink {
     }
 }
 
-/// Fixed stack buffer for formatting scalar cell values without heap allocation.
-struct StackText {
-    buf: [u8; 64],
-    len: usize,
+/// Zero-allocation `core::fmt::Write` bridge forwarding directly to a [`ClipboardSink`]
+/// so arbitrary scalar values (including 309-digit `f64::MAX`) stream losslessly and
+/// propagate capacity errors for row-atomic rollback.
+struct SinkFmtAdapter<'a> {
+    sink: &'a mut dyn ClipboardSink,
+    err: Option<CapacityError>,
 }
 
-impl StackText {
-    const fn new() -> Self {
-        Self {
-            buf: [0; 64],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).expect("ASCII scalar format")
-    }
-}
-
-impl core::fmt::Write for StackText {
+impl core::fmt::Write for SinkFmtAdapter<'_> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let end = self.len.checked_add(bytes.len()).ok_or(core::fmt::Error)?;
-        if end > self.buf.len() {
+        if self.err.is_some() {
             return Err(core::fmt::Error);
         }
-        self.buf[self.len..end].copy_from_slice(bytes);
-        self.len = end;
+        if let Err(err) = self.sink.write_str(s) {
+            self.err = Some(err);
+            return Err(core::fmt::Error);
+        }
         Ok(())
+    }
+}
+
+fn write_display_streaming<T: core::fmt::Display>(
+    value: &T,
+    sink: &mut dyn ClipboardSink,
+) -> Result<(), GridError> {
+    let mut adapter = SinkFmtAdapter { sink, err: None };
+    match write!(&mut adapter, "{value}") {
+        Ok(()) => Ok(()),
+        Err(_) => Err(adapter
+            .err
+            .map_or(GridError::InvalidInput, GridError::Capacity)),
     }
 }
 
@@ -222,30 +224,10 @@ fn encode_delimited_row(
                     write_hex_streaming(bytes, sink)?;
                 }
             }
-            CellValue::Bool(v) => {
-                let mut stack = StackText::new();
-                let _ = write!(&mut stack, "{v}");
-                sink.write_str(stack.as_str())
-                    .map_err(GridError::Capacity)?;
-            }
-            CellValue::Int(v) => {
-                let mut stack = StackText::new();
-                let _ = write!(&mut stack, "{v}");
-                sink.write_str(stack.as_str())
-                    .map_err(GridError::Capacity)?;
-            }
-            CellValue::Float(v) => {
-                let mut stack = StackText::new();
-                let _ = write!(&mut stack, "{v}");
-                sink.write_str(stack.as_str())
-                    .map_err(GridError::Capacity)?;
-            }
-            CellValue::Custom(v) => {
-                let mut stack = StackText::new();
-                let _ = write!(&mut stack, "{v}");
-                sink.write_str(stack.as_str())
-                    .map_err(GridError::Capacity)?;
-            }
+            CellValue::Bool(v) => write_display_streaming(&v, sink)?,
+            CellValue::Int(v) => write_display_streaming(&v, sink)?,
+            CellValue::Float(v) => write_display_streaming(&v, sink)?,
+            CellValue::Custom(v) => write_display_streaming(&v, sink)?,
         }
     }
     Ok(())
@@ -613,5 +595,33 @@ mod tests {
             ),
             Err(GridError::InvalidInput)
         );
+    }
+
+    #[test]
+    fn scalar_formatting_streams_f64_max_losslessly_and_rolls_back_on_capacity() {
+        // P2-A: f64::MAX is 309 decimal digits (>64 bytes); must stream losslessly.
+        let mut sink = BoundedStringSink::new(1024);
+        encode_csv_row(
+            &[CellValue::Float(f64::MAX), CellValue::Int(42)],
+            false,
+            &mut sink,
+        )
+        .unwrap();
+        let parsed = parse_csv(sink.as_str(), 10).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0][0].as_ref(), format!("{}", f64::MAX));
+        assert_eq!(parsed[0][1].as_ref(), "42");
+
+        // Tight sink must return CapacityError AND roll back the entire partial row!
+        let mut tight = BoundedStringSink::new(100);
+        tight.write_str("kept\n").unwrap();
+        assert!(matches!(
+            encode_csv_row(&[CellValue::Float(f64::MAX)], false, &mut tight),
+            Err(GridError::Capacity(CapacityError {
+                kind: CapacityKind::ClipboardBytes,
+                ..
+            }))
+        ));
+        assert_eq!(tight.as_str(), "kept\n");
     }
 }

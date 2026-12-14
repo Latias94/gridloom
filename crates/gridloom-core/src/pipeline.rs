@@ -17,6 +17,7 @@ const FLAT_ROUTE: RouteId = RouteId(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ViewEpochs {
+    pub instance_id: u64,
     pub view_epoch: u64,
     pub layout_epoch: u64,
     pub frame_id: u64,
@@ -250,6 +251,7 @@ pub fn prepare_view(
     let count = source.count();
     let plan = ExecutionPlan::negotiate(source.capabilities(), count, topology.is_some(), query)?;
     let token = FrameToken {
+        instance_id: epochs.instance_id,
         source: source.source_id(),
         data_rev: source.revision(),
         topology_rev: topology.map_or(0, TreeTopologySource::topology_revision),
@@ -450,6 +452,7 @@ mod tests {
 
     const SOURCE: SourceId = SourceId(17);
     const EPOCHS: ViewEpochs = ViewEpochs {
+        instance_id: 0,
         view_epoch: 3,
         layout_epoch: 4,
         frame_id: 5,
@@ -574,6 +577,7 @@ mod tests {
             assert_eq!(
                 view.token(),
                 FrameToken {
+                    instance_id: 0,
                     source: SOURCE,
                     data_rev: 11,
                     topology_rev: 0,

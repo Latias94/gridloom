@@ -270,7 +270,23 @@ pub trait DataSource {
     fn count(&self) -> Count;
     fn row_at(&self, ordinal: u64) -> Read<RowId>;
     fn record_version(&self, row: RowId) -> Read<RecordVersion>;
+    /// Optional per-field OCC version read for [`crate::VersionScope::Field`] sources.
+    ///
+    /// Defaults to [`Self::record_version`] for row-versioned sources.
+    fn field_version(&self, row: RowId, _field: FieldId) -> Read<RecordVersion> {
+        self.record_version(row)
+    }
     fn cell(&self, row: RowId, field: FieldId) -> Read<CellValue<'_>>;
+
+    /// Optional structural row-order revision.
+    ///
+    /// Sources that separate cell-value mutations from row insertions/removals/reorders
+    /// can return `Some(order_rev)` so in-place cell edits preserve rank-based visual
+    /// selections while structural order changes invalidate them. Returning `None`
+    /// conservatively treats any [`Self::revision`] change as potentially reordering rows.
+    fn order_revision(&self) -> Option<u64> {
+        None
+    }
 
     /// Optional reverse lookup from stable [`RowId`] to current source ordinal.
     fn locate_row(&self, _row: RowId) -> Option<u64> {

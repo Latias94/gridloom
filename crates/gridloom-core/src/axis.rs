@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::{iter, mem::size_of};
 
 use crate::error::OverflowError;
-use crate::id::{DisplayKey, MeasurementKey, OccurrenceId};
+use crate::id::{DisplayKey, MeasurementKey, OccurrenceId, SourceId};
 use crate::units::SubPx;
 
 pub const BLOCK_LEN: usize = 256;
@@ -17,10 +17,14 @@ struct FenwickU64(Vec<u64>);
 
 impl FenwickU64 {
     fn from_ends(ends: &[u32]) -> Result<Self, OverflowError> {
-        let mut nodes: Vec<_> = ends
-            .chunks(BLOCK_LEN)
-            .map(|block| u64::from(block[block.len() - 1]))
-            .collect();
+        let block_count = ends.len().div_ceil(BLOCK_LEN);
+        let mut nodes = Vec::new();
+        nodes
+            .try_reserve_exact(block_count)
+            .map_err(|_| OverflowError::RowCountLimit)?;
+        for block in ends.chunks(BLOCK_LEN) {
+            nodes.push(u64::from(block[block.len() - 1]));
+        }
         for index in 0..nodes.len() {
             let parent = index | (index + 1);
             if parent < nodes.len() {
@@ -563,6 +567,21 @@ impl RowMeasurementStore {
             .unwrap_or(self.default_height_subpx)
     }
 
+    /// Returns the active height for an occurrence scoped to `source`, falling back
+    /// to an explicit override or default height.
+    pub fn latest_height_for_source(&self, source: SourceId, occurrence: OccurrenceId) -> u32 {
+        self.override_height
+            .get(&occurrence)
+            .copied()
+            .or_else(|| {
+                self.measured
+                    .get(&occurrence)
+                    .filter(|slot| slot.key.source == source)
+                    .and_then(|slot| slot.value.map(|m| m.height_subpx))
+            })
+            .unwrap_or(self.default_height_subpx)
+    }
+
     /// Returns `true` when neither overrides nor measurements are recorded.
     pub fn is_empty(&self) -> bool {
         self.override_height.is_empty() && self.measured.is_empty()
@@ -573,6 +592,20 @@ impl RowMeasurementStore {
     /// Merely registering a pending [`MeasurementKey`] does not force dense row-axis allocation.
     pub fn has_resolved_heights(&self) -> bool {
         !self.override_height.is_empty() || self.measured.values().any(|s| s.value.is_some())
+    }
+
+    /// Returns `true` when explicit overrides or concrete measured heights exist for `source`.
+    pub fn has_resolved_heights_for(&self, source: SourceId) -> bool {
+        !self.override_height.is_empty()
+            || self
+                .measured
+                .values()
+                .any(|s| s.key.source == source && s.value.is_some())
+    }
+
+    /// Drops any recorded measurements belonging to a different [`SourceId`].
+    pub fn retain_source(&mut self, source: SourceId) {
+        self.measured.retain(|_, slot| slot.key.source == source);
     }
 
     /// Clears all overrides and recorded measurements (used when switching data sources).

@@ -182,6 +182,7 @@ proptest! {
         };
         let input = ProjectionInput {
             token: FrameToken {
+                instance_id: 0,
                 source: SourceId(1),
                 data_rev: 1,
                 topology_rev: 0,
@@ -388,6 +389,7 @@ proptest! {
         let mut state = InteractionState::default();
         let snapshot = state.clone();
         let token = FrameToken {
+            instance_id: 0,
             source: SourceId(1),
             data_rev: 1,
             topology_rev: 0,

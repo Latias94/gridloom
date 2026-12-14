@@ -1,12 +1,14 @@
 //! Clock-free input reduction, pointer gestures, and bounded effects.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 use core::ops::{BitOr, BitOrAssign};
 
 use crate::edit::{
     CellPatch, EditPhase, EditSession, HistoryConflict, HistoryDirection, HistoryOwner,
-    InFlightWrite, InFlightWriteTable, UndoStack, WriteOriginKind, WriteOutcome,
+    InFlightWrite, InFlightWriteTable, UndoStack, VersionScope, WriteOriginKind, WriteOutcome,
+    validate_partial_commit, validate_receipt,
 };
 use crate::error::{CapacityError, CapacityKind, GridError};
 use crate::id::{
@@ -530,14 +532,33 @@ impl InteractionState {
     }
 
     /// Submits a deduplicated batch paste write into the in-flight table and emits `ApplyWrite`.
+    ///
+    /// Rejects empty batches, mixed sources, duplicate `(SourceId, RowId, FieldId)` targets,
+    /// or concurrent forward writes while another write is in flight under `HistoryOwner::Grid`.
     pub fn submit_paste_write(
         &mut self,
         patches: Vec<CellPatch>,
         atomic: bool,
         effects: &mut EffectQueue,
     ) -> Result<TxId, GridError> {
-        if patches.is_empty() || self.in_flight.history_write_pending() {
+        if patches.is_empty()
+            || self.in_flight.history_write_pending()
+            || (matches!(self.history_owner, HistoryOwner::Grid(_)) && !self.in_flight.is_empty())
+        {
             return Err(GridError::InvalidInput);
+        }
+        let expected_source = patches[0].target.source;
+        let mut seen = BTreeSet::new();
+        for patch in &patches {
+            if patch.target.source != expected_source {
+                return Err(GridError::InvalidInput);
+            }
+            if !seen.insert((patch.target.row, patch.target.field)) {
+                return Err(GridError::DuplicateWriteTarget {
+                    row: patch.target.row,
+                    field: patch.target.field,
+                });
+            }
         }
         let Some((tx_id, next_id)) = self.available_tx_id() else {
             return Err(GridError::IdExhausted);
@@ -548,6 +569,7 @@ impl InteractionState {
             tx_id,
             session_id: None,
             origin_kind: WriteOriginKind::Paste,
+            atomic,
             patches,
         });
         debug_assert!(inserted);
@@ -556,7 +578,8 @@ impl InteractionState {
 
     /// Supply the original value for a newly opened overlay using the version from the same read lease.
     ///
-    /// Transitions the session out of [`EditPhase::AwaitingOriginal`] into [`EditPhase::Draft`].
+    /// Transitions the session out of [`EditPhase::AwaitingOriginal`] into [`EditPhase::Draft`]
+    /// while preserving any IME composition state that began during asynchronous initialization.
     pub fn initialize_edit(
         &mut self,
         session_id: EditSessionId,
@@ -566,17 +589,17 @@ impl InteractionState {
         let Some(edit) = &mut self.edit else {
             return false;
         };
-        if edit.session_id != session_id
-            || edit.target != target
-            || edit.phase != EditPhase::AwaitingOriginal
-        {
+        let EditPhase::AwaitingOriginal { composing } = edit.phase else {
+            return false;
+        };
+        if edit.session_id != session_id || edit.target != target {
             return false;
         }
         if edit.draft_rev == 0 && edit.seed_char.is_none() {
             edit.draft = original.clone();
         }
-        edit.original = original;
-        edit.phase = EditPhase::Draft { composing: false };
+        edit.original = Some(original);
+        edit.phase = EditPhase::Draft { composing };
         true
     }
 
@@ -1306,13 +1329,13 @@ impl InteractionState {
                 field,
                 expected_version: version,
             },
-            original: OwnedValue::Null,
+            original: None,
             draft: seed_char.map_or(OwnedValue::Null, |character| {
                 OwnedValue::Text(String::from(character).into_boxed_str())
             }),
             seed_char,
             draft_rev: 0,
-            phase: EditPhase::AwaitingOriginal,
+            phase: EditPhase::AwaitingOriginal { composing: false },
         });
         Ok(dirty)
     }
@@ -1346,9 +1369,12 @@ impl InteractionState {
         let (Some(edit), Some(next_id)) = (&mut self.edit, self.next_req_id.checked_add(1)) else {
             return Ok(DirtyFlags::NONE);
         };
-        if edit.phase != (EditPhase::Draft { composing: false })
+        let blocked_by_in_flight = self.in_flight.history_write_pending()
+            || (matches!(self.history_owner, HistoryOwner::Grid(_)) && !self.in_flight.is_empty());
+        if !edit.is_initialized()
+            || edit.phase != (EditPhase::Draft { composing: false })
             || edit.target.source != step.ctx.token.source
-            || self.in_flight.history_write_pending()
+            || blocked_by_in_flight
         {
             return Ok(DirtyFlags::NONE);
         }
@@ -1364,7 +1390,8 @@ impl InteractionState {
             .into(),
         )?;
         self.next_req_id = next_id;
-        edit.begin_validation(req_id);
+        let transitioned = edit.begin_validation(req_id);
+        debug_assert!(transitioned);
         Ok(dirty)
     }
 
@@ -1377,14 +1404,17 @@ impl InteractionState {
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let tx = self.available_tx_id();
+        let blocked_by_in_flight = self.in_flight.history_write_pending()
+            || (matches!(self.history_owner, HistoryOwner::Grid(_)) && !self.in_flight.is_empty());
         let Some(edit) = self.edit.as_mut().filter(|edit| {
             edit.matches_validation(session_id, draft_rev, req_id)
                 && edit.target.source == step.ctx.token.source
         }) else {
             return Ok(DirtyFlags::NONE);
         };
-        if let Some((tx_id, next_id)) =
-            tx.filter(|_| valid && !self.in_flight.history_write_pending())
+        let original = edit.original.clone();
+        if let (Some((tx_id, next_id)), Some(before)) =
+            (tx.filter(|_| valid && !blocked_by_in_flight), original)
         {
             let dirty = step.commit(
                 &mut self.selection,
@@ -1400,9 +1430,10 @@ impl InteractionState {
                 tx_id,
                 session_id: Some(session_id),
                 origin_kind: WriteOriginKind::Edit,
+                atomic: true,
                 patches: vec![CellPatch {
                     target: edit.target,
-                    before: edit.original.clone(),
+                    before,
                     after: edit.draft.clone(),
                 }],
             });
@@ -1481,6 +1512,7 @@ impl InteractionState {
                 let inserted = self.in_flight.insert(InFlightWrite {
                     tx_id,
                     session_id: None,
+                    atomic: true,
                     patches,
                     origin_kind: if undo {
                         WriteOriginKind::Undo
@@ -1503,6 +1535,32 @@ impl InteractionState {
         let Some(write) = self.in_flight.get(tx_id) else {
             return Ok(DirtyFlags::NONE);
         };
+        let version_scope = match self.history_owner {
+            HistoryOwner::Grid(budget) => budget.version_scope,
+            HistoryOwner::Host | HistoryOwner::Disabled => VersionScope::Row,
+        };
+        // Pre-validate the backend receipt against the pending InFlightWrite BEFORE
+        // closing the overlay, consuming `tx_id`, or touching history (P1-B, P1-F).
+        let receipt_valid = match &outcome {
+            WriteOutcome::Committed { new_versions } => {
+                validate_receipt(&write.patches, new_versions, version_scope).is_some()
+            }
+            WriteOutcome::Conflict { target, .. } => write.patches.iter().any(|p| {
+                p.target.source == target.source
+                    && p.target.row == target.row
+                    && p.target.field == target.field
+            }),
+            WriteOutcome::PartialCommit {
+                committed,
+                failed_target,
+                ..
+            } => validate_partial_commit(&write.patches, committed, *failed_target, version_scope),
+            WriteOutcome::CancelledByBackend => true,
+        };
+        if !receipt_valid {
+            return Ok(DirtyFlags::NONE);
+        }
+
         let session = self
             .edit
             .as_ref()
@@ -1513,16 +1571,17 @@ impl InteractionState {
             .map(|edit| edit.session_id);
         let committed = matches!(outcome, WriteOutcome::Committed { .. });
         let partially_committed = matches!(outcome, WriteOutcome::PartialCommit { .. });
+        let atomic_protocol_violation = partially_committed && write.atomic;
         let history_direction = match write.origin_kind {
             WriteOriginKind::Undo => Some(HistoryDirection::Undo),
             WriteOriginKind::Redo => Some(HistoryDirection::Redo),
             WriteOriginKind::Edit | WriteOriginKind::Paste => None,
         };
-        let history_conflict = history_direction.and_then(|direction| match &outcome {
+        let history_conflict = match &outcome {
             WriteOutcome::Conflict {
                 target,
                 actual_version,
-            } => Some(HistoryConflict {
+            } => history_direction.map(|direction| HistoryConflict {
                 direction,
                 tx_id,
                 target: *target,
@@ -1532,14 +1591,16 @@ impl InteractionState {
                 failed_target,
                 actual_version,
                 ..
-            } => Some(HistoryConflict {
-                direction,
-                tx_id,
-                target: *failed_target,
-                actual_version: *actual_version,
-            }),
+            } => history_direction
+                .or(atomic_protocol_violation.then_some(HistoryDirection::Undo))
+                .map(|direction| HistoryConflict {
+                    direction,
+                    tx_id,
+                    target: *failed_target,
+                    actual_version: *actual_version,
+                }),
             WriteOutcome::Committed { .. } | WriteOutcome::CancelledByBackend => None,
-        });
+        };
         let mut dirty = DirtyFlags::NONE;
         let mut staged = StagedEffects::from([]);
         if let Some(session_id) = session {
@@ -1570,8 +1631,41 @@ impl InteractionState {
                         self.edit = None;
                     }
                 }
-                WriteOutcome::Conflict { actual_version, .. }
-                | WriteOutcome::PartialCommit { actual_version, .. } => {
+                WriteOutcome::PartialCommit {
+                    committed,
+                    actual_version,
+                    ..
+                } => {
+                    if let Some(conflict) = history_conflict {
+                        self.last_history_conflict = Some(conflict);
+                    }
+                    if write.atomic {
+                        // Atomic contract violated by backend: invalidate grid history so
+                        // diverged state can never rebase or replay stale redo.
+                        if let Some(stack) = self.undo.as_mut() {
+                            stack.clear();
+                        }
+                    } else if matches!(
+                        write.origin_kind,
+                        WriteOriginKind::Edit | WriteOriginKind::Paste
+                    ) {
+                        // Non-atomic forward write: record the verified committed prefix into
+                        // history (which also drops stale Redo!).
+                        let prefix_write = InFlightWrite {
+                            patches: write.patches[..committed.len()].to_vec(),
+                            ..write
+                        };
+                        self.record_write(prefix_write, &committed);
+                    }
+                    if let Some(edit) = self
+                        .edit
+                        .as_mut()
+                        .filter(|edit| session == Some(edit.session_id))
+                    {
+                        edit.phase = EditPhase::Conflict { actual_version };
+                    }
+                }
+                WriteOutcome::Conflict { actual_version, .. } => {
                     if let Some(conflict) = history_conflict {
                         self.last_history_conflict = Some(conflict);
                     }
@@ -1723,6 +1817,7 @@ mod tests {
 
     fn base_token() -> FrameToken {
         FrameToken {
+            instance_id: 0,
             source: SourceId(1),
             data_rev: 1,
             topology_rev: 0,
@@ -1817,7 +1912,7 @@ mod tests {
         // P1-03: must initialize original before validation/IME editing
         assert_eq!(
             state.edit.as_ref().unwrap().phase,
-            EditPhase::AwaitingOriginal
+            EditPhase::AwaitingOriginal { composing: false }
         );
         assert!(state.initialize_edit(sid, target, OwnedValue::Text(Box::from("init"))));
         effects.clear();
@@ -2255,7 +2350,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             state.edit.as_ref().unwrap().phase,
-            EditPhase::AwaitingOriginal
+            EditPhase::AwaitingOriginal { composing: false }
         );
         effects.clear();
         let dirty = state

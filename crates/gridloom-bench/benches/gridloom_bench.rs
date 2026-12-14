@@ -29,6 +29,7 @@ fn bench_projection_and_hit_1m_x_200(c: &mut Criterion) {
     let fixed_1m = RowAxis::fixed(1_000_000, 24 * SUBPX_PER_PX).unwrap();
     let chunked_1m = RowAxis::chunked_uniform(1_000_000, 24 * SUBPX_PER_PX).unwrap();
     let token = FrameToken {
+        instance_id: 0,
         source: SourceId(1),
         data_rev: 1,
         topology_rev: 0,

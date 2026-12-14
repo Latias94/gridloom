@@ -13,7 +13,7 @@ use gridloom_core::{
 };
 
 /// Current layout snapshot schema version.
-pub const LAYOUT_SNAPSHOT_VERSION: u32 = 1;
+pub const LAYOUT_SNAPSHOT_VERSION: u32 = 2;
 
 /// Serializable horizontal pin zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

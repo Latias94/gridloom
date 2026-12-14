@@ -174,11 +174,13 @@ fn reserve_to<T>(buffer: &mut Vec<T>, capacity: usize) {
     }
 }
 
-/// Encodes whether rows in a snapshot use zero-copy identity-flat ordinals
-/// or materialized [`DisplayKey`]s.
+/// Encodes whether rows in a snapshot use zero-copy identity-flat ordinals,
+/// materialized [`DisplayKey`]s, or come from a low-level projection without a [`PreparedView`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RowIdentityMode {
+    /// Low-level projection without a verified [`PreparedView`]; ordinal fallback is forbidden.
     #[default]
+    Unresolved,
     IdentityFlat,
     Materialized,
 }
@@ -617,25 +619,41 @@ impl<'a> Projection<'a> {
                 };
                 pane.visible.clone().filter_map(move |index| {
                     let col = is_resizable_handle(index)?;
-                    let mut start = col.local_x1 - half;
-                    let mut end = col.local_x1 + half;
-                    // Split overlapping adjacent handles cleanly at their divider midpoint so
-                    // narrow columns are never completely shadowed by neighbors.
+                    let scale = self.input.viewport.scale;
+                    let raw = Span {
+                        start: col.local_x1 - half,
+                        end: col.local_x1 + half,
+                    }
+                    .clipped(pane.clip);
+                    let (mut x0, mut x1) = raw.snapped(scale);
+                    let div_px = scale.snap_subpx_to_device_px(col.local_x1);
+                    // Split overlapping adjacent handles in snapped device pixels so visible
+                    // 1px narrow columns at pane edges are never erased by subpixel rounding (P2-F).
                     if let Some(prev) = (pane.visible.start..index)
                         .rev()
                         .find_map(is_resizable_handle)
                     {
-                        let mid = prev.local_x1 + (col.local_x1 - prev.local_x1) / 2;
-                        start = start.max(mid);
+                        let prev_div_px = scale.snap_subpx_to_device_px(prev.local_x1);
+                        let prev_raw_x1 = scale
+                            .snap_subpx_to_device_px((prev.local_x1 + half).min(pane.clip.end));
+                        if prev_raw_x1 > x0 {
+                            let split = prev_div_px + (div_px - prev_div_px) / 2;
+                            x0 = x0.max(split);
+                        }
                     }
                     if let Some(next) =
                         ((index + 1)..pane.visible.end).find_map(is_resizable_handle)
                     {
-                        let mid = col.local_x1 + (next.local_x1 - col.local_x1) / 2;
-                        end = end.min(mid);
+                        let next_div_px = scale.snap_subpx_to_device_px(next.local_x1);
+                        let next_raw_x0 = scale
+                            .snap_subpx_to_device_px((next.local_x1 - half).max(pane.clip.start));
+                        if x1 > next_raw_x0 {
+                            let split = div_px + (next_div_px - div_px) / 2;
+                            x1 = x1.min(split);
+                        }
                     }
-                    let handle = Span { start, end }.clipped(pane.clip);
-                    let phys_rect = handle.snapped_rect(self.header, self.input.viewport.scale);
+                    let (y0, y1) = self.header.snapped(scale);
+                    let phys_rect = PhysicalRect { x0, y0, x1, y1 };
                     (!phys_rect.is_empty()).then_some(ResizeHandleRect {
                         col_id: col.col_id,
                         pin: pane.pin,
@@ -800,7 +818,8 @@ pub fn project_into_with_view_and_selections<'b>(
 ) -> Result<GridViewSnapshot<'b>, GridError> {
     if let Some(view) = prepared {
         let vt = view.token();
-        if vt.source != input.token.source
+        if vt.instance_id != input.token.instance_id
+            || vt.source != input.token.source
             || vt.data_rev != input.token.data_rev
             || vt.topology_rev != input.token.topology_rev
             || vt.view_epoch != input.token.view_epoch
@@ -810,8 +829,9 @@ pub fn project_into_with_view_and_selections<'b>(
         }
     }
     let identity_mode = match prepared {
-        Some(view) if !view.is_identity_flat() => RowIdentityMode::Materialized,
-        _ => RowIdentityMode::IdentityFlat,
+        Some(view) if view.is_identity_flat() => RowIdentityMode::IdentityFlat,
+        Some(_) => RowIdentityMode::Materialized,
+        None => RowIdentityMode::Unresolved,
     };
     let projection = Projection::new(input)?;
     let selection_count = selection_stack
@@ -914,19 +934,26 @@ fn emit_selection_fragments(
         if top_px >= bottom_px {
             continue;
         }
+        let has_start_row = rows
+            .get(row_start_idx)
+            .is_some_and(|r| r.rank.0 == range.row_start);
         let top_edge = first_row.clip_y0 == first_row.local_y0
             && (first_row.rank.0 == range.row_start
-                || rows[row_start_idx..row_end_idx]
-                    .iter()
-                    .take_while(|r| r.rank.0 < first_row.rank.0)
-                    .all(|r| !r.visible && r.clip_y0 == r.local_y0 && r.phys_y0 == top_px));
+                || (has_start_row
+                    && rows[row_start_idx..row_end_idx]
+                        .iter()
+                        .take_while(|r| r.rank.0 < first_row.rank.0)
+                        .all(|r| !r.visible && r.clip_y0 == r.local_y0 && r.phys_y0 == top_px)));
+        let has_end_row =
+            row_end_idx > row_start_idx && rows[row_end_idx - 1].rank.0 + 1 == range.row_end;
         let bottom_edge = last_row.clip_y1 == last_row.local_y1
             && (last_row.rank.0 + 1 == range.row_end
-                || rows[row_start_idx..row_end_idx]
-                    .iter()
-                    .rev()
-                    .take_while(|r| r.rank.0 > last_row.rank.0)
-                    .all(|r| !r.visible && r.clip_y1 == r.local_y1 && r.phys_y1 == bottom_px));
+                || (has_end_row
+                    && rows[row_start_idx..row_end_idx]
+                        .iter()
+                        .rev()
+                        .take_while(|r| r.rank.0 > last_row.rank.0)
+                        .all(|r| !r.visible && r.clip_y1 == r.local_y1 && r.phys_y1 == bottom_px)));
 
         for (pane_idx, pin) in panes.into_iter().enumerate() {
             let pane_cols = &cols[col_splits[pane_idx]..col_splits[pane_idx + 1]];
@@ -1193,6 +1220,7 @@ mod tests {
     };
 
     const TOKEN: FrameToken = FrameToken {
+        instance_id: 0,
         source: SourceId(7),
         data_rev: 12,
         topology_rev: 0,
@@ -1372,7 +1400,7 @@ mod tests {
                         let key = [OUTER, INNER].get(rank).copied();
                         return HitTarget::BodyCell {
                             token,
-                            identity_mode: RowIdentityMode::IdentityFlat,
+                            identity_mode: RowIdentityMode::Unresolved,
                             pin,
                             rank: ViewRank(rank as u64),
                             key,
@@ -1617,7 +1645,7 @@ mod tests {
             hit_test(&view, 0, 0),
             HitTarget::BodyCell {
                 token: TOKEN,
-                identity_mode: RowIdentityMode::IdentityFlat,
+                identity_mode: RowIdentityMode::Unresolved,
                 pin: PinZone::Center,
                 rank: ViewRank(scroll + 31),
                 key: None,
@@ -1867,5 +1895,88 @@ mod tests {
                 actual: lease.source
             })
         );
+    }
+
+    #[test]
+    fn unresolved_identity_refuses_ordinal_fallback_overscan_zero_borders_and_1px_handle_survives()
+    {
+        // P1-K: RowIdentityMode::Unresolved (from low-level project_into without PreparedView)
+        // must NEVER fall back to source.row_at(rank)!
+        let lease = Lease {
+            source: TOKEN.source,
+            revision: TOKEN.data_rev,
+            tree: false,
+        };
+        let unresolved_hit = HitTarget::BodyCell {
+            token: TOKEN,
+            identity_mode: RowIdentityMode::Unresolved,
+            pin: PinZone::Center,
+            rank: ViewRank(0),
+            key: None,
+            display_col: 0,
+            col_id: ColId(5),
+        };
+        assert_eq!(resolve_hit(&lease, unresolved_hit, TOKEN), Ok(None));
+
+        // P2-E & P2-F: 1px narrow column at pane edge survives DPI snapping with a non-empty handle,
+        // AND overscan_rows = 0 scrolled inside selection 0..10 does NOT emit false TOP/BOTTOM edges!
+        let cols = [
+            fixed_column(1, PinZone::Center, 99 * SUBPX_PER_PX),
+            fixed_column(2, PinZone::Center, SUBPX_PER_PX),
+        ];
+        let solved = solve_column_widths(&cols, 100 * u64::from(SUBPX_PER_PX), 0, &[]).unwrap();
+        let leaves: Vec<_> = solved
+            .cols
+            .iter()
+            .map(|c| (c.col_id, c.effective_pin))
+            .collect();
+        let headers = compile_headers(&leaves, &[]).unwrap();
+        let axis = RowAxis::fixed(10, 20 * SUBPX_PER_PX).unwrap();
+        let viewport = Viewport {
+            width_subpx: 100 * SUBPX_PER_PX,
+            height_subpx: 80 * SUBPX_PER_PX,
+            header_row_height_subpx: 20 * SUBPX_PER_PX,
+            pinned_top_height_subpx: 0,
+            pinned_bottom_height_subpx: 0,
+            scroll_x: SubPx::ZERO,
+            scroll_y: SubPx(40 * u64::from(SUBPX_PER_PX)), // rows 2..5 visible (strictly inside 0..10)
+            scale: ScaleQ16::ONE,
+            overscan_rows: 0,
+            overscan_cols: 0,
+            max_sticky_depth: 0,
+        };
+        let input = ProjectionInput {
+            token: TOKEN,
+            rows: &axis,
+            columns: &solved,
+            headers: Some(&headers),
+            viewport,
+            pinned_resident_ranks: &[],
+            sticky_groups: &[],
+            resize_handle_half_width_subpx: 4 * SUBPX_PER_PX,
+        };
+        let mut buffers = FrameBuffers::default();
+        let req = compute_frame_requirements(&input, 1).unwrap();
+        buffers.ensure_capacity(req);
+        let sel = [CellRange::from_corners(0, 0, 9, 1)];
+        let snap =
+            project_into_with_view_and_selections(&input, None, &sel, None, &mut buffers).unwrap();
+        assert_eq!(snap.identity_mode, RowIdentityMode::Unresolved);
+        // P2-F: both col 1 ([95, 99)) and 1px col 2 ([99, 100)) have non-empty disjoint handles!
+        assert_eq!(snap.handles.len(), 2);
+        assert_eq!(snap.handles[0].col_id, ColId(1));
+        assert_eq!(snap.handles[0].phys_rect.x1, 99);
+        assert_eq!(snap.handles[1].col_id, ColId(2));
+        assert_eq!(
+            (snap.handles[1].phys_rect.x0, snap.handles[1].phys_rect.x1),
+            (99, 100)
+        );
+        // P2-E: scrolled inside 0..10 with overscan=0 must NOT have false TOP or BOTTOM edges!
+        assert_eq!(snap.selections.len(), 1);
+        let b = snap.selections[0].borders;
+        assert!(!b.contains(BorderEdges::TOP));
+        assert!(!b.contains(BorderEdges::BOTTOM));
+        assert!(b.contains(BorderEdges::LEFT));
+        assert!(b.contains(BorderEdges::RIGHT));
     }
 }

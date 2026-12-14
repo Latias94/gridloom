@@ -387,6 +387,7 @@ fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
         ..Viewport::default()
     };
     let token = gridloom_core::FrameToken {
+        instance_id: 0,
         source: SourceId(1),
         data_rev: 1,
         topology_rev: 0,
@@ -416,4 +417,100 @@ fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
     let snap = project_into(&input_large, &mut bufs).unwrap();
     assert!(snap.rows.len() <= 40);
     assert!(snap.cols.len() <= 20);
+}
+
+#[test]
+fn dual_host_replay_exercises_keyboard_f2_edit_and_space_selection() {
+    // P2-I: Verify ReplayHost supplies live focus_hit_hint on KeyDown/TextInput so F2 opens
+    // edit and Space toggles row selection identically across both hosts!
+    let cols = standard_pinned_columns(3);
+    let make_backend = || {
+        let mut table = OwnedTableSource::new(SourceId(808), 5);
+        for i in 0..20_i64 {
+            table.insert_row(vec![
+                OwnedValue::Int(i),
+                OwnedValue::Text(Box::from(format!("row_{i}"))),
+                OwnedValue::Int(i * 10),
+                OwnedValue::Text(Box::from("init")),
+                OwnedValue::Int(1),
+            ]);
+        }
+        table
+    };
+
+    let steps = vec![
+        TraceStep::SetViewport(Viewport {
+            width_subpx: 960 * SUBPX_PER_PX,
+            height_subpx: 480 * SUBPX_PER_PX,
+            header_row_height_subpx: 26 * SUBPX_PER_PX,
+            scale: ScaleQ16::ONE,
+            overscan_rows: 2,
+            overscan_cols: 1,
+            ..Viewport::default()
+        }),
+        // Single-click editable Center cell at rank 2 (y = 26 + 2*24 + 12 = 86), col 2 (x = 120).
+        TraceStep::PointerDown {
+            pointer: PointerId(1),
+            phys_x: 120,
+            phys_y: 86,
+            button: PointerButton::Primary,
+            click_count: 1,
+            modifiers: Modifiers::NONE,
+        },
+        TraceStep::PointerUp {
+            pointer: PointerId(1),
+            phys_x: 120,
+            phys_y: 86,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        },
+        // Press Space to select focused row (RowId(3)).
+        TraceStep::KeyDown {
+            key: KeyCode::Space,
+            modifiers: Modifiers::NONE,
+            ime_composing: false,
+        },
+        // Press F2 to open keyboard edit overlay on focused editable cell!
+        TraceStep::KeyDown {
+            key: KeyCode::F2,
+            modifiers: Modifiers::NONE,
+            ime_composing: false,
+        },
+        TraceStep::TextInput {
+            text: "via_f2".into(),
+            ime_composing: false,
+        },
+        TraceStep::KeyDown {
+            key: KeyCode::Enter,
+            modifiers: Modifiers::NONE,
+            ime_composing: false,
+        },
+    ];
+
+    let (imm, ret, digests) = run_dual_host_replay(
+        &cols,
+        24 * SUBPX_PER_PX,
+        HistoryOwner::Grid(HistoryBudget::default()),
+        make_backend,
+        &steps,
+    );
+    assert_eq!(digests.len(), steps.len());
+    assert!(
+        imm.engine
+            .interaction()
+            .selection
+            .selected_rows
+            .contains(&RowId(3)),
+        "Space must select focused RowId(3)"
+    );
+    assert_eq!(
+        imm.backend.cell(RowId(3), FieldId(1)),
+        Read::Value(CellValue::Text("via_f2")),
+        "F2 keyboard edit must commit to focused RowId(3) FieldId(1)"
+    );
+    assert_eq!(
+        ret.backend.cell(RowId(3), FieldId(1)),
+        Read::Value(CellValue::Text("via_f2"))
+    );
+    assert_eq!(imm.engine.interaction().undo().unwrap().undo_len(), 1);
 }

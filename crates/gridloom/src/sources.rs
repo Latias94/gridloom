@@ -175,6 +175,10 @@ where
     fn locate_row(&self, row: RowId) -> Option<u64> {
         self.find_row_index(row).map(|idx| idx as u64)
     }
+
+    fn order_revision(&self) -> Option<u64> {
+        Some(0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +194,7 @@ struct OwnedRow {
 pub struct OwnedTableSource {
     source_id: SourceId,
     revision: u64,
+    order_rev: u64,
     field_count: usize,
     next_row_id: u64,
     rows: Vec<OwnedRow>,
@@ -207,6 +212,7 @@ impl OwnedTableSource {
         Ok(Self {
             source_id,
             revision: 1,
+            order_rev: 1,
             field_count,
             next_row_id: 1,
             rows: Vec::new(),
@@ -242,6 +248,10 @@ impl OwnedTableSource {
             .checked_add(1)
             .ok_or(GridError::IdExhausted)?;
         let next_rev = self.revision.checked_add(1).ok_or(GridError::IdExhausted)?;
+        let next_order_rev = self
+            .order_rev
+            .checked_add(1)
+            .ok_or(GridError::IdExhausted)?;
         if cells.len() < self.field_count {
             cells
                 .try_reserve_exact(self.field_count - cells.len())
@@ -256,6 +266,7 @@ impl OwnedTableSource {
             cells,
         });
         self.revision = next_rev;
+        self.order_rev = next_order_rev;
         Ok(id)
     }
 
@@ -267,7 +278,9 @@ impl OwnedTableSource {
 
     /// Removes a row by [`RowId`]. Its ID will never be recycled (anti-ABA guarantee).
     pub fn remove_row(&mut self, row_id: RowId) -> bool {
-        let Some(next_rev) = self.revision.checked_add(1) else {
+        let (Some(next_rev), Some(next_order_rev)) =
+            (self.revision.checked_add(1), self.order_rev.checked_add(1))
+        else {
             return false;
         };
         let Some(idx) = self.find_row_index(row_id) else {
@@ -275,6 +288,7 @@ impl OwnedTableSource {
         };
         self.rows.remove(idx);
         self.revision = next_rev;
+        self.order_rev = next_order_rev;
         true
     }
 
@@ -458,6 +472,10 @@ impl DataSource for OwnedTableSource {
     fn locate_row(&self, row: RowId) -> Option<u64> {
         self.find_row_index(row).map(|idx| idx as u64)
     }
+
+    fn order_revision(&self) -> Option<u64> {
+        Some(self.order_rev)
+    }
 }
 
 /// Mutable in-memory hierarchical / multi-occurrence DAG `TreeGrid` source.
@@ -626,14 +644,23 @@ impl OwnedTreeSource {
         }
     }
 
-    /// Applies OCC-guarded [`CellPatch`]es against the backing entities and advances revision on mutation.
+    /// Applies OCC-guarded [`CellPatch`]es against the backing entities and advances revision
+    /// only when a non-empty write actually mutated state (P2-C).
     pub fn apply_patches(&mut self, patches: &[CellPatch], atomic: bool) -> WriteOutcome {
+        if patches.is_empty() {
+            return WriteOutcome::Committed {
+                new_versions: Vec::new(),
+            };
+        }
+        let Some(next_combined) = self.combined_rev.checked_add(1) else {
+            return WriteOutcome::CancelledByBackend;
+        };
         let outcome = self.entities.apply_patches(patches, atomic);
         if matches!(
             outcome,
             WriteOutcome::Committed { .. } | WriteOutcome::PartialCommit { .. }
         ) {
-            self.combined_rev = self.combined_rev.saturating_add(1);
+            self.combined_rev = next_combined;
         }
         outcome
     }

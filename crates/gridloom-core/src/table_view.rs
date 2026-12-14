@@ -10,6 +10,12 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+
+#[cfg(not(target_has_atomic = "64"))]
+use core::sync::atomic::AtomicU32;
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::AtomicU64;
 
 use crate::axis::{
     AnchorMode, MAX_RESIDENT_ROWS, RowAxis, RowMeasurementStore, ScrollAnchorState,
@@ -24,7 +30,7 @@ use crate::edit::{CellPatch, DuplicateTargetPolicy, HistoryOwner, dedup_batch_pa
 use crate::error::{CapacityError, GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
-    Viewport, compute_frame_requirements, hit_test as raw_hit_test,
+    RowIdentityMode, Viewport, compute_frame_requirements, hit_test as raw_hit_test,
     project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
 };
 use crate::id::{
@@ -47,6 +53,70 @@ const DEFAULT_MIN_CENTER_SUBPX: u64 = 120 * SUBPX_PER_PX as u64;
 const DEFAULT_HANDLE_HALF_WIDTH_SUBPX: u32 = 4 * SUBPX_PER_PX;
 const DEFAULT_CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_PAGE_IN_FLIGHT: usize = 16;
+
+fn next_view_instance_id() -> u64 {
+    #[cfg(target_has_atomic = "64")]
+    {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        u64::from(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedAnchor {
+    FlatRow {
+        row: RowId,
+        intra_offset_subpx: u64,
+    },
+    TreeOccurrence {
+        occurrence: OccurrenceId,
+        intra_offset_subpx: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrderRevState {
+    Unbound,
+    Opaque,
+    Tracked(u64),
+}
+
+fn validate_hit_against_prepared(
+    prepared: Option<&PreparedView>,
+    hit: &HitTarget,
+) -> Result<(), PlanError> {
+    let HitTarget::BodyCell {
+        identity_mode,
+        rank,
+        key,
+        ..
+    } = *hit
+    else {
+        return Ok(());
+    };
+    let Some(view) = prepared else {
+        return Err(PlanError::StaleFrameToken);
+    };
+    let expected_mode = if view.is_identity_flat() {
+        RowIdentityMode::IdentityFlat
+    } else {
+        RowIdentityMode::Materialized
+    };
+    if identity_mode != expected_mode {
+        return Err(PlanError::StaleFrameToken);
+    }
+    if expected_mode == RowIdentityMode::Materialized
+        && view.materialized_display_key_at(rank) != key
+    {
+        return Err(PlanError::StaleFrameToken);
+    }
+    Ok(())
+}
 
 fn toggle_sort_in_query(
     columns: &[ColumnDef],
@@ -112,6 +182,14 @@ fn compile_solved_headers(
     Ok(compile_headers_for_schema(&all_ids, &leaves, groups)?)
 }
 
+fn display_order_ids(solved: &SolvedColumns) -> Vec<ColId> {
+    solved.cols.iter().map(|c| c.col_id).collect()
+}
+
+fn display_order_differs_from_ids(old: &[ColId], new: &SolvedColumns) -> bool {
+    old.len() != new.cols.len() || old.iter().zip(new.cols.iter()).any(|(&a, b)| a != b.col_id)
+}
+
 fn display_order_changed(old: &SolvedColumns, new: &SolvedColumns) -> bool {
     old.cols.len() != new.cols.len()
         || old
@@ -124,6 +202,7 @@ fn display_order_changed(old: &SolvedColumns, new: &SolvedColumns) -> bool {
 /// Lightweight headless flat-table view without tree expansion, editing, or undo machinery.
 #[derive(Debug)]
 pub struct TableView {
+    instance_id: u64,
     columns: Vec<ColumnDef>,
     header_groups: Vec<ColumnGroup>,
     manual_widths: Vec<(ColId, u32)>,
@@ -159,6 +238,7 @@ impl TableView {
         )?;
         let compiled_headers = compile_solved_headers(&columns, &solved_columns, &[])?;
         Ok(Self {
+            instance_id: next_view_instance_id(),
             columns,
             header_groups: Vec::new(),
             manual_widths: Vec::new(),
@@ -238,6 +318,7 @@ impl TableView {
         let next_view_epoch = self.view_epoch.saturating_add(1);
         let next_frame_id = self.frame_id.saturating_add(1);
         let epochs = ViewEpochs {
+            instance_id: self.instance_id,
             view_epoch: next_view_epoch,
             layout_epoch: self.layout_epoch,
             frame_id: next_frame_id,
@@ -274,6 +355,7 @@ impl TableView {
     fn current_token(&self) -> FrameToken {
         self.prepared.as_ref().map_or(
             FrameToken {
+                instance_id: self.instance_id,
                 source: SourceId(0),
                 data_rev: 0,
                 topology_rev: 0,
@@ -282,6 +364,7 @@ impl TableView {
                 frame_id: self.frame_id,
             },
             |p| FrameToken {
+                instance_id: self.instance_id,
                 layout_epoch: self.layout_epoch,
                 frame_id: self.frame_id,
                 ..p.token()
@@ -322,13 +405,20 @@ impl TableView {
         raw_hit_test(snapshot, phys_x, phys_y)
     }
 
-    /// Resolves a hit target against a live `&dyn DataSource` lease with token validation.
+    /// Resolves a hit target against a live `&dyn DataSource` lease with token and view-identity validation.
     pub fn resolve_hit(
         &self,
         source: &dyn DataSource,
         hit: HitTarget,
     ) -> Result<Option<ResolvedHit>, PlanError> {
-        raw_resolve_hit(source, hit, self.current_token())
+        let current = self.current_token();
+        if let HitTarget::BodyCell { token, .. } = hit
+            && token != current
+        {
+            return Err(PlanError::StaleFrameToken);
+        }
+        validate_hit_against_prepared(self.prepared.as_ref(), &hit)?;
+        raw_resolve_hit(source, hit, current)
     }
 }
 
@@ -339,10 +429,13 @@ impl TableView {
 /// Never retains references to host data (`Send + Sync`, zero business generics).
 #[derive(Debug)]
 pub struct GridEngine {
+    instance_id: u64,
     columns: Vec<ColumnDef>,
     header_groups: Vec<ColumnGroup>,
     manual_widths: BTreeMap<ColId, u32>,
     preview_width: Option<(ColId, u32)>,
+    pre_preview_committed_order: Option<Vec<ColId>>,
+    pre_preview_scroll_x: Option<SubPx>,
     min_center_subpx: u64,
     solved_columns: SolvedColumns,
     compiled_headers: CompiledHeaders,
@@ -352,12 +445,13 @@ pub struct GridEngine {
     prepared: Option<PreparedView>,
     prepared_filter: Option<FilterId>,
     last_caps: Option<SourceCapabilities>,
+    last_order_rev: OrderRevState,
     row_axis: RowAxis,
     measurements: RowMeasurementStore,
     default_row_height_subpx: u32,
     anchor_mode: AnchorMode,
     scroll_anchor: Option<ScrollAnchorState>,
-    cached_anchor_row: Option<(RowId, u64)>,
+    cached_anchor: Option<CachedAnchor>,
     cached_focus_rank: Option<(FocusTarget, ViewRank)>,
     cached_edit_rank: Option<(EditSessionId, ViewRank)>,
     viewport: Viewport,
@@ -391,10 +485,13 @@ impl GridEngine {
         )?;
         let compiled_headers = compile_solved_headers(&columns, &solved_columns, &[])?;
         Ok(Self {
+            instance_id: next_view_instance_id(),
             columns,
             header_groups: Vec::new(),
             manual_widths: BTreeMap::new(),
             preview_width: None,
+            pre_preview_committed_order: None,
+            pre_preview_scroll_x: None,
             min_center_subpx: DEFAULT_MIN_CENTER_SUBPX,
             solved_columns,
             compiled_headers,
@@ -404,12 +501,13 @@ impl GridEngine {
             prepared: None,
             prepared_filter: None,
             last_caps: None,
+            last_order_rev: OrderRevState::Unbound,
             row_axis,
             measurements,
             default_row_height_subpx,
             anchor_mode: AnchorMode::Anchor,
             scroll_anchor: None,
-            cached_anchor_row: None,
+            cached_anchor: None,
             cached_focus_rank: None,
             cached_edit_rank: None,
             viewport,
@@ -471,7 +569,7 @@ impl GridEngine {
     pub fn with_min_center_subpx(mut self, min_center_subpx: u64) -> Result<Self, GridError> {
         let old_min = self.min_center_subpx;
         self.min_center_subpx = min_center_subpx;
-        if let Err(err) = self.recompute_columns(true) {
+        if let Err(err) = self.recompute_columns(true, false) {
             self.min_center_subpx = old_min;
             return Err(err);
         }
@@ -549,6 +647,7 @@ impl GridEngine {
 
     pub fn epochs(&self) -> ViewEpochs {
         ViewEpochs {
+            instance_id: self.instance_id,
             view_epoch: self.view_epoch,
             layout_epoch: self.layout_epoch,
             frame_id: self.frame_id,
@@ -598,38 +697,69 @@ impl GridEngine {
         self.viewport.scroll_y = SubPx(self.viewport.scroll_y.0.min(max_y));
     }
 
-    /// Captures the current top visible row as a scroll anchor (preserving real `RowId` when a lease is available).
-    fn capture_scroll_anchor_with_source(&mut self, source: Option<&dyn DataSource>) {
+    /// Purely computes the current top visible row scroll anchor without mutating `self` (P1-L, P1-P).
+    fn compute_scroll_anchor(
+        &self,
+        source: Option<&dyn DataSource>,
+    ) -> (Option<ScrollAnchorState>, Option<CachedAnchor>) {
         let Some(prepared) = &self.prepared else {
-            self.scroll_anchor = None;
-            self.cached_anchor_row = None;
-            return;
+            return (None, None);
         };
         let Some((rank, intra)) = self.row_axis.locate(self.viewport.scroll_y) else {
-            self.scroll_anchor = None;
-            self.cached_anchor_row = None;
-            return;
+            return (None, None);
         };
         if let Some(info) = prepared.row_info(ViewRank(rank), source) {
-            self.scroll_anchor = Some(ScrollAnchorState {
+            let state = ScrollAnchorState {
                 key: info.key,
                 sticky_ref_subpx: 0,
                 intra_offset_subpx: intra.0,
-            });
-            self.cached_anchor_row = info.row.map(|row_id| (row_id, intra.0));
-        } else {
-            self.scroll_anchor =
-                prepared
-                    .display_key_at(ViewRank(rank))
-                    .map(|key| ScrollAnchorState {
-                        key,
-                        sticky_ref_subpx: 0,
+            };
+            let cached = if prepared.is_tree() {
+                info.key
+                    .occurrence()
+                    .map(|occurrence| CachedAnchor::TreeOccurrence {
+                        occurrence,
                         intra_offset_subpx: intra.0,
-                    });
-            self.cached_anchor_row = prepared
-                .row_id_at(ViewRank(rank))
-                .map(|row_id| (row_id, intra.0));
+                    })
+            } else {
+                info.row.map(|row| CachedAnchor::FlatRow {
+                    row,
+                    intra_offset_subpx: intra.0,
+                })
+            };
+            (Some(state), cached)
+        } else {
+            let state = prepared
+                .display_key_at(ViewRank(rank))
+                .map(|key| ScrollAnchorState {
+                    key,
+                    sticky_ref_subpx: 0,
+                    intra_offset_subpx: intra.0,
+                });
+            let cached = if prepared.is_tree() {
+                state.and_then(|s| s.key.occurrence()).map(|occurrence| {
+                    CachedAnchor::TreeOccurrence {
+                        occurrence,
+                        intra_offset_subpx: intra.0,
+                    }
+                })
+            } else {
+                prepared
+                    .row_id_at(ViewRank(rank))
+                    .map(|row| CachedAnchor::FlatRow {
+                        row,
+                        intra_offset_subpx: intra.0,
+                    })
+            };
+            (state, cached)
         }
+    }
+
+    /// Captures the current top visible row as a scroll anchor (preserving real `RowId` or tree `OccurrenceId`).
+    fn capture_scroll_anchor_with_source(&mut self, source: Option<&dyn DataSource>) {
+        let (anchor, cached) = self.compute_scroll_anchor(source);
+        self.scroll_anchor = anchor;
+        self.cached_anchor = cached;
     }
 
     /// Updates viewport parameters, re-solving column widths if the width changed.
@@ -647,7 +777,7 @@ impl GridEngine {
         let prev_vp = self.viewport;
         self.viewport = viewport;
         if width_changed {
-            if let Err(err) = self.recompute_columns(true) {
+            if let Err(err) = self.recompute_columns(true, false) {
                 self.viewport = prev_vp;
                 return Err(err);
             }
@@ -717,8 +847,16 @@ impl GridEngine {
         solved: SolvedColumns,
         compiled: CompiledHeaders,
         bump_layout_epoch: bool,
+        is_preview: bool,
     ) {
-        let order_changed = display_order_changed(&self.solved_columns, &solved);
+        let order_changed = if is_preview {
+            false
+        } else if let Some(baseline) = self.pre_preview_committed_order.take() {
+            self.pre_preview_scroll_x = None;
+            display_order_differs_from_ids(&baseline, &solved)
+        } else {
+            display_order_changed(&self.solved_columns, &solved)
+        };
         self.solved_columns = solved;
         self.compiled_headers = compiled;
         if bump_layout_epoch {
@@ -734,15 +872,19 @@ impl GridEngine {
         self.clamp_scroll();
     }
 
-    fn recompute_columns(&mut self, bump_layout_epoch: bool) -> Result<(), GridError> {
+    fn recompute_columns(
+        &mut self,
+        bump_layout_epoch: bool,
+        is_preview: bool,
+    ) -> Result<(), GridError> {
         let overrides = self.effective_width_overrides();
         let (solved, compiled) = self.solve_candidate_columns(&self.columns, &overrides)?;
-        self.commit_solved_columns(solved, compiled, bump_layout_epoch);
+        self.commit_solved_columns(solved, compiled, bump_layout_epoch, is_preview);
         Ok(())
     }
 
-    /// Sets a live column resize preview without mutating committed `manual_widths` or invalidating
-    /// the active resize gesture's `layout_epoch`.
+    /// Sets a live column resize preview without mutating committed `manual_widths`,
+    /// bumping `layout_epoch`, or permanently clearing visual selections if pin demotion occurs (P1-Q).
     pub fn preview_column_width(
         &mut self,
         col_id: ColId,
@@ -755,23 +897,50 @@ impl GridEngine {
             return Err(GridError::InvalidInput);
         }
         let prev = self.preview_width;
+        let prev_baseline = self.pre_preview_committed_order.clone();
+        let prev_scroll_x = self.pre_preview_scroll_x;
+        if self.pre_preview_committed_order.is_none() {
+            self.pre_preview_committed_order = Some(display_order_ids(&self.solved_columns));
+            self.pre_preview_scroll_x = Some(self.viewport.scroll_x);
+        }
         self.preview_width = Some((col_id, width_subpx));
-        if let Err(err) = self.recompute_columns(false) {
+        if let Err(err) = self.recompute_columns(false, true) {
             self.preview_width = prev;
+            self.pre_preview_committed_order = prev_baseline;
+            self.pre_preview_scroll_x = prev_scroll_x;
             return Err(err);
         }
         Ok(())
     }
 
-    /// Cancels any live column resize preview, losslessly restoring `Flex`, `Auto`, or the prior manual width.
+    /// Cancels any active live column resize preview, losslessly restoring `Flex`, `Auto`,
+    /// the pre-drag horizontal scroll position, and intact visual selections.
     pub fn cancel_column_width_preview(&mut self) -> Result<(), GridError> {
         if self.preview_width.is_none() {
             return Ok(());
         }
         let prev = self.preview_width.take();
-        if let Err(err) = self.recompute_columns(false) {
+        let saved_scroll_x = self.pre_preview_scroll_x;
+        if let Err(err) = self.recompute_columns(false, true) {
             self.preview_width = prev;
             return Err(err);
+        }
+        self.pre_preview_committed_order = None;
+        self.pre_preview_scroll_x = None;
+        if let Some(sx) = saved_scroll_x {
+            self.viewport.scroll_x = sx;
+            self.clamp_scroll();
+        }
+        Ok(())
+    }
+
+    /// Cancels a live resize preview only if it belongs to `col_id` (P2-D).
+    pub fn cancel_column_width_preview_for(&mut self, col_id: ColId) -> Result<(), GridError> {
+        if self
+            .preview_width
+            .is_some_and(|(active_col, _)| active_col == col_id)
+        {
+            self.cancel_column_width_preview()?;
         }
         Ok(())
     }
@@ -786,7 +955,7 @@ impl GridEngine {
         }
         let prev_manual = self.manual_widths.insert(col_id, width_subpx);
         let prev_preview = self.preview_width.take();
-        if let Err(err) = self.recompute_columns(true) {
+        if let Err(err) = self.recompute_columns(true, false) {
             match prev_manual {
                 Some(w) => {
                     self.manual_widths.insert(col_id, w);
@@ -801,15 +970,27 @@ impl GridEngine {
         Ok(())
     }
 
-    /// Clears any manual width override for a column and restores its `WidthPolicy`.
+    /// Clears any manual width override for a column and restores its `WidthPolicy` (P2-D).
     pub fn clear_column_width(&mut self, col_id: ColId) -> Result<(), GridError> {
+        if !self.columns.iter().any(|c| c.id == col_id) {
+            return Err(GridError::InvalidInput);
+        }
         let prev_manual = self.manual_widths.remove(&col_id);
-        let prev_preview = self.preview_width.take();
-        if let Err(err) = self.recompute_columns(true) {
+        let cleared_preview = self
+            .preview_width
+            .is_some_and(|(active_col, _)| active_col == col_id);
+        let prev_preview = if cleared_preview {
+            self.preview_width.take()
+        } else {
+            None
+        };
+        if let Err(err) = self.recompute_columns(true, false) {
             if let Some(w) = prev_manual {
                 self.manual_widths.insert(col_id, w);
             }
-            self.preview_width = prev_preview;
+            if cleared_preview {
+                self.preview_width = prev_preview;
+            }
             return Err(err);
         }
         Ok(())
@@ -828,7 +1009,7 @@ impl GridEngine {
         let overrides = self.effective_width_overrides();
         let (solved, compiled) = self.solve_candidate_columns(&candidate, &overrides)?;
         self.columns = candidate;
-        self.commit_solved_columns(solved, compiled, true);
+        self.commit_solved_columns(solved, compiled, true, false);
         Ok(())
     }
 
@@ -845,7 +1026,7 @@ impl GridEngine {
         let overrides = self.effective_width_overrides();
         let (solved, compiled) = self.solve_candidate_columns(&candidate, &overrides)?;
         self.columns = candidate;
-        self.commit_solved_columns(solved, compiled, true);
+        self.commit_solved_columns(solved, compiled, true, false);
         Ok(())
     }
 
@@ -866,7 +1047,7 @@ impl GridEngine {
         let overrides = self.effective_width_overrides();
         let (solved, compiled) = self.solve_candidate_columns(&candidate, &overrides)?;
         self.columns = candidate;
-        self.commit_solved_columns(solved, compiled, true);
+        self.commit_solved_columns(solved, compiled, true, false);
         Ok(())
     }
 
@@ -982,12 +1163,21 @@ impl GridEngine {
         occurrence: OccurrenceId,
         height_subpx: u32,
     ) -> Result<(), GridError> {
+        // Reject overrides on axes exceeding dense resident capacity BEFORE polluting measurements (P1-N).
+        if self.row_axis.len() > MAX_RESIDENT_ROWS as u64
+            || self
+                .prepared
+                .as_ref()
+                .is_some_and(|p| p.row_count() > MAX_RESIDENT_ROWS as u64)
+        {
+            return Err(OverflowError::RowCountLimit.into());
+        }
         // Validate height & apply axis mutation BEFORE committing to measurements store (P1-16).
         let rank_opt = self.locate_occurrence_rank(source, occurrence);
         let mut candidate_store = self.measurements.clone();
         candidate_store.set_override(occurrence, height_subpx)?;
         if let Some(rank) = rank_opt {
-            self.apply_rank_height_and_reconcile(rank, height_subpx)?;
+            self.apply_rank_height_and_reconcile(source, rank, height_subpx)?;
         }
         self.measurements = candidate_store;
         self.frame_id = self.frame_id.saturating_add(1);
@@ -996,11 +1186,35 @@ impl GridEngine {
 
     /// Clears an explicit user height override transactionally.
     pub fn clear_row_height_override(&mut self, occurrence: OccurrenceId) -> Result<(), GridError> {
+        self.clear_row_height_override_inner(None, occurrence)
+    }
+
+    /// Clears an explicit user height override using a live read lease so `IdentityFlat` rows and
+    /// scroll anchors reconcile symmetrically (P1-M).
+    pub fn clear_row_height_override_with_source(
+        &mut self,
+        source: &dyn DataSource,
+        occurrence: OccurrenceId,
+    ) -> Result<(), GridError> {
+        if let Some(prepared) = &self.prepared {
+            prepared.validate_lease(source)?;
+        }
+        self.clear_row_height_override_inner(Some(source), occurrence)
+    }
+
+    fn clear_row_height_override_inner(
+        &mut self,
+        source: Option<&dyn DataSource>,
+        occurrence: OccurrenceId,
+    ) -> Result<(), GridError> {
         let mut candidate_store = self.measurements.clone();
         candidate_store.clear_override(occurrence);
-        let fallback = candidate_store.latest_height_for(occurrence);
-        if let Some(rank) = self.locate_occurrence_rank(None, occurrence) {
-            self.apply_rank_height_and_reconcile(rank, fallback)?;
+        let fallback = self.active_source.map_or_else(
+            || candidate_store.latest_height_for(occurrence),
+            |src| candidate_store.latest_height_for_source(src, occurrence),
+        );
+        if let Some(rank) = self.locate_occurrence_rank(source, occurrence) {
+            self.apply_rank_height_and_reconcile(source, rank, fallback)?;
         }
         self.measurements = candidate_store;
         self.frame_id = self.frame_id.saturating_add(1);
@@ -1023,16 +1237,52 @@ impl GridEngine {
         height_subpx: u32,
         reported: bool,
     ) -> Result<bool, GridError> {
+        self.record_row_measurement_inner(None, key, height_subpx, reported)
+    }
+
+    /// Ingests a host row measurement under a validated read lease so `IdentityFlat` rows and
+    /// scroll anchors reconcile symmetrically (P1-M).
+    pub fn record_row_measurement_with_source(
+        &mut self,
+        source: &dyn DataSource,
+        key: MeasurementKey,
+        height_subpx: u32,
+        reported: bool,
+    ) -> Result<bool, GridError> {
+        if let Some(prepared) = &self.prepared {
+            prepared.validate_lease(source)?;
+        }
+        if key.source != source.source_id() {
+            return Ok(false);
+        }
+        self.record_row_measurement_inner(Some(source), key, height_subpx, reported)
+    }
+
+    fn record_row_measurement_inner(
+        &mut self,
+        source: Option<&dyn DataSource>,
+        key: MeasurementKey,
+        height_subpx: u32,
+        reported: bool,
+    ) -> Result<bool, GridError> {
         if self.active_source.is_some_and(|src| src != key.source) {
             return Ok(false);
+        }
+        if self.row_axis.len() > MAX_RESIDENT_ROWS as u64
+            || self
+                .prepared
+                .as_ref()
+                .is_some_and(|p| p.row_count() > MAX_RESIDENT_ROWS as u64)
+        {
+            return Err(OverflowError::RowCountLimit.into());
         }
         let mut candidate_store = self.measurements.clone();
         if !candidate_store.insert_measurement(key, height_subpx, reported) {
             return Ok(false);
         }
         let effective = candidate_store.height_for(key);
-        if let Some(rank) = self.locate_occurrence_rank(None, key.occurrence) {
-            self.apply_rank_height_and_reconcile(rank, effective)?;
+        if let Some(rank) = self.locate_occurrence_rank(source, key.occurrence) {
+            self.apply_rank_height_and_reconcile(source, rank, effective)?;
         }
         self.measurements = candidate_store;
         self.frame_id = self.frame_id.saturating_add(1);
@@ -1060,10 +1310,11 @@ impl GridEngine {
 
     fn apply_rank_height_and_reconcile(
         &mut self,
+        source: Option<&dyn DataSource>,
         rank: ViewRank,
         height_subpx: u32,
     ) -> Result<(), GridError> {
-        let anchor_pair = self.resolve_anchor_rank(None);
+        let anchor_pair = self.resolve_anchor_rank(source);
         self.row_axis.set_height(rank.0, height_subpx)?;
         let body_h = self.viewport_body_height_subpx();
         self.viewport.scroll_y = reconcile_scroll_anchor(
@@ -1074,7 +1325,7 @@ impl GridEngine {
             anchor_pair,
             0,
         );
-        self.capture_scroll_anchor_with_source(None);
+        self.capture_scroll_anchor_with_source(source);
         Ok(())
     }
 
@@ -1088,34 +1339,55 @@ impl GridEngine {
         {
             return Some((rank.0, anchor));
         }
-        if let Some((row_id, intra)) = self.cached_anchor_row {
-            let occ = OccurrenceId::from_flat_row(row_id);
-            if let Some(rank) = prepared.locate_display_key(DisplayKey::Data(occ)) {
-                return Some((
-                    rank.0,
-                    ScrollAnchorState {
-                        key: DisplayKey::Data(occ),
-                        sticky_ref_subpx: 0,
-                        intra_offset_subpx: intra,
-                    },
-                ));
+        match self.cached_anchor {
+            Some(CachedAnchor::TreeOccurrence {
+                occurrence,
+                intra_offset_subpx,
+            }) if prepared.is_tree() => prepared
+                .locate_display_key(DisplayKey::Data(occurrence))
+                .map(|rank| {
+                    (
+                        rank.0,
+                        ScrollAnchorState {
+                            key: DisplayKey::Data(occurrence),
+                            sticky_ref_subpx: 0,
+                            intra_offset_subpx,
+                        },
+                    )
+                }),
+            Some(CachedAnchor::FlatRow {
+                row,
+                intra_offset_subpx,
+            }) if !prepared.is_tree() => {
+                let occ = OccurrenceId::from_flat_row(row);
+                if let Some(rank) = prepared.locate_display_key(DisplayKey::Data(occ)) {
+                    return Some((
+                        rank.0,
+                        ScrollAnchorState {
+                            key: DisplayKey::Data(occ),
+                            sticky_ref_subpx: 0,
+                            intra_offset_subpx,
+                        },
+                    ));
+                }
+                if prepared.is_identity_flat()
+                    && let Some(src) = source
+                    && let Some(ordinal) = src.locate_row(row)
+                    && ordinal < prepared.row_count()
+                {
+                    return Some((
+                        ordinal,
+                        ScrollAnchorState {
+                            key: DisplayKey::Data(occ),
+                            sticky_ref_subpx: 0,
+                            intra_offset_subpx,
+                        },
+                    ));
+                }
+                None
             }
-            if prepared.is_identity_flat()
-                && let Some(src) = source
-                && let Some(ordinal) = src.locate_row(row_id)
-                && ordinal < prepared.row_count()
-            {
-                return Some((
-                    ordinal,
-                    ScrollAnchorState {
-                        key: DisplayKey::Data(occ),
-                        sticky_ref_subpx: 0,
-                        intra_offset_subpx: intra,
-                    },
-                ));
-            }
+            _ => None,
         }
-        None
     }
 
     fn refresh_resident_caches(&mut self, source: &dyn DataSource) {
@@ -1168,12 +1440,14 @@ impl GridEngine {
             }
         }
 
-        // Capture scroll anchor using the live lease only when staying on the same source.
-        if !source_changed {
-            self.capture_scroll_anchor_with_source(Some(source));
-        }
+        // Purely compute scroll anchor candidate BEFORE fallible steps (P1-L).
+        let pre_prepare_anchor = if source_changed {
+            (None, None)
+        } else {
+            self.compute_scroll_anchor(Some(source))
+        };
 
-        // 2. Build candidate tree expansion & determine whether `view_epoch` actually advances (P1-22).
+        // 2. Build candidate tree expansion & determine whether `view_epoch` actually advances (P1-H, P1-22).
         let mut candidate_expansion = if source_changed {
             let mut fresh = TreeExpansionState::new(self.configured_expand_depth);
             fresh.sync_filter(self.query.filter.as_ref().map(|(id, _)| *id));
@@ -1191,8 +1465,19 @@ impl GridEngine {
                 || p.token().data_rev != source.revision()
                 || p.token().topology_rev != topo_rev
         });
+        let incoming_order_rev = source
+            .order_revision()
+            .map_or(OrderRevState::Opaque, OrderRevState::Tracked);
+        let order_rev_changed = match (self.last_order_rev, incoming_order_rev) {
+            (OrderRevState::Tracked(prev), OrderRevState::Tracked(curr)) => prev != curr,
+            // Unknown/opaque source ordering: conservatively treat any data revision change as a possible reorder.
+            (_, OrderRevState::Opaque) => data_changed,
+            (OrderRevState::Unbound | OrderRevState::Opaque, OrderRevState::Tracked(_)) => true,
+            (_, OrderRevState::Unbound) => unreachable!("incoming_order_rev is never Unbound"),
+        };
         let order_may_change = source_changed
             || self.view_dirty
+            || order_rev_changed
             || (data_changed
                 && (!self.query.sort.is_empty()
                     || self.query.filter.is_some()
@@ -1205,6 +1490,7 @@ impl GridEngine {
         };
         let next_frame_id = self.frame_id.saturating_add(1);
         let epochs = ViewEpochs {
+            instance_id: self.instance_id,
             view_epoch: next_view_epoch,
             layout_epoch: self.layout_epoch,
             frame_id: next_frame_id,
@@ -1231,6 +1517,7 @@ impl GridEngine {
                 &self.query,
                 Some(&candidate_expansion),
                 ViewEpochs {
+                    instance_id: self.instance_id,
                     view_epoch: final_view_epoch,
                     layout_epoch: self.layout_epoch,
                     frame_id: next_frame_id,
@@ -1238,53 +1525,63 @@ impl GridEngine {
             )?
         };
 
-        let next_axis = if source_changed || !self.measurements.has_resolved_heights() {
-            RowAxis::fixed(row_count, self.default_row_height_subpx)?
-        } else {
-            if row_count > MAX_RESIDENT_ROWS as u64 {
-                return Err(OverflowError::RowCountLimit.into());
-            }
-            let count = usize::try_from(row_count).map_err(|_| OverflowError::RowCountLimit)?;
-            let mut heights = Vec::new();
-            heights
-                .try_reserve_exact(count)
-                .map_err(|_| OverflowError::RowCountLimit)?;
-            for r in 0..row_count {
-                let h = match candidate_prepared.row_info(ViewRank(r), Some(source)) {
-                    Some(info) => match info.key {
-                        DisplayKey::Data(occ) => self.measurements.latest_height_for(occ),
-                        DisplayKey::Group(_) | DisplayKey::Gap { .. } => {
-                            self.default_row_height_subpx
-                        }
-                    },
-                    None => self.default_row_height_subpx,
-                };
-                heights.push(h);
-            }
-            RowAxis::chunked_from_heights(&heights)?
-        };
+        let next_axis =
+            if source_changed || !self.measurements.has_resolved_heights_for(incoming_source) {
+                RowAxis::fixed(row_count, self.default_row_height_subpx)?
+            } else {
+                if row_count > MAX_RESIDENT_ROWS as u64 {
+                    return Err(OverflowError::RowCountLimit.into());
+                }
+                let count = usize::try_from(row_count).map_err(|_| OverflowError::RowCountLimit)?;
+                let mut heights = Vec::new();
+                heights
+                    .try_reserve_exact(count)
+                    .map_err(|_| OverflowError::RowCountLimit)?;
+                for r in 0..row_count {
+                    let h = match candidate_prepared.row_info(ViewRank(r), Some(source)) {
+                        Some(info) => match info.key {
+                            DisplayKey::Data(occ) => self
+                                .measurements
+                                .latest_height_for_source(incoming_source, occ),
+                            DisplayKey::Group(_) | DisplayKey::Gap { .. } => {
+                                self.default_row_height_subpx
+                            }
+                        },
+                        None => self.default_row_height_subpx,
+                    };
+                    heights.push(h);
+                }
+                RowAxis::chunked_from_heights(&heights)?
+            };
 
         // 4. All fallible work succeeded — commit atomically!
         if source_changed {
             self.interaction.on_source_changed(effects)?;
             self.measurements.clear();
             self.scroll_anchor = None;
-            self.cached_anchor_row = None;
+            self.cached_anchor = None;
             self.cached_focus_rank = None;
             self.cached_edit_rank = None;
             self.viewport.scroll_x = SubPx::ZERO;
             self.viewport.scroll_y = SubPx::ZERO;
             self.page_tracker.clear();
-        } else if final_view_epoch != self.view_epoch {
-            self.page_tracker.invalidate_context(
-                incoming_source,
-                final_view_epoch,
-                source.revision(),
-            );
+        } else {
+            // Purge any pre-registered measurements from another source on first bind (P1-O).
+            self.measurements.retain_source(incoming_source);
+            self.scroll_anchor = pre_prepare_anchor.0;
+            self.cached_anchor = pre_prepare_anchor.1;
+            if data_changed || final_view_epoch != self.view_epoch {
+                self.page_tracker.invalidate_context(
+                    incoming_source,
+                    final_view_epoch,
+                    source.revision(),
+                );
+            }
         }
 
         self.active_source = Some(incoming_source);
         self.last_caps = Some(source.capabilities());
+        self.last_order_rev = incoming_order_rev;
         self.tree_expansion = candidate_expansion;
         self.prepared_filter = self.query.filter.as_ref().map(|(id, _)| *id);
         self.view_epoch = final_view_epoch;
@@ -1315,6 +1612,7 @@ impl GridEngine {
     fn current_token(&self) -> FrameToken {
         self.prepared.as_ref().map_or(
             FrameToken {
+                instance_id: self.instance_id,
                 source: self.active_source.unwrap_or(SourceId(0)),
                 data_rev: 0,
                 topology_rev: 0,
@@ -1323,6 +1621,7 @@ impl GridEngine {
                 frame_id: self.frame_id,
             },
             |p| FrameToken {
+                instance_id: self.instance_id,
                 layout_epoch: self.layout_epoch,
                 frame_id: self.frame_id,
                 ..p.token()
@@ -1436,13 +1735,20 @@ impl GridEngine {
         raw_hit_test(snapshot, phys_x, phys_y)
     }
 
-    /// Resolves a hit target against a live `&dyn DataSource` lease.
+    /// Resolves a hit target against a live `&dyn DataSource` lease with instance and view-identity validation.
     pub fn resolve_hit(
         &self,
         source: &dyn DataSource,
         hit: HitTarget,
     ) -> Result<Option<ResolvedHit>, PlanError> {
-        raw_resolve_hit(source, hit, self.current_token())
+        let current = self.current_token();
+        if let HitTarget::BodyCell { token, .. } = hit
+            && token != current
+        {
+            return Err(PlanError::StaleFrameToken);
+        }
+        validate_hit_against_prepared(self.prepared.as_ref(), &hit)?;
+        raw_resolve_hit(source, hit, current)
     }
 
     /// Translates a device-pixel coordinate into a token-stamped reducer [`HitHint`] under a short read lease.
@@ -1508,10 +1814,16 @@ impl GridEngine {
                 col_id,
                 ..
             } => {
+                validate_hit_against_prepared(self.prepared.as_ref(), &target)?;
                 let Some(resolved) = raw_resolve_hit(source, target, current)? else {
                     return Ok(HitHint::Empty);
                 };
                 let Some(col_def) = self.columns.iter().find(|c| c.id == col_id) else {
+                    return Ok(HitHint::Empty);
+                };
+                // Read per-field version for VersionScope::Field sources (defaults to record_version).
+                let Read::Value(version) = source.field_version(resolved.row_id, col_def.field)
+                else {
                     return Ok(HitHint::Empty);
                 };
                 let resolved_key = key.unwrap_or(DisplayKey::Data(OccurrenceId::from_flat_row(
@@ -1524,7 +1836,7 @@ impl GridEngine {
                     rank,
                     key: resolved_key,
                     row: resolved.row_id,
-                    version: resolved.version,
+                    version,
                     display_col,
                     col_id,
                     field: col_def.field,
@@ -1532,6 +1844,58 @@ impl GridEngine {
                 })
             }
         }
+    }
+
+    /// Resolves the currently focused row/cell into a token-stamped [`HitHint::BodyCell`]
+    /// under a validated read lease so keyboard inputs (`F2`, type-to-edit, `Space` select)
+    /// operate with the same anti-ABA guarantees as pointer hits.
+    pub fn focus_hit_hint(&self, source: &dyn DataSource) -> Result<HitHint, PlanError> {
+        let Some(prepared) = &self.prepared else {
+            return Ok(HitHint::Empty);
+        };
+        prepared.validate_lease(source)?;
+        let (occ, col_id) = match self.interaction.selection.focus {
+            FocusTarget::Cell {
+                key: DisplayKey::Data(occ),
+                col,
+            } => (occ, col),
+            FocusTarget::Row(DisplayKey::Data(occ)) => {
+                let Some(first) = self.solved_columns.cols.first() else {
+                    return Ok(HitHint::Empty);
+                };
+                (occ, first.col_id)
+            }
+            _ => return Ok(HitHint::Empty),
+        };
+        let Some(rank) = self.locate_occurrence_rank(Some(source), occ) else {
+            return Ok(HitHint::Empty);
+        };
+        let Some(row) = prepared.row_info(rank, Some(source)).and_then(|i| i.row) else {
+            return Ok(HitHint::Empty);
+        };
+        let Some(col_idx) = self.solved_columns.col_index_by_id(col_id) else {
+            return Ok(HitHint::Empty);
+        };
+        let display_col = self.solved_columns.cols[col_idx].display_index;
+        let Some(col_def) = self.columns.iter().find(|c| c.id == col_id) else {
+            return Ok(HitHint::Empty);
+        };
+        let Read::Value(version) = source.field_version(row, col_def.field) else {
+            return Ok(HitHint::Empty);
+        };
+        let editable =
+            col_def.flags.contains(ColumnFlags::EDITABLE) && source.capabilities().revisioned_write;
+        Ok(HitHint::BodyCell {
+            token: self.current_token(),
+            rank,
+            key: DisplayKey::Data(occ),
+            row,
+            version,
+            display_col,
+            col_id,
+            field: col_def.field,
+            editable,
+        })
     }
 
     /// Reduces one normalized input atomically into bounded `effects`.
@@ -1602,8 +1966,8 @@ impl GridEngine {
                 self.set_column_width(col, width_subpx)?;
                 Ok(true)
             }
-            Effect::ColumnResizeCancel { .. } => {
-                self.cancel_column_width_preview()?;
+            Effect::ColumnResizeCancel { col, .. } => {
+                self.cancel_column_width_preview_for(col)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1725,9 +2089,6 @@ impl GridEngine {
             let Some(row_id) = info.row else {
                 return Err(GridError::IncompleteRead);
             };
-            let Read::Value(version) = source.record_version(row_id) else {
-                return Err(GridError::IncompleteRead);
-            };
             for (dc, text) in row_vals.iter().enumerate() {
                 let Some(col_idx) = (anchor_display_col as usize).checked_add(dc) else {
                     break;
@@ -1743,6 +2104,10 @@ impl GridEngine {
                 if !editable {
                     continue;
                 }
+                // Read per-field version for VersionScope::Field sources (defaults to record_version) (P1-D).
+                let Read::Value(version) = source.field_version(row_id, solved_col.field) else {
+                    return Err(GridError::IncompleteRead);
+                };
                 // Never fabricate OwnedValue::Null from Missing/Failed (P0-07 / P1-27).
                 let Read::Value(before_cell) = source.cell(row_id, solved_col.field) else {
                     return Err(GridError::IncompleteRead);
