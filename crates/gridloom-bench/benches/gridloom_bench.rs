@@ -31,6 +31,7 @@ fn bench_projection_and_hit_1m_x_200(c: &mut Criterion) {
     let token = FrameToken {
         source: SourceId(1),
         data_rev: 1,
+        topology_rev: 0,
         view_epoch: 1,
         layout_epoch: 1,
         frame_id: 1,
@@ -105,25 +106,46 @@ fn bench_projection_and_hit_1m_x_200(c: &mut Criterion) {
 }
 
 fn bench_axis_updates_1m(c: &mut Criterion) {
-    let mut axis = RowAxis::chunked_uniform(1_000_000, 24 * SUBPX_PER_PX).unwrap();
+    // P2-18: separate fresh axes + alternating height pairs so EVERY iteration mutates non-zero delta!
+    let mut point_axis = RowAxis::chunked_uniform(1_000_000, 24 * SUBPX_PER_PX).unwrap();
     c.bench_function("axis_point_height_update_1m", |b| {
         let mut idx = 0_u64;
+        let mut flip = false;
         b.iter(|| {
             idx = (idx + 7_919) % 1_000_000;
-            let h = if idx.is_multiple_of(2) {
-                32 * SUBPX_PER_PX
+            let cur = point_axis.height_at(idx).unwrap();
+            let next = if cur == 24 * SUBPX_PER_PX {
+                if flip {
+                    36 * SUBPX_PER_PX
+                } else {
+                    28 * SUBPX_PER_PX
+                }
             } else {
                 24 * SUBPX_PER_PX
             };
-            black_box(axis.set_height(black_box(idx), h).unwrap())
+            flip = !flip;
+            let delta = point_axis.set_height(black_box(idx), next).unwrap();
+            debug_assert_ne!(delta, 0);
+            black_box(delta)
         });
     });
 
-    let batch: Vec<(u64, u32)> = (0..64_u64)
-        .map(|i| (100_000 + i * 3, 28 * SUBPX_PER_PX))
+    let mut batch_axis = RowAxis::chunked_uniform(1_000_000, 24 * SUBPX_PER_PX).unwrap();
+    let batch_a: Vec<(u64, u32)> = (0..64_u64)
+        .map(|i| (100_000 + i * 17, 32 * SUBPX_PER_PX))
+        .collect();
+    let batch_b: Vec<(u64, u32)> = (0..64_u64)
+        .map(|i| (100_000 + i * 17, 24 * SUBPX_PER_PX))
         .collect();
     c.bench_function("axis_batch_64_height_update_1m", |b| {
-        b.iter(|| black_box(axis.batch_set_heights(black_box(&batch)).unwrap()));
+        let mut toggle = false;
+        b.iter(|| {
+            let batch = if toggle { &batch_b } else { &batch_a };
+            toggle = !toggle;
+            let delta = batch_axis.batch_set_heights(black_box(batch)).unwrap();
+            debug_assert_ne!(delta, 0);
+            black_box(delta)
+        });
     });
 }
 

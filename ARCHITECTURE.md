@@ -19,15 +19,20 @@ Gridloom is a pure-Rust (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`), rende
      └── Entry Points           (table_view: lightweight TableView & full GridEngine)
 ```
 
-- `gridloom-testkit`: Linear reference oracles, pixel-by-pixel DPI oracle, counting allocator (0-alloc proof), deterministic trace replay harness, and `proptest` generators.
-- `gridloom-bench`: Criterion microbenchmarks and steady-state allocation regression checks.
+- `gridloom-testkit`: Linear reference oracles, pixel-by-pixel DPI oracle, `CountingAlloc` 0-alloc steady-state gate, deterministic dual-host trace replay harness, and `proptest` invariant suites.
+- `gridloom-bench`: Criterion microbenchmarks (1M × 200 projection, hit-test, axis updates, sort, and tree filter).
 
 ## Data & Control Flow
 
-1. **Prepare phase** (`prepare(source, ...)`): Borrows an immutable, non-blocking `&dyn DataSource` (and optional `&dyn TreeTopologySource` / `&dyn BatchSource`) for a single call. Negotiates `ExecutionPlan`, executes local sort/filter/tree flattening when capabilities allow, ingests versioned row measurements, solves column widths, compiles multi-level headers, updates `AxisIndex`, and publishes an immutable `PreparedView` tagged with `FrameToken`.
-2. **Project phase** (`project_into(viewport, buffers)`): Strictly read-only, zero `DataSource` access, zero heap allocation once `FrameBuffers` satisfy `FrameRequirements`. Emits `GridViewSnapshot` containing `RowBand`, `ColBand`, `HeaderFragment`, `StickyFragment`, `SelectionFragment`, and `HitRegion` slices with watertight physical device-pixel edges.
-3. **Hit & Resolve phase** (`hit_test(snapshot, point)` + optional `resolve_hit(source, hit)`): Resolves pointer coordinates against the exact published snapshot edges in strict layer order (`EditOverlay > ResizeHandle/Capture > Header > StickyGroup > Body > Empty`).
-4. **Reduce phase** (`reduce(input, effects)`): Pure, clock-free, strongly atomic state transition. On `CapacityError`, neither internal state nor `EffectQueue` mutates. Host executes emitted `Effect`s (fetching pages, opening/parking edit overlays, writing clipboard/export sinks, applying versioned mutations) and feeds stamped replies back into `reduce` / `prepare`.
+1. **Prepare phase** (`prepare(source, ...)`): Borrows an immutable, non-blocking `&dyn DataSource` (and optional `&dyn TreeTopologySource` / `&dyn BatchSource`) for a single call. Negotiates `ExecutionPlan`, executes local sort/filter/tree flattening transactionally when capabilities allow, ingests versioned row measurements, solves column widths, compiles multi-level headers, updates `RowAxis`, and publishes an immutable `PreparedView` tagged with `FrameToken` (including `topology_rev`).
+2. **Project phase** (`project_into(buffers)`): Strictly read-only, zero `DataSource` access, zero heap allocation once `FrameBuffers` satisfy `FrameRequirements`. Emits `GridViewSnapshot` containing `RowBand`, `ColBand`, `HeaderFragment`, `StickyGroupFragment`, `SelectionFragment`, and `ResizeHandleRect` slices with watertight physical device-pixel edges.
+3. **Hit & Resolve phase** (`hit_test(snapshot, point)` + optional `resolve_hit(source, hit)`): Resolves pointer coordinates against the exact published snapshot edges in strict layer order (`ResizeHandle > Header > StickyGroup > BodyCell > Empty`; host-rendered `EditOverlay` widgets intercept input above the grid layer).
+4. **Reduce phase** (`reduce(input, hit, effects)`): Pure, clock-free, strongly atomic state transition validating originating `FrameToken`s on every non-empty `HitHint`. On `CapacityError`, neither internal state nor `EffectQueue` mutates. Host executes emitted `Effect`s asynchronously (fetching pages, opening/initializing/parking edit overlays, writing bounded clipboard sinks, applying OCC-checked mutations) and enqueues stamped replies (`ValidationReply`, `WriteReply`) back into `reduce` / `prepare`.
+
+## v0.1 Scope vs v0.2 Roadmap
+
+- **Implemented in v0.1**: Flat tables (`IdentityFlat` 0 B permutation + `MappedFlat` local sort/filter), DAG-safe complete `TreeGrid` (`TreeIndex`, explicit boolean overrides, reversible filter scope), `Fixed` & `Chunked256` `RowAxis`, scroll anchoring, 3-pane `Left`/`Center`/`Right` geometry, watertight Q16.16 DPI snapping, multi-level headers, midpoint-split `RESIZABLE` handles, Body `SelectionFragment`s, low-level `StickyGroupFragment` projection, atomic `InteractionState` + OCC `UndoStack` (`HistoryOwner::Host` default), streaming RFC-4180 CSV/TSV codecs, and `gridloom` ergonomic sources + optional `serde` `LayoutSnapshot`.
+- **Planned for v0.2**: Pinned top/bottom data row bands in `GridEngine`, local `group_by` synthetic row materialization & high-level sticky group wiring, remote windowed tree occurrence paging, and sparse variable-height axis representation for `> MAX_RESIDENT_ROWS` remote views.
 
 ## Non-Goals
 

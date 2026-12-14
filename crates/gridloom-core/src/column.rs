@@ -122,13 +122,34 @@ pub fn compile_headers(
     visible_leaves: &[(ColId, PinZone)],
     groups: &[ColumnGroup],
 ) -> Result<CompiledHeaders, TopologyError> {
-    let mut parents = BTreeMap::new();
+    let schema: Vec<ColId> = visible_leaves.iter().map(|&(id, _)| id).collect();
+    compile_headers_for_schema(&schema, visible_leaves, groups)
+}
+
+/// Validates `groups` against the complete schema `all_schema_cols`, then compiles header
+/// spans strictly over `visible_leaves` so hiding a grouped column cleanly prunes its span
+/// without failing validation.
+pub fn compile_headers_for_schema(
+    all_schema_cols: &[ColId],
+    visible_leaves: &[(ColId, PinZone)],
+    groups: &[ColumnGroup],
+) -> Result<CompiledHeaders, TopologyError> {
+    let mut parents: BTreeMap<ColId, Option<usize>> = BTreeMap::new();
+    for &id in all_schema_cols {
+        if parents.insert(id, None).is_some() {
+            return Err(TopologyError::DuplicateColumn(id));
+        }
+    }
+    let mut visible_set = BTreeSet::new();
     for (index, &(id, _)) in visible_leaves.iter().enumerate() {
         if u32::try_from(index + 1).is_err() {
             return Err(TopologyError::InvalidColumnSize(id));
         }
-        if parents.insert(id, None).is_some() {
+        if !visible_set.insert(id) {
             return Err(TopologyError::DuplicateColumn(id));
+        }
+        if !parents.contains_key(&id) {
+            return Err(TopologyError::UnknownGroupLeaf(id));
         }
     }
 
@@ -157,9 +178,11 @@ pub fn compile_headers(
                     if entry.replace(node).is_some() {
                         return Err(TopologyError::RepeatedGroupLeaf(*id));
                     }
-                    let leaf_depth = u16::try_from(level + 2)
-                        .map_err(|_| TopologyError::InvalidColumnSize(*id))?;
-                    depth = depth.max(leaf_depth);
+                    if visible_set.contains(id) {
+                        let leaf_depth = u16::try_from(level + 2)
+                            .map_err(|_| TopologyError::InvalidColumnSize(*id))?;
+                        depth = depth.max(leaf_depth);
+                    }
                 }
             }
         }
@@ -218,6 +241,7 @@ pub struct SolvedColumn {
     pub effective_pin: PinZone,
     pub width_subpx: u32,
     pub display_index: u32,
+    pub resizable: bool,
 }
 
 /// Visible columns and their cumulative edges in left, center, right order.
@@ -315,6 +339,7 @@ pub fn solve_column_widths(
             effective_pin: candidate.pin,
             width_subpx: candidate.width,
             display_index: display_index as u32,
+            resizable: candidate.def.flags.contains(ColumnFlags::RESIZABLE),
         });
     }
     let left = edges[left_count];

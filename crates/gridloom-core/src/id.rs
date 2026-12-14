@@ -124,11 +124,12 @@ impl DisplayKey {
 }
 
 /// Immutable version stamp tying a published [`GridViewSnapshot`](crate::geometry::GridViewSnapshot)
-/// to the exact data, view, and layout state that produced it.
+/// to the exact data, topology, view, and layout state that produced it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FrameToken {
     pub source: SourceId,
     pub data_rev: u64,
+    pub topology_rev: u64,
     pub view_epoch: u64,
     pub layout_epoch: u64,
     pub frame_id: u64,
@@ -154,6 +155,7 @@ pub struct VisualOrigin {
 /// Canonical cache/invalidation key for host-reported row height measurements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MeasurementKey {
+    pub source: SourceId,
     pub occurrence: OccurrenceId,
     pub content_rev: u64,
     pub width_sig: u64,
@@ -161,4 +163,5 @@ pub struct MeasurementKey {
     pub font_rev: u64,
     pub wrap_mode: u8,
     pub scale_rev: u64,
+    pub request_gen: u64,
 }

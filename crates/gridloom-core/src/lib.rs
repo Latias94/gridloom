@@ -28,23 +28,23 @@ pub use axis::{
     RowMeasurementStore, ScrollAnchorState, reconcile_scroll_anchor,
 };
 pub use clipboard::{
-    BoundedStringSink, ClipboardSink, TsvDialect, encode_csv_row, encode_tsv_row, parse_csv,
-    parse_tsv,
+    BoundedStringSink, ClipboardSink, ParseLimits, TsvDialect, encode_csv_row, encode_tsv_row,
+    parse_csv, parse_csv_bounded, parse_tsv, parse_tsv_bounded,
 };
 pub use column::{
     ColumnDef, ColumnFlags, ColumnGroup, ColumnGroupChild, CompiledHeaders, HeaderKind, HeaderSpan,
     SolvedColumn, SolvedColumns, WidthPolicy, cascade_resize_adjacent, compile_headers,
-    solve_column_widths,
+    compile_headers_for_schema, solve_column_widths,
 };
 pub use edit::{
-    CellPatch, DuplicateTargetPolicy, EditPhase, EditSession, HistoryBudget, HistoryOwner,
-    InFlightWrite, InFlightWriteTable, UndoEntry, UndoStack, WriteOriginKind, WriteOutcome,
-    dedup_batch_patches,
+    CellPatch, DuplicateTargetPolicy, EditPhase, EditSession, HistoryBudget, HistoryConflict,
+    HistoryDirection, HistoryOwner, InFlightWrite, InFlightWriteTable, UndoEntry, UndoPatch,
+    UndoStack, VersionScope, WriteOriginKind, WriteOutcome, dedup_batch_patches,
 };
 pub use error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError, TopologyError};
 pub use geometry::{
     ColBand, FrameBuffers, FrameRequirements, GridViewSnapshot, HeaderFragment, HitTarget,
-    ProjectionInput, ResizeHandleRect, ResolvedHit, RowBand, SelectionFragment,
+    ProjectionInput, ResizeHandleRect, ResolvedHit, RowBand, RowIdentityMode, SelectionFragment,
     StickyGroupFragment, Viewport, compute_frame_requirements, hit_test, project_into,
     project_into_with_view_and_selections, resolve_hit,
 };

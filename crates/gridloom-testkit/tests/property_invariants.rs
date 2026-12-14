@@ -8,19 +8,20 @@ use proptest::prelude::*;
 use gridloom::OwnedTableSource;
 use gridloom_core::{
     AnchorMode, CellPatch, CellValue, ColId, ColumnDef, ColumnFlags, CompactSelection, DataSource,
-    DisplayKey, EffectQueue, ExpandDepth, FieldId, FilterExpr, FilterId, FilterOp, FrameBuffers,
-    FrameToken, GridEngine, HistoryBudget, HistoryOwner, HitHint, Input, InteractionState, KeyCode,
-    MissingOrder, Modifiers, NullOrder, OccurrenceId, OwnedValue, ParentMatchPolicy, PinZone,
-    PointerButton, PointerId, ProjectionInput, Read, RecordVersion, ReduceContext, RowAxis, RowId,
-    SUBPX_PER_PX, ScaleQ16, ScrollAnchorState, SortDirection, SortKeySpec, SourceId, SubPx,
-    TextCollation, TreeExpansionState, TreeIndex, TreeNodeMeta, TreeTopologySource, Viewport,
-    WidthPolicy, WriteOutcome, WriteTarget, compare_read_cells, flatten_tree, hit_test,
-    project_into, reconcile_scroll_anchor, solve_column_widths,
+    DisplayKey, Effect, EffectQueue, ExpandDepth, FieldId, FilterExpr, FilterId, FilterOp,
+    FrameBuffers, FrameToken, GridEngine, GroupId, HistoryBudget, HistoryOwner, HitHint, Input,
+    InteractionState, KeyCode, MissingOrder, Modifiers, NullOrder, OccurrenceId, OwnedValue,
+    ParentMatchPolicy, PinZone, PointerButton, PointerId, ProjectionInput, Read, RecordVersion,
+    ReduceContext, RowAxis, RowId, SUBPX_PER_PX, ScaleQ16, ScrollAnchorState, SortDirection,
+    SortKeySpec, SourceId, SubPx, TextCollation, TreeExpansionState, TreeIndex, TreeNodeMeta,
+    TreeTopologySource, ViewRank, Viewport, WidthPolicy, WriteOutcome, WriteTarget,
+    compare_read_cells, compile_headers, flatten_tree, hit_test, project_into,
+    reconcile_scroll_anchor, solve_column_widths,
 };
 use gridloom_testkit::oracle::{
     DPI_SCALES, LinearAxisOracle, assert_watertight_snapshot, pixel_hit_oracle,
 };
-use gridloom_testkit::standard_pinned_columns;
+use gridloom_testkit::{sample_header_groups, standard_pinned_columns};
 
 fn config() -> ProptestConfig {
     if std::env::var_os("PROPTEST_CASES").is_some() {
@@ -147,23 +148,29 @@ proptest! {
         oracle.assert_matches(&axis);
     }
 
-    /// Invariant 2: Watertight DPI snapping + exhaustive pixel-by-pixel hit_test oracle parity.
+    /// Invariant 2: Watertight DPI snapping + exhaustive EVERY-PIXEL hit_test oracle parity
+    /// including multi-level headers, resize handles, sticky groups, and pinned resident rows (P2-16).
     #[test]
-    fn prop_watertight_projection_and_hit_test_match_pixel_oracle(
-        row_heights in prop::collection::vec((12 * SUBPX_PER_PX)..(40 * SUBPX_PER_PX), 3..30),
-        scroll_x_px in 0_u32..400,
-        scroll_y_px in 0_u32..400,
+    fn prop_watertight_projection_and_hit_test_match_pixel_oracle_every_pixel(
+        row_heights in prop::collection::vec((8 * SUBPX_PER_PX)..(24 * SUBPX_PER_PX), 6..16),
+        scroll_x_px in 0_u32..180,
+        scroll_y_px in 0_u32..180,
         scale_idx in 0_usize..5,
-        vp_w_px in 180_u32..420,
-        vp_h_px in 120_u32..260,
+        vp_w_px in 120_u32..200,
+        vp_h_px in 90_u32..150,
     ) {
         let axis = RowAxis::chunked_from_heights(&row_heights).unwrap();
-        let cols = standard_pinned_columns(4);
-        let solved = solve_column_widths(&cols, u64::from(vp_w_px * SUBPX_PER_PX), 64 * u64::from(SUBPX_PER_PX), &[]).unwrap();
+        let cols = standard_pinned_columns(3);
+        let groups = sample_header_groups(3);
+        let solved = solve_column_widths(&cols, u64::from(vp_w_px * SUBPX_PER_PX), 48 * u64::from(SUBPX_PER_PX), &[]).unwrap();
+        let leaves: Vec<_> = solved.cols.iter().map(|c| (c.col_id, c.effective_pin)).collect();
+        let headers = compile_headers(&leaves, &groups).unwrap();
+        let sticky_end = axis.prefix(4).unwrap().0;
+        let sticky_groups = [(DisplayKey::Group(GroupId(1)), 0_u16, 0_u64, sticky_end)];
         let viewport = Viewport {
             width_subpx: vp_w_px * SUBPX_PER_PX,
             height_subpx: vp_h_px * SUBPX_PER_PX,
-            header_row_height_subpx: 22 * SUBPX_PER_PX,
+            header_row_height_subpx: 16 * SUBPX_PER_PX,
             pinned_top_height_subpx: 0,
             pinned_bottom_height_subpx: 0,
             scroll_x: SubPx::from_px(scroll_x_px),
@@ -171,22 +178,23 @@ proptest! {
             scale: ScaleQ16::try_from_f32(DPI_SCALES[scale_idx]).unwrap(),
             overscan_rows: 1,
             overscan_cols: 1,
-            max_sticky_depth: 0,
+            max_sticky_depth: 1,
         };
         let input = ProjectionInput {
             token: FrameToken {
                 source: SourceId(1),
                 data_rev: 1,
+                topology_rev: 0,
                 view_epoch: 1,
                 layout_epoch: 1,
                 frame_id: 1,
             },
             rows: &axis,
             columns: &solved,
-            headers: None,
+            headers: Some(&headers),
             viewport,
-            pinned_resident_ranks: &[],
-            sticky_groups: &[],
+            pinned_resident_ranks: &[ViewRank(0), ViewRank(axis.len() - 1)],
+            sticky_groups: &sticky_groups,
             resize_handle_half_width_subpx: 3 * SUBPX_PER_PX,
         };
         let req = gridloom_core::compute_frame_requirements(&input, 0).unwrap();
@@ -196,11 +204,9 @@ proptest! {
 
         let max_x = viewport.scale.snap_subpx_to_device_px(i64::from(viewport.width_subpx));
         let max_y = viewport.scale.snap_subpx_to_device_px(i64::from(viewport.height_subpx));
-        // Sample grid across viewport including borders & exact divider boundaries
-        let step_x = (max_x / 20).max(1);
-        let step_y = (max_y / 20).max(1);
-        for py in (-1..=max_y + 1).step_by(step_y as usize) {
-            for px in (-1..=max_x + 1).step_by(step_x as usize) {
+        // Exhaustive EVERY-PIXEL verification across the compact viewport + outside borders!
+        for py in -1..=max_y + 1 {
+            for px in -1..=max_x + 1 {
                 prop_assert_eq!(hit_test(&snap, px, py), pixel_hit_oracle(&snap, px, py));
             }
         }
@@ -226,7 +232,6 @@ proptest! {
             intra_offset_subpx: intra,
         };
 
-        // Mutate rows strictly above anchor_rank
         for h in &mut heights[..anchor_rank] {
             *h = new_above_height;
         }
@@ -277,7 +282,6 @@ proptest! {
         }
         let before = flatten_tree(&index, &exp, None, ParentMatchPolicy::PathOnly, None);
 
-        // Apply filter and verify prefix closure: every visible node's parent appears earlier in visible list!
         exp.sync_filter(Some(FilterId(7)));
         let matched: Vec<gridloom_core::TriMatch> = (0..index.len())
             .map(|slot| {
@@ -296,7 +300,6 @@ proptest! {
             }
             seen.insert(node.occurrence);
         }
-        // User overrides while filtering must not corrupt base expansion state!
         if let Some(first) = filtered.first() {
             exp.set_expanded(first.occurrence, false);
         }
@@ -332,7 +335,6 @@ proptest! {
                     oracle[s as usize] = !oracle[s as usize];
                 }
             }
-            // Canonical form checks
             prop_assert!(sel.ranges().iter().all(|&(lo, hi)| lo < hi));
             prop_assert!(sel.ranges().windows(2).all(|w| w[0].1 < w[1].0));
             for (idx, &flag) in oracle.iter().enumerate() {
@@ -363,13 +365,10 @@ proptest! {
         let cb = as_read_cell(&b);
         let cc = as_read_cell(&c);
 
-        // Reflexivity
         prop_assert_eq!(compare_read_cells(ca, ca, &spec), core::cmp::Ordering::Equal);
-        // Antisymmetry
         let ab = compare_read_cells(ca, cb, &spec);
         let ba = compare_read_cells(cb, ca, &spec);
         prop_assert_eq!(ab, ba.reverse());
-        // Transitivity
         let bc = compare_read_cells(cb, cc, &spec);
         let ac = compare_read_cells(ca, cc, &spec);
         if ab != core::cmp::Ordering::Greater && bc != core::cmp::Ordering::Greater {
@@ -388,21 +387,25 @@ proptest! {
     ) {
         let mut state = InteractionState::default();
         let snapshot = state.clone();
+        let token = FrameToken {
+            source: SourceId(1),
+            data_rev: 1,
+            topology_rev: 0,
+            view_epoch: 1,
+            layout_epoch: 1,
+            frame_id: 1,
+        };
         let ctx = ReduceContext {
-            token: FrameToken {
-                source: SourceId(1),
-                data_rev: 1,
-                view_epoch: 1,
-                layout_epoch: 1,
-                frame_id: 1,
-            },
+            token,
             col_order_epoch: 1,
             row_count: 20,
             col_count: 5,
             center_x0_subpx: 50 * i64::from(SUBPX_PER_PX),
             center_x1_subpx: 400 * i64::from(SUBPX_PER_PX),
+            can_write_history: true,
             hit: HitHint::BodyCell {
-                rank: gridloom_core::ViewRank(1),
+                token,
+                rank: ViewRank(1),
                 key: DisplayKey::Data(OccurrenceId(2)),
                 row: RowId(2),
                 version: RecordVersion(1),
@@ -412,7 +415,6 @@ proptest! {
                 editable: true,
             },
         };
-        // Zero-capacity queue guarantees CapacityError on any non-empty effect batch.
         let mut zero_queue = EffectQueue::new(0);
         let res = state.reduce(
             Input::PointerDown {
@@ -431,32 +433,49 @@ proptest! {
         prop_assert_eq!(zero_queue.as_slice(), &[]);
     }
 
-    /// Invariant 8: Anti-ABA monotonic RowIds + OCC Undo/Redo value isomorphism on OwnedTableSource.
+    /// Invariant 8: Multi-field cross-column Undo/Redo isomorphism + external write OCC firewall (P0-01/P1-01/P2-17).
     #[test]
-    fn prop_anti_aba_and_undo_redo_value_isomorphism(
-        edits in prop::collection::vec(-1000_i64..1000_i64, 1..8),
+    fn prop_multi_field_undo_redo_and_external_write_conflict_firewall(
+        edits in prop::collection::vec((0_u32..2, -500_i64..500_i64), 2..6),
+        external_val in 1000_i64..2000_i64,
     ) {
-        let mut table = OwnedTableSource::new(SourceId(5), 1);
-        let deleted = table.insert_row(vec![OwnedValue::Int(0)]);
-        let live = table.insert_row(vec![OwnedValue::Int(10)]);
+        let mut table = OwnedTableSource::new(SourceId(5), 2);
+        let deleted = table.insert_row(vec![OwnedValue::Int(0), OwnedValue::Int(0)]);
+        let live = table.insert_row(vec![OwnedValue::Int(10), OwnedValue::Int(20)]);
         prop_assert!(table.remove_row(deleted));
-        let fresh = table.insert_row(vec![OwnedValue::Int(20)]);
+        let fresh = table.insert_row(vec![OwnedValue::Int(30), OwnedValue::Int(40)]);
         prop_assert_ne!(deleted, fresh);
 
-        let cols = vec![ColumnDef {
-            id: ColId(1),
-            field: FieldId(0),
-            width: WidthPolicy::Fixed(100 * SUBPX_PER_PX),
-            min_subpx: 40 * SUBPX_PER_PX,
-            max_subpx: 400 * SUBPX_PER_PX,
-            pin: PinZone::Center,
-            visible: true,
-            pin_priority: 0,
-            flags: ColumnFlags::EDITABLE | ColumnFlags::SORTABLE,
-            format_id: 0,
-            compare_id: 0,
-            editor_id: Some(1),
-        }];
+        let cols = vec![
+            ColumnDef {
+                id: ColId(1),
+                field: FieldId(0),
+                width: WidthPolicy::Fixed(100 * SUBPX_PER_PX),
+                min_subpx: 40 * SUBPX_PER_PX,
+                max_subpx: 400 * SUBPX_PER_PX,
+                pin: PinZone::Center,
+                visible: true,
+                pin_priority: 0,
+                flags: ColumnFlags::EDITABLE | ColumnFlags::SORTABLE,
+                format_id: 0,
+                compare_id: 0,
+                editor_id: Some(1),
+            },
+            ColumnDef {
+                id: ColId(2),
+                field: FieldId(1),
+                width: WidthPolicy::Fixed(100 * SUBPX_PER_PX),
+                min_subpx: 40 * SUBPX_PER_PX,
+                max_subpx: 400 * SUBPX_PER_PX,
+                pin: PinZone::Center,
+                visible: true,
+                pin_priority: 0,
+                flags: ColumnFlags::EDITABLE | ColumnFlags::SORTABLE,
+                format_id: 0,
+                compare_id: 0,
+                editor_id: Some(1),
+            },
+        ];
         let mut engine = GridEngine::new(cols, 24 * SUBPX_PER_PX)
             .unwrap()
             .with_history_owner(HistoryOwner::Grid(HistoryBudget::default()));
@@ -464,39 +483,41 @@ proptest! {
         engine.prepare(&table, &mut effects).unwrap();
         effects.clear();
 
-        // Apply a sequence of OCC edits and record them into GridEngine's UndoStack.
-        let mut history_values = vec![10_i64];
-        for (i, next_val) in edits.into_iter().enumerate() {
+        // Phase A: continuous cross-field edits submitted through submit_paste_write + WriteReply!
+        let mut states = vec![[10_i64, 20_i64]];
+        for &(field_idx, next_val) in &edits {
+            let mut next_state = *states.last().unwrap();
+            let before = OwnedValue::Int(next_state[field_idx as usize]);
+            next_state[field_idx as usize] = next_val;
             let cur_ver = table.row_version(live).unwrap();
-            let before = OwnedValue::Int(*history_values.last().unwrap());
-            let after = OwnedValue::Int(next_val);
             let patch = CellPatch {
                 target: WriteTarget {
                     source: SourceId(5),
                     row: live,
-                    field: FieldId(0),
+                    field: FieldId(field_idx),
                     expected_version: cur_ver,
                 },
                 before,
-                after,
+                after: OwnedValue::Int(next_val),
             };
-            let outcome = table.apply_patches(std::slice::from_ref(&patch), true);
-            let WriteOutcome::Committed { new_versions } = outcome else {
-                panic!("expected committed write");
-            };
-            let mut recorded = patch;
-            recorded.target.expected_version = new_versions[0].2;
-            engine
+            effects.clear();
+            let tx_id = engine
                 .interaction_mut()
-                .undo
-                .as_mut()
-                .unwrap()
-                .record_committed(gridloom_core::TxId(i as u64 + 1), vec![recorded]);
-            history_values.push(next_val);
+                .submit_paste_write(vec![patch], true, &mut effects)
+                .unwrap();
+            let patches = engine.interaction().in_flight.get(tx_id).unwrap().patches.clone();
+            let outcome = table.apply_patches(&patches, true);
+            let committed = matches!(outcome, WriteOutcome::Committed { .. });
+            prop_assert!(committed, "expected committed write, got {:?}", outcome);
+            effects.clear();
+            engine
+                .reduce(Input::WriteReply { tx_id, outcome }, HitHint::Empty, &mut effects)
+                .unwrap();
+            states.push(next_state);
         }
 
-        // Undo every step back to initial value 10!
-        for expected in history_values[..history_values.len() - 1].iter().rev() {
+        // Undo ALL cross-field edits cleanly back to [10, 20], then Redo all the way forward!
+        for expected in states[..states.len() - 1].iter().rev() {
             effects.clear();
             engine
                 .reduce(
@@ -513,27 +534,22 @@ proptest! {
                 .as_slice()
                 .iter()
                 .find_map(|e| match *e {
-                    gridloom_core::Effect::ApplyWrite { tx_id, .. } => Some(tx_id),
+                    Effect::ApplyWrite { tx_id, .. } => Some(tx_id),
                     _ => None,
                 })
                 .unwrap();
             let patches = engine.interaction().in_flight.get(tx_id).unwrap().patches.clone();
             let outcome = table.apply_patches(&patches, true);
             let committed = matches!(outcome, WriteOutcome::Committed { .. });
-            prop_assert!(committed, "expected committed write, got {:?}", outcome);
+            prop_assert!(committed, "cross-field undo must succeed, got {:?}", outcome);
             effects.clear();
             engine
-                .reduce(
-                    Input::WriteReply { tx_id, outcome },
-                    HitHint::Empty,
-                    &mut effects,
-                )
+                .reduce(Input::WriteReply { tx_id, outcome }, HitHint::Empty, &mut effects)
                 .unwrap();
-            prop_assert_eq!(table.cell(live, FieldId(0)), Read::Value(CellValue::Int(*expected)));
+            prop_assert_eq!(table.cell(live, FieldId(0)), Read::Value(CellValue::Int(expected[0])));
+            prop_assert_eq!(table.cell(live, FieldId(1)), Read::Value(CellValue::Int(expected[1])));
         }
-
-        // Redo every step forward back to final value!
-        for expected in &history_values[1..] {
+        for expected in &states[1..] {
             effects.clear();
             engine
                 .reduce(
@@ -550,24 +566,107 @@ proptest! {
                 .as_slice()
                 .iter()
                 .find_map(|e| match *e {
-                    gridloom_core::Effect::ApplyWrite { tx_id, .. } => Some(tx_id),
+                    Effect::ApplyWrite { tx_id, .. } => Some(tx_id),
                     _ => None,
                 })
                 .unwrap();
             let patches = engine.interaction().in_flight.get(tx_id).unwrap().patches.clone();
             let outcome = table.apply_patches(&patches, true);
             let committed = matches!(outcome, WriteOutcome::Committed { .. });
-            prop_assert!(committed, "expected committed write, got {:?}", outcome);
+            prop_assert!(committed, "cross-field redo must succeed, got {:?}", outcome);
             effects.clear();
             engine
-                .reduce(
-                    Input::WriteReply { tx_id, outcome },
-                    HitHint::Empty,
-                    &mut effects,
-                )
+                .reduce(Input::WriteReply { tx_id, outcome }, HitHint::Empty, &mut effects)
                 .unwrap();
-            prop_assert_eq!(table.cell(live, FieldId(0)), Read::Value(CellValue::Int(*expected)));
+            prop_assert_eq!(table.cell(live, FieldId(0)), Read::Value(CellValue::Int(expected[0])));
+            prop_assert_eq!(table.cell(live, FieldId(1)), Read::Value(CellValue::Int(expected[1])));
         }
+
+        // Phase B (P0-01): External write + local write -> Undo 1 succeeds, Undo 2 MUST hit OCC Conflict!
+        table
+            .set_cell_unchecked(live, FieldId(0), OwnedValue::Int(external_val))
+            .unwrap();
+        let ext_ver = table.row_version(live).unwrap();
+        let after_ext = CellPatch {
+            target: WriteTarget {
+                source: SourceId(5),
+                row: live,
+                field: FieldId(0),
+                expected_version: ext_ver,
+            },
+            before: OwnedValue::Int(external_val),
+            after: OwnedValue::Int(9999),
+        };
+        effects.clear();
+        let tx_after = engine
+            .interaction_mut()
+            .submit_paste_write(vec![after_ext], true, &mut effects)
+            .unwrap();
+        let patches = engine.interaction().in_flight.get(tx_after).unwrap().patches.clone();
+        let outcome = table.apply_patches(&patches, true);
+        engine
+            .reduce(Input::WriteReply { tx_id: tx_after, outcome }, HitHint::Empty, &mut effects)
+            .unwrap();
+
+        // Undo #1 reverts 9999 -> external_val
+        effects.clear();
+        engine
+            .reduce(
+                Input::KeyDown {
+                    key: KeyCode::Undo,
+                    modifiers: Modifiers::CTRL,
+                    ime_composing: false,
+                },
+                HitHint::Empty,
+                &mut effects,
+            )
+            .unwrap();
+        let tx_u1 = effects
+            .as_slice()
+            .iter()
+            .find_map(|e| match *e {
+                Effect::ApplyWrite { tx_id, .. } => Some(tx_id),
+                _ => None,
+            })
+            .unwrap();
+        let patches = engine.interaction().in_flight.get(tx_u1).unwrap().patches.clone();
+        let outcome = table.apply_patches(&patches, true);
+        engine
+            .reduce(Input::WriteReply { tx_id: tx_u1, outcome }, HitHint::Empty, &mut effects)
+            .unwrap();
+        prop_assert_eq!(table.cell(live, FieldId(0)), Read::Value(CellValue::Int(external_val)));
+
+        // Undo #2 MUST NOT overwrite external_val -> MUST hit Conflict & emit Effect::HistoryConflict!
+        effects.clear();
+        engine
+            .reduce(
+                Input::KeyDown {
+                    key: KeyCode::Undo,
+                    modifiers: Modifiers::CTRL,
+                    ime_composing: false,
+                },
+                HitHint::Empty,
+                &mut effects,
+            )
+            .unwrap();
+        let tx_u2 = effects
+            .as_slice()
+            .iter()
+            .find_map(|e| match *e {
+                Effect::ApplyWrite { tx_id, .. } => Some(tx_id),
+                _ => None,
+            })
+            .unwrap();
+        let patches = engine.interaction().in_flight.get(tx_u2).unwrap().patches.clone();
+        let outcome = table.apply_patches(&patches, true);
+        let is_conflict = matches!(outcome, WriteOutcome::Conflict { .. });
+        prop_assert!(is_conflict, "Undo across external write MUST fail OCC conflict");
+        effects.clear();
+        engine
+            .reduce(Input::WriteReply { tx_id: tx_u2, outcome }, HitHint::Empty, &mut effects)
+            .unwrap();
+        prop_assert!(engine.interaction().last_history_conflict().is_some());
+        prop_assert_eq!(table.cell(live, FieldId(0)), Read::Value(CellValue::Int(external_val)));
     }
 }
 

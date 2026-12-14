@@ -18,6 +18,7 @@ pub enum CapacityKind {
     HitRegions,
     Effects,
     ClipboardBytes,
+    ClipboardCells,
     HistoryBytes,
     HistoryEntries,
     TreeNodes,
@@ -99,6 +100,7 @@ pub enum TopologyError {
     UnknownGroupLeaf(ColId),
     RepeatedGroupLeaf(ColId),
     OccurrenceCountLimit,
+    IncompleteTopology,
 }
 
 impl fmt::Display for TopologyError {
@@ -135,6 +137,9 @@ impl fmt::Display for TopologyError {
             }
             Self::OccurrenceCountLimit => {
                 f.write_str("tree occurrence count exceeds dense u32 index limit")
+            }
+            Self::IncompleteTopology => {
+                f.write_str("tree topology requires an exact dense set of readable occurrences")
             }
         }
     }
@@ -209,10 +214,16 @@ pub enum GridError {
         row: RowId,
         field: FieldId,
     },
+    BatchVersionMismatch {
+        row: RowId,
+        field: FieldId,
+    },
     Conflict {
         target: WriteTarget,
         actual_version: Option<RecordVersion>,
     },
+    IncompleteRead,
+    IdExhausted,
     InvalidInput,
 }
 
@@ -257,6 +268,13 @@ impl fmt::Display for GridError {
                     row.0, field.0
                 )
             }
+            Self::BatchVersionMismatch { row, field } => {
+                write!(
+                    f,
+                    "inconsistent expected version or baseline across duplicate batch patches for row {} field {}",
+                    row.0, field.0
+                )
+            }
             Self::Conflict {
                 target,
                 actual_version,
@@ -265,6 +283,10 @@ impl fmt::Display for GridError {
                 "optimistic concurrency conflict on row {} field {}: expected v{}, actual {:?}",
                 target.row.0, target.field.0, target.expected_version.0, actual_version
             ),
+            Self::IncompleteRead => {
+                f.write_str("target row, version, or cell is missing or failed to load")
+            }
+            Self::IdExhausted => f.write_str("monotonic identity or revision space exhausted"),
             Self::InvalidInput => f.write_str("invalid grid input parameter"),
         }
     }

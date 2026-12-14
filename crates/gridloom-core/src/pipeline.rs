@@ -1,16 +1,16 @@
 //! Client-side sort/filter/tree view materialization and immutable `PreparedView`.
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::error::{GridError, OverflowError};
+use crate::error::{GridError, OverflowError, PlanError};
 use crate::id::{DisplayKey, FrameToken, OccurrenceId, RouteId, RowId, Slot, SourceId, ViewRank};
 use crate::plan::{
-    ExecutionPlan, QuerySpec, SortSpec, StageExecutor, TriMatch, compare_read_cells, eval_filter,
+    ExecutionPlan, QuerySpec, SortKeySpec, SortSpec, StageExecutor, TriMatch, compare_read_cells,
+    eval_filter,
 };
-use crate::source::{DataSource, TreeTopologySource};
+use crate::source::{CellValue, DataSource, Read, TreeTopologySource};
 use crate::tree::{Keep, TreeExpansionState, TreeIndex, VisibleTreeNode, flatten_tree};
 
 const FLAT_ROUTE: RouteId = RouteId(0);
@@ -60,11 +60,11 @@ enum PreparedRows {
     MappedFlat {
         order: Vec<u32>,
         row_ids: Vec<RowId>,
-        row_to_rank: BTreeMap<RowId, ViewRank>,
+        row_to_rank: Vec<(RowId, ViewRank)>,
     },
     Tree {
         nodes: Vec<VisibleTreeNode>,
-        occ_to_rank: BTreeMap<OccurrenceId, ViewRank>,
+        occ_to_rank: Vec<(OccurrenceId, ViewRank)>,
     },
 }
 
@@ -92,6 +92,30 @@ impl PreparedView {
 
     pub const fn is_tree(&self) -> bool {
         self.is_tree
+    }
+
+    /// Returns `true` when this view is a zero-permutation identity-flat mapping over source ordinals.
+    pub const fn is_identity_flat(&self) -> bool {
+        matches!(self.rows, PreparedRows::IdentityFlat { .. })
+    }
+
+    /// Validates that `source` matches this prepared view's dataset identity, data revision,
+    /// and (when hierarchical) topology revision.
+    pub fn validate_lease(&self, source: &dyn DataSource) -> Result<(), PlanError> {
+        let actual = source.source_id();
+        if actual != self.token.source {
+            return Err(PlanError::SourceMismatch {
+                expected: self.token.source,
+                actual,
+            });
+        }
+        let topo_rev = source
+            .topology()
+            .map_or(0, TreeTopologySource::topology_revision);
+        if source.revision() != self.token.data_rev || topo_rev != self.token.topology_rev {
+            return Err(PlanError::StaleFrameToken);
+        }
+        Ok(())
     }
 
     /// Reads identity-flat rows only through a lease matching this frame's source
@@ -183,10 +207,10 @@ impl PreparedView {
                 Some(ViewRank(ordinal))
             }
             (PreparedRows::MappedFlat { row_to_rank, .. }, DisplayKey::Data(occurrence)) => {
-                row_to_rank.get(&RowId(occurrence.0)).copied()
+                lookup_sorted_rank(row_to_rank, RowId(occurrence.0))
             }
             (PreparedRows::Tree { occ_to_rank, .. }, DisplayKey::Data(occurrence)) => {
-                occ_to_rank.get(&occurrence).copied()
+                lookup_sorted_rank(occ_to_rank, occurrence)
             }
             _ => None,
         }
@@ -228,6 +252,7 @@ pub fn prepare_view(
     let token = FrameToken {
         source: source.source_id(),
         data_rev: source.revision(),
+        topology_rev: topology.map_or(0, TreeTopologySource::topology_revision),
         view_epoch: epochs.view_epoch,
         layout_epoch: epochs.layout_epoch,
         frame_id: epochs.frame_id,
@@ -280,22 +305,33 @@ fn prepare_flat(
         })
         .collect::<Vec<_>>();
     let mut order = (0..row_ids.len() as u32).collect::<Vec<_>>();
-    if local_sort {
+    if local_sort && let Some((primary_key, rest_keys)) = query.sort.keys.split_first() {
+        let primary_values = row_ids
+            .iter()
+            .map(|&row| source.cell(row, primary_key.field))
+            .collect::<Vec<Read<CellValue<'_>>>>();
         order.sort_unstable_by(|&left, &right| {
-            compare_rows(
-                source,
-                row_ids[left as usize],
-                row_ids[right as usize],
-                &query.sort,
+            compare_read_cells(
+                primary_values[left as usize],
+                primary_values[right as usize],
+                primary_key,
             )
+            .then_with(|| {
+                compare_rows_keys(
+                    source,
+                    row_ids[left as usize],
+                    row_ids[right as usize],
+                    rest_keys,
+                )
+            })
             .then_with(|| left.cmp(&right))
         });
     }
-    let row_to_rank = order
-        .iter()
-        .enumerate()
-        .map(|(rank, &slot)| (row_ids[slot as usize], ViewRank(rank as u64)))
-        .collect();
+    let mut row_to_rank = Vec::with_capacity(order.len());
+    for (rank, &slot) in order.iter().enumerate() {
+        row_to_rank.push((row_ids[slot as usize], ViewRank(rank as u64)));
+    }
+    row_to_rank.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok(PreparedRows::MappedFlat {
         order,
         row_ids,
@@ -314,7 +350,7 @@ fn prepare_tree(
     let index = TreeIndex::from_topology(topology)?;
     let matched = query.filter.as_ref().map(|(_, expr)| {
         (0..index.len() as u32)
-            .map(|slot| eval_filter(source, index.row(Slot(slot)), expr))
+            .map(|slot| eval_filter(source, index.row_unchecked(Slot(slot)), expr))
             .collect::<Vec<_>>()
     });
     let sibling_order =
@@ -330,16 +366,27 @@ fn prepare_tree(
         query.parent_match_policy,
         sibling_order.as_deref(),
     );
-    let occ_to_rank = nodes
-        .iter()
-        .enumerate()
-        .map(|(rank, node)| (node.occurrence, ViewRank(rank as u64)))
-        .collect();
+    let mut occ_to_rank = Vec::with_capacity(nodes.len());
+    for (rank, node) in nodes.iter().enumerate() {
+        occ_to_rank.push((node.occurrence, ViewRank(rank as u64)));
+    }
+    occ_to_rank.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok(PreparedRows::Tree { nodes, occ_to_rank })
 }
 
-fn compare_rows(source: &dyn DataSource, left: RowId, right: RowId, sort: &SortSpec) -> Ordering {
-    for key in &sort.keys {
+fn lookup_sorted_rank<K: Ord + Copy>(entries: &[(K, ViewRank)], target: K) -> Option<ViewRank> {
+    let idx = entries.partition_point(|(k, _)| *k <= target);
+    let prev = idx.checked_sub(1)?;
+    (entries[prev].0 == target).then_some(entries[prev].1)
+}
+
+fn compare_rows_keys(
+    source: &dyn DataSource,
+    left: RowId,
+    right: RowId,
+    keys: &[SortKeySpec],
+) -> Ordering {
+    for key in keys {
         let order = compare_read_cells(
             source.cell(left, key.field),
             source.cell(right, key.field),
@@ -354,15 +401,33 @@ fn compare_rows(source: &dyn DataSource, left: RowId, right: RowId, sort: &SortS
 
 fn tree_sibling_order(index: &TreeIndex, source: &dyn DataSource, sort: &SortSpec) -> Vec<u32> {
     let mut ranks = vec![0; index.len()];
+    let Some((primary_key, rest_keys)) = sort.keys.split_first() else {
+        return ranks;
+    };
+    let primary_values = (0..index.len() as u32)
+        .map(|slot| source.cell(index.row_unchecked(Slot(slot)), primary_key.field))
+        .collect::<Vec<Read<CellValue<'_>>>>();
     let mut ordered = Vec::new();
     let sibling_lists = core::iter::once(index.roots())
-        .chain((0..index.len() as u32).map(|parent| index.children(Slot(parent))));
+        .chain((0..index.len() as u32).map(|parent| index.children_unchecked(Slot(parent))));
     for siblings in sibling_lists.filter(|siblings| siblings.len() > 1) {
         ordered.clear();
         ordered.extend_from_slice(siblings);
         ordered.sort_unstable_by(|&left, &right| {
-            compare_rows(source, index.row(Slot(left)), index.row(Slot(right)), sort)
-                .then_with(|| left.cmp(&right))
+            compare_read_cells(
+                primary_values[left as usize],
+                primary_values[right as usize],
+                primary_key,
+            )
+            .then_with(|| {
+                compare_rows_keys(
+                    source,
+                    index.row_unchecked(Slot(left)),
+                    index.row_unchecked(Slot(right)),
+                    rest_keys,
+                )
+            })
+            .then_with(|| left.cmp(&right))
         });
         for (rank, &slot) in ordered.iter().enumerate() {
             ranks[slot as usize] = rank as u32;
@@ -511,6 +576,7 @@ mod tests {
                 FrameToken {
                     source: SOURCE,
                     data_rev: 11,
+                    topology_rev: 0,
                     view_epoch: 3,
                     layout_epoch: 4,
                     frame_id: 5

@@ -10,8 +10,19 @@ use gridloom_core::{
 };
 
 /// Builds a standard 3-pane (Left + Center + Right) column fixture with sortable & editable fields.
+///
+/// # Panics
+///
+/// Panics if `center_count` exceeds safe `u32` column ID bounds.
 pub fn standard_pinned_columns(center_count: u32) -> Vec<ColumnDef> {
-    let mut cols = Vec::with_capacity(center_count as usize + 2);
+    let total = usize::try_from(center_count)
+        .ok()
+        .and_then(|c| c.checked_add(2))
+        .expect("center_count within bounds");
+    let right_id = center_count.checked_add(2).expect("col id within u32");
+    let right_field = center_count.checked_add(1).expect("field id within u32");
+
+    let mut cols = Vec::with_capacity(total);
     cols.push(ColumnDef {
         id: ColId(1),
         field: FieldId(0),
@@ -51,8 +62,8 @@ pub fn standard_pinned_columns(center_count: u32) -> Vec<ColumnDef> {
         });
     }
     cols.push(ColumnDef {
-        id: ColId(2 + center_count),
-        field: FieldId(1 + center_count),
+        id: ColId(right_id),
+        field: FieldId(right_field),
         width: WidthPolicy::Fixed(88 * SUBPX_PER_PX),
         min_subpx: 48 * SUBPX_PER_PX,
         max_subpx: 260 * SUBPX_PER_PX,
@@ -69,12 +80,17 @@ pub fn standard_pinned_columns(center_count: u32) -> Vec<ColumnDef> {
 
 /// Builds a two-level multi-zone header group matching [`standard_pinned_columns`].
 pub fn sample_header_groups(center_count: u32) -> Vec<ColumnGroup> {
-    let mut children = Vec::with_capacity(center_count as usize + 2);
+    let total = usize::try_from(center_count)
+        .ok()
+        .and_then(|c| c.checked_add(2))
+        .expect("center_count within bounds");
+    let right_id = center_count.checked_add(2).expect("col id within u32");
+    let mut children = Vec::with_capacity(total);
     children.push(ColumnGroupChild::Leaf(ColId(1)));
     for i in 0..center_count {
         children.push(ColumnGroupChild::Leaf(ColId(2 + i)));
     }
-    children.push(ColumnGroupChild::Leaf(ColId(2 + center_count)));
+    children.push(ColumnGroupChild::Leaf(ColId(right_id)));
     vec![ColumnGroup {
         id: HeaderId(100),
         children,

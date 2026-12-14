@@ -155,7 +155,7 @@ pub enum FilterOp {
     OneOf(Vec<OwnedValue>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub enum FilterExpr {
     Predicate { field: FieldId, op: FilterOp },
     And(Vec<FilterExpr>),
@@ -163,46 +163,307 @@ pub enum FilterExpr {
     Not(Box<FilterExpr>),
 }
 
-/// Evaluates a predicate with short-circuiting Kleene logic.
+impl Clone for FilterExpr {
+    fn clone(&self) -> Self {
+        enum Frame<'a> {
+            Enter(&'a FilterExpr),
+            BuildAnd(usize),
+            BuildOr(usize),
+            BuildNot,
+        }
+
+        let mut stack = alloc::vec![Frame::Enter(self)];
+        let mut results: Vec<FilterExpr> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(expr) => match expr {
+                    Self::Predicate { field, op } => results.push(Self::Predicate {
+                        field: *field,
+                        op: op.clone(),
+                    }),
+                    Self::And(terms) => {
+                        stack.push(Frame::BuildAnd(terms.len()));
+                        for term in terms.iter().rev() {
+                            stack.push(Frame::Enter(term));
+                        }
+                    }
+                    Self::Or(terms) => {
+                        stack.push(Frame::BuildOr(terms.len()));
+                        for term in terms.iter().rev() {
+                            stack.push(Frame::Enter(term));
+                        }
+                    }
+                    Self::Not(inner) => {
+                        stack.push(Frame::BuildNot);
+                        stack.push(Frame::Enter(inner));
+                    }
+                },
+                Frame::BuildAnd(count) => {
+                    let start = results.len() - count;
+                    let terms = results.drain(start..).collect();
+                    results.push(Self::And(terms));
+                }
+                Frame::BuildOr(count) => {
+                    let start = results.len() - count;
+                    let terms = results.drain(start..).collect();
+                    results.push(Self::Or(terms));
+                }
+                Frame::BuildNot => {
+                    let inner = results.pop().expect("BuildNot expects one child");
+                    results.push(Self::Not(Box::new(inner)));
+                }
+            }
+        }
+        results.pop().expect("clone produces root expression")
+    }
+}
+
+impl PartialEq for FilterExpr {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = alloc::vec![(self, other)];
+        while let Some((left, right)) = stack.pop() {
+            match (left, right) {
+                (
+                    Self::Predicate { field: lf, op: lop },
+                    Self::Predicate { field: rf, op: rop },
+                ) => {
+                    if lf != rf || lop != rop {
+                        return false;
+                    }
+                }
+                (Self::And(lterms), Self::And(rterms)) | (Self::Or(lterms), Self::Or(rterms)) => {
+                    if lterms.len() != rterms.len() {
+                        return false;
+                    }
+                    for (lt, rt) in lterms.iter().zip(rterms.iter()) {
+                        stack.push((lt, rt));
+                    }
+                }
+                (Self::Not(l), Self::Not(r)) => stack.push((l, r)),
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Drop for FilterExpr {
+    fn drop(&mut self) {
+        let mut worklist = Vec::new();
+        match self {
+            Self::Predicate { .. } => return,
+            Self::And(terms) | Self::Or(terms) => {
+                worklist.append(terms);
+            }
+            Self::Not(inner) => {
+                let placeholder = Self::And(Vec::new());
+                let owned = core::mem::replace(&mut **inner, placeholder);
+                worklist.push(owned);
+            }
+        }
+        while let Some(mut node) = worklist.pop() {
+            match &mut node {
+                Self::Predicate { .. } => {}
+                Self::And(terms) | Self::Or(terms) => {
+                    worklist.append(terms);
+                }
+                Self::Not(inner) => {
+                    let placeholder = Self::And(Vec::new());
+                    let owned = core::mem::replace(&mut **inner, placeholder);
+                    worklist.push(owned);
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates a predicate iteratively with short-circuiting Kleene 3-valued logic.
+///
+/// Uses an explicit heap work stack so arbitrarily deep filter trees never overflow the call stack.
 pub fn eval_filter(source: &dyn DataSource, row: RowId, expr: &FilterExpr) -> TriMatch {
-    match expr {
-        FilterExpr::Predicate { field, op } => match source.cell(row, *field) {
-            Read::Value(value) => {
-                if matches_value(value, op) {
-                    TriMatch::True
-                } else {
-                    TriMatch::False
-                }
-            }
-            Read::Missing | Read::Failed(_) => TriMatch::Unknown,
+    enum Frame<'a> {
+        And {
+            terms: &'a [FilterExpr],
+            index: usize,
+            acc: TriMatch,
         },
-        FilterExpr::And(terms) => {
-            let mut result = TriMatch::True;
-            for term in terms {
-                match eval_filter(source, row, term) {
-                    TriMatch::True => (),
-                    TriMatch::False => return TriMatch::False,
-                    TriMatch::Unknown => result = TriMatch::Unknown,
-                }
-            }
-            result
-        }
-        FilterExpr::Or(terms) => {
-            let mut result = TriMatch::False;
-            for term in terms {
-                match eval_filter(source, row, term) {
-                    TriMatch::True => return TriMatch::True,
-                    TriMatch::False => (),
-                    TriMatch::Unknown => result = TriMatch::Unknown,
-                }
-            }
-            result
-        }
-        FilterExpr::Not(term) => match eval_filter(source, row, term) {
-            TriMatch::True => TriMatch::False,
-            TriMatch::False => TriMatch::True,
-            TriMatch::Unknown => TriMatch::Unknown,
+        Or {
+            terms: &'a [FilterExpr],
+            index: usize,
+            acc: TriMatch,
         },
+        Not,
+    }
+
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    let mut current: Option<&FilterExpr> = Some(expr);
+    let mut value = TriMatch::True;
+
+    loop {
+        if let Some(node) = current.take() {
+            match node {
+                FilterExpr::Predicate { field, op } => {
+                    value = match source.cell(row, *field) {
+                        Read::Value(cell) => {
+                            if matches_value(cell, op) {
+                                TriMatch::True
+                            } else {
+                                TriMatch::False
+                            }
+                        }
+                        Read::Missing | Read::Failed(_) => TriMatch::Unknown,
+                    };
+                }
+                FilterExpr::And(terms) => {
+                    if let Some((first, rest)) = terms.split_first() {
+                        stack.push(Frame::And {
+                            terms: rest,
+                            index: 0,
+                            acc: TriMatch::True,
+                        });
+                        current = Some(first);
+                        continue;
+                    }
+                    value = TriMatch::True;
+                }
+                FilterExpr::Or(terms) => {
+                    if let Some((first, rest)) = terms.split_first() {
+                        stack.push(Frame::Or {
+                            terms: rest,
+                            index: 0,
+                            acc: TriMatch::False,
+                        });
+                        current = Some(first);
+                        continue;
+                    }
+                    value = TriMatch::False;
+                }
+                FilterExpr::Not(inner) => {
+                    stack.push(Frame::Not);
+                    current = Some(inner);
+                    continue;
+                }
+            }
+        }
+
+        let Some(frame) = stack.last_mut() else {
+            return value;
+        };
+        match frame {
+            Frame::Not => {
+                stack.pop();
+                value = match value {
+                    TriMatch::True => TriMatch::False,
+                    TriMatch::False => TriMatch::True,
+                    TriMatch::Unknown => TriMatch::Unknown,
+                };
+            }
+            Frame::And { terms, index, acc } => match value {
+                TriMatch::False => {
+                    stack.pop();
+                    value = TriMatch::False;
+                }
+                TriMatch::True | TriMatch::Unknown => {
+                    if value == TriMatch::Unknown {
+                        *acc = TriMatch::Unknown;
+                    }
+                    if let Some(next) = terms.get(*index) {
+                        *index += 1;
+                        current = Some(next);
+                    } else {
+                        value = *acc;
+                        stack.pop();
+                    }
+                }
+            },
+            Frame::Or { terms, index, acc } => match value {
+                TriMatch::True => {
+                    stack.pop();
+                    value = TriMatch::True;
+                }
+                TriMatch::False | TriMatch::Unknown => {
+                    if value == TriMatch::Unknown {
+                        *acc = TriMatch::Unknown;
+                    }
+                    if let Some(next) = terms.get(*index) {
+                        *index += 1;
+                        current = Some(next);
+                    } else {
+                        value = *acc;
+                        stack.pop();
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Exact `#![no_std]` comparison between an `i64` and an `f64` without 53-bit truncation.
+fn cmp_i64_f64(value: i64, bound: f64) -> Option<Ordering> {
+    let bits = bound.to_bits();
+    let sign = (bits >> 63) != 0;
+    let exp_raw = ((bits >> 52) & 0x7ff) as i32;
+    let mant = bits & ((1_u64 << 52) - 1);
+
+    if exp_raw == 0x7ff {
+        return if mant != 0 {
+            None
+        } else if sign {
+            Some(Ordering::Greater)
+        } else {
+            Some(Ordering::Less)
+        };
+    }
+    if exp_raw == 0 && mant == 0 {
+        return Some(value.cmp(&0));
+    }
+
+    let (exp, sig) = if exp_raw == 0 {
+        (-1022, mant)
+    } else {
+        (exp_raw - 1023, (1_u64 << 52) | mant)
+    };
+
+    if exp >= 63 {
+        return if !sign {
+            Some(Ordering::Less)
+        } else if exp == 63 && mant == 0 {
+            Some(value.cmp(&i64::MIN))
+        } else {
+            Some(Ordering::Greater)
+        };
+    }
+    if exp < 0 {
+        return if sign {
+            Some(if value >= 0 {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            })
+        } else {
+            Some(if value <= 0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            })
+        };
+    }
+
+    let shift = exp - 52;
+    if shift >= 0 {
+        let mag = i128::from(sig) << (shift as u32);
+        let bound_int = if sign { -mag } else { mag };
+        return Some(i128::from(value).cmp(&bound_int));
+    }
+    let rshift = (-shift) as u32;
+    let int_mag = i128::from(sig >> rshift);
+    let has_frac = (sig & ((1_u64 << rshift) - 1)) != 0;
+    let int_val = if sign { -int_mag } else { int_mag };
+    match i128::from(value).cmp(&int_val) {
+        Ordering::Equal if !has_frac => Some(Ordering::Equal),
+        Ordering::Equal if sign => Some(Ordering::Greater),
+        Ordering::Equal => Some(Ordering::Less),
+        non_eq => Some(non_eq),
     }
 }
 
@@ -223,16 +484,21 @@ fn matches_value(value: CellValue<'_>, op: &FilterOp) -> bool {
                     .windows(needle.len())
                     .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
         }
-        FilterOp::NumberRange { min, max } => {
-            let number = match value {
-                CellValue::Int(number) => number as f64,
-                CellValue::Float(number) => number,
-                _ => return false,
-            };
-            !number.is_nan()
-                && min.is_none_or(|bound| number >= bound)
-                && max.is_none_or(|bound| number <= bound)
-        }
+        FilterOp::NumberRange { min, max } => match value {
+            CellValue::Int(number) => {
+                min.is_none_or(|bound| {
+                    cmp_i64_f64(number, bound).is_some_and(|ord| ord != Ordering::Less)
+                }) && max.is_none_or(|bound| {
+                    cmp_i64_f64(number, bound).is_some_and(|ord| ord != Ordering::Greater)
+                })
+            }
+            CellValue::Float(number) => {
+                !number.is_nan()
+                    && min.is_none_or(|bound| !bound.is_nan() && number >= bound)
+                    && max.is_none_or(|bound| !bound.is_nan() && number <= bound)
+            }
+            _ => false,
+        },
         FilterOp::IsNull => matches!(value, CellValue::Null),
         FilterOp::NotNull => !matches!(value, CellValue::Null),
         FilterOp::OneOf(values) => values.iter().any(|item| value == item.as_cell_value()),
@@ -283,47 +549,41 @@ impl ExecutionPlan {
     ) -> Result<Self, PlanError> {
         use StageExecutor::{Bypass, Local, Remote};
 
-        let complete = caps.coverage == DataCoverage::Complete;
+        let complete_exact = caps.coverage == DataCoverage::Complete && count.exact().is_some();
         let sort = negotiate_stage(
             !query.sort.is_empty(),
-            complete,
+            complete_exact,
             caps.remote_sort,
             PlanError::UnsupportedGlobalSort,
         )?;
         let filter = negotiate_stage(
             query.filter.is_some(),
-            complete,
+            complete_exact,
             caps.remote_filter,
             PlanError::UnsupportedGlobalFilter,
         )?;
-        let grouping = negotiate_stage(
-            !query.group_by.is_empty(),
-            complete,
-            caps.remote_grouping,
-            PlanError::UnsupportedGrouping,
-        )?;
+        let grouping = if query.group_by.is_empty() {
+            Bypass
+        } else if caps.remote_grouping {
+            Remote
+        } else {
+            return Err(PlanError::UnsupportedGrouping);
+        };
         let seek = if query.seek_ordinal.is_none() {
             Bypass
         } else if caps.cursor_only || !caps.ordinal_seek || count.exact().is_none() {
             return Err(PlanError::UnsupportedExactSeek);
-        } else if complete {
+        } else if complete_exact {
             Local
         } else {
             Remote
         };
         let tree = if !has_topology {
             Bypass
-        } else if complete {
+        } else if complete_exact {
             Local
-        } else if filter == Remote {
-            if !caps.ancestor_closure {
-                return Err(PlanError::UnsupportedTreeClosure);
-            }
-            Remote
-        } else if caps.child_pages || sort == Remote || grouping == Remote {
-            Remote
         } else {
-            Local
+            return Err(PlanError::UnsupportedTreeClosure);
         };
         Ok(Self {
             filter,
@@ -331,7 +591,7 @@ impl ExecutionPlan {
             tree,
             grouping,
             seek,
-            export_complete: complete,
+            export_complete: complete_exact,
         })
     }
 }
@@ -419,6 +679,34 @@ impl PageRequestTracker {
     pub fn invalidate_snapshot(&mut self, new_snapshot_rev: u64) {
         self.in_flight
             .retain(|_, key| key.snapshot_rev == new_snapshot_rev);
+    }
+
+    /// Drops any in-flight page requests that do not match the current source, query epoch,
+    /// and snapshot revision so stale requests cannot permanently occupy capacity.
+    pub fn invalidate_context(
+        &mut self,
+        current_source: SourceId,
+        current_query_epoch: u64,
+        current_snapshot_rev: u64,
+    ) {
+        self.in_flight.retain(|_, key| {
+            key.source == current_source
+                && key.query_epoch == current_query_epoch
+                && key.snapshot_rev == current_snapshot_rev
+        });
+    }
+
+    /// Clears all outstanding page requests (used when switching data sources).
+    pub fn clear(&mut self) {
+        self.in_flight.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
     }
 }
 
@@ -692,10 +980,31 @@ mod tests {
                 filter: Local,
                 sort: Local,
                 tree: Local,
-                grouping: Local,
+                grouping: StageExecutor::Remote,
                 seek: Local,
                 export_complete: true,
             }
+        );
+
+        // P1-24: DataCoverage::Complete without Count::Exact must refuse local global sort/filter
+        // and report export_complete = false!
+        let local_only = SourceCapabilities::local_complete();
+        assert!(
+            !ExecutionPlan::negotiate(local_only, Count::Unknown, false, &QuerySpec::default())
+                .unwrap()
+                .export_complete
+        );
+        assert_eq!(
+            ExecutionPlan::negotiate(
+                local_only,
+                Count::Unknown,
+                false,
+                &QuerySpec {
+                    sort: SortSpec::single(SortKeySpec::default()),
+                    ..QuerySpec::default()
+                }
+            ),
+            Err(PlanError::UnsupportedGlobalSort)
         );
     }
 
@@ -778,22 +1087,84 @@ mod tests {
                 Err(PlanError::UnsupportedExactSeek)
             );
         }
+        // P1-23: Incomplete/remote tree is explicitly rejected until remote occurrence paging lands.
         assert_eq!(
             ExecutionPlan::negotiate(caps, exact, true, &query),
             Err(PlanError::UnsupportedTreeClosure)
         );
-        caps.ancestor_closure = true;
+        // Flat remote query succeeds with Remote stages.
         assert_eq!(
-            ExecutionPlan::negotiate(caps, exact, true, &query).unwrap(),
+            ExecutionPlan::negotiate(caps, exact, false, &query).unwrap(),
             ExecutionPlan {
                 filter: Remote,
                 sort: Remote,
-                tree: Remote,
+                tree: StageExecutor::Bypass,
                 grouping: Remote,
                 seek: Remote,
                 export_complete: false,
             }
         );
+    }
+
+    #[test]
+    fn deep_filter_expr_evaluates_clones_compares_and_drops_iteratively_without_stack_overflow() {
+        let mut expr = predicate(6, FilterOp::Equals(OwnedValue::Int(42)));
+        for _ in 0..20_000 {
+            expr = FilterExpr::Not(Box::new(expr));
+        }
+        let cloned = expr.clone();
+        assert_eq!(expr, cloned);
+        assert_eq!(eval_filter(&FilterSource, RowId(0), &expr), TriMatch::True);
+        drop(cloned);
+        drop(expr);
+    }
+
+    #[test]
+    fn number_range_compares_large_i64_without_53_bit_f64_precision_loss() {
+        // P1-26 regression: 2^53 + 1 must NOT match max = 2^53, and i64::MAX must NOT match min = 2^63!
+        let two_53 = 9_007_199_254_740_992_i64;
+        assert!(!matches_value(
+            CellValue::Int(two_53 + 1),
+            &FilterOp::NumberRange {
+                min: None,
+                max: Some(two_53 as f64),
+            }
+        ));
+        assert!(matches_value(
+            CellValue::Int(two_53),
+            &FilterOp::NumberRange {
+                min: None,
+                max: Some(two_53 as f64),
+            }
+        ));
+        assert!(!matches_value(
+            CellValue::Int(i64::MAX),
+            &FilterOp::NumberRange {
+                min: Some(9_223_372_036_854_775_808.0), // 2^63
+                max: None,
+            }
+        ));
+        assert!(matches_value(
+            CellValue::Int(i64::MIN),
+            &FilterOp::NumberRange {
+                min: Some(-9_223_372_036_854_775_808.0), // -2^63
+                max: Some(-9_223_372_036_854_775_808.0),
+            }
+        ));
+        assert!(!matches_value(
+            CellValue::Int(1),
+            &FilterOp::NumberRange {
+                min: Some(1.5),
+                max: None,
+            }
+        ));
+        assert!(matches_value(
+            CellValue::Int(-1),
+            &FilterOp::NumberRange {
+                min: Some(-1.5),
+                max: Some(-0.5),
+            }
+        ));
     }
 
     const PAGE: PageKey = PageKey {

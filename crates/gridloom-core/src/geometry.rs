@@ -174,6 +174,15 @@ fn reserve_to<T>(buffer: &mut Vec<T>, capacity: usize) {
     }
 }
 
+/// Encodes whether rows in a snapshot use zero-copy identity-flat ordinals
+/// or materialized [`DisplayKey`]s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RowIdentityMode {
+    #[default]
+    IdentityFlat,
+    Materialized,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GridViewSnapshot<'b> {
     pub rows: &'b [RowBand],
@@ -190,6 +199,7 @@ pub struct GridViewSnapshot<'b> {
     pub scroll: (SubPx, SubPx),
     pub content_size: (SubPx, SubPx),
     pub token: FrameToken,
+    pub identity_mode: RowIdentityMode,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -593,20 +603,38 @@ impl<'a> Projection<'a> {
                 .scale
                 .snap_subpx_to_device_px(self.header.end)
                 > 0;
+        let cols_meta = &self.input.columns.cols;
         self.panes
             .iter()
             .filter(move |_| enabled)
             .flat_map(move |pane| {
-                pane.visible.clone().filter_map(move |index| {
-                    let col = self.col_band(pane, index);
-                    if !col.visible || col.local_x1 > pane.clip.end {
+                let is_resizable_handle = move |index: usize| -> Option<ColBand> {
+                    if !cols_meta[index].resizable {
                         return None;
                     }
-                    let handle = Span {
-                        start: col.local_x1 - half,
-                        end: col.local_x1 + half,
+                    let col = self.col_band(pane, index);
+                    (col.visible && col.local_x1 <= pane.clip.end).then_some(col)
+                };
+                pane.visible.clone().filter_map(move |index| {
+                    let col = is_resizable_handle(index)?;
+                    let mut start = col.local_x1 - half;
+                    let mut end = col.local_x1 + half;
+                    // Split overlapping adjacent handles cleanly at their divider midpoint so
+                    // narrow columns are never completely shadowed by neighbors.
+                    if let Some(prev) = (pane.visible.start..index)
+                        .rev()
+                        .find_map(is_resizable_handle)
+                    {
+                        let mid = prev.local_x1 + (col.local_x1 - prev.local_x1) / 2;
+                        start = start.max(mid);
                     }
-                    .clipped(pane.clip);
+                    if let Some(next) =
+                        ((index + 1)..pane.visible.end).find_map(is_resizable_handle)
+                    {
+                        let mid = col.local_x1 + (next.local_x1 - col.local_x1) / 2;
+                        end = end.min(mid);
+                    }
+                    let handle = Span { start, end }.clipped(pane.clip);
                     let phys_rect = handle.snapped_rect(self.header, self.input.viewport.scale);
                     (!phys_rect.is_empty()).then_some(ResizeHandleRect {
                         col_id: col.col_id,
@@ -688,7 +716,7 @@ impl<'a> Projection<'a> {
             headers: self.header_fragments().count(),
             sticky: self.sticky_fragments().count(),
             selections: selection_count
-                .checked_mul(3 * 3)
+                .checked_mul(3)
                 .ok_or(OverflowError::ViewportOverflow)?,
             handles: self.resize_handles().count(),
         };
@@ -770,6 +798,21 @@ pub fn project_into_with_view_and_selections<'b>(
     active_selection: Option<CellRange>,
     buffers: &'b mut FrameBuffers,
 ) -> Result<GridViewSnapshot<'b>, GridError> {
+    if let Some(view) = prepared {
+        let vt = view.token();
+        if vt.source != input.token.source
+            || vt.data_rev != input.token.data_rev
+            || vt.topology_rev != input.token.topology_rev
+            || vt.view_epoch != input.token.view_epoch
+            || view.row_count() != input.rows.len()
+        {
+            return Err(PlanError::StaleFrameToken.into());
+        }
+    }
+    let identity_mode = match prepared {
+        Some(view) if !view.is_identity_flat() => RowIdentityMode::Materialized,
+        _ => RowIdentityMode::IdentityFlat,
+    };
     let projection = Projection::new(input)?;
     let selection_count = selection_stack
         .len()
@@ -831,6 +874,7 @@ pub fn project_into_with_view_and_selections<'b>(
         scroll: projection.scroll,
         content_size: (input.columns.total_width, input.rows.total_extent()),
         token: input.token,
+        identity_mode,
     })
 }
 
@@ -870,10 +914,19 @@ fn emit_selection_fragments(
         if top_px >= bottom_px {
             continue;
         }
-        let top_edge =
-            first_row.rank.0 == range.row_start && first_row.clip_y0 == first_row.local_y0;
-        let bottom_edge =
-            last_row.rank.0 + 1 == range.row_end && last_row.clip_y1 == last_row.local_y1;
+        let top_edge = first_row.clip_y0 == first_row.local_y0
+            && (first_row.rank.0 == range.row_start
+                || rows[row_start_idx..row_end_idx]
+                    .iter()
+                    .take_while(|r| r.rank.0 < first_row.rank.0)
+                    .all(|r| !r.visible && r.clip_y0 == r.local_y0 && r.phys_y0 == top_px));
+        let bottom_edge = last_row.clip_y1 == last_row.local_y1
+            && (last_row.rank.0 + 1 == range.row_end
+                || rows[row_start_idx..row_end_idx]
+                    .iter()
+                    .rev()
+                    .take_while(|r| r.rank.0 > last_row.rank.0)
+                    .all(|r| !r.visible && r.clip_y1 == r.local_y1 && r.phys_y1 == bottom_px));
 
         for (pane_idx, pin) in panes.into_iter().enumerate() {
             let pane_cols = &cols[col_splits[pane_idx]..col_splits[pane_idx + 1]];
@@ -907,10 +960,32 @@ fn emit_selection_fragments(
             if bottom_edge {
                 borders = borders.union(BorderEdges::BOTTOM);
             }
-            if first_col.display_col == range.col_start && first_col.clip_x0 == first_col.local_x0 {
+            let left_edge = first_col.clip_x0 == first_col.local_x0
+                && (first_col.display_col == range.col_start
+                    || (pane_cols
+                        .get(c_start)
+                        .is_some_and(|c| c.display_col == range.col_start)
+                        && pane_cols[c_start..c_end]
+                            .iter()
+                            .take_while(|c| c.display_col < first_col.display_col)
+                            .all(|c| {
+                                !c.visible && c.clip_x0 == c.local_x0 && c.phys_x0 == left_px
+                            })));
+            let right_edge = last_col.clip_x1 == last_col.local_x1
+                && (last_col.display_col + 1 == range.col_end
+                    || (c_end > c_start
+                        && pane_cols[c_end - 1].display_col + 1 == range.col_end
+                        && pane_cols[c_start..c_end]
+                            .iter()
+                            .rev()
+                            .take_while(|c| c.display_col > last_col.display_col)
+                            .all(|c| {
+                                !c.visible && c.clip_x1 == c.local_x1 && c.phys_x1 == right_px
+                            })));
+            if left_edge {
                 borders = borders.union(BorderEdges::LEFT);
             }
-            if last_col.display_col + 1 == range.col_end && last_col.clip_x1 == last_col.local_x1 {
+            if right_edge {
                 borders = borders.union(BorderEdges::RIGHT);
             }
             out.push(SelectionFragment {
@@ -949,6 +1024,7 @@ pub enum HitTarget {
     },
     BodyCell {
         token: FrameToken,
+        identity_mode: RowIdentityMode,
         pin: PinZone,
         rank: ViewRank,
         key: Option<DisplayKey>,
@@ -1009,7 +1085,11 @@ pub fn hit_test(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i32) -> Hi
             depth: sticky.depth,
         };
     }
-    let cols = &snapshot.cols[snapshot.col_splits[pane]..snapshot.col_splits[pane + 1]];
+    let split_start = snapshot.col_splits[pane];
+    let split_end = snapshot.col_splits[pane + 1];
+    let Some(cols) = snapshot.cols.get(split_start..split_end) else {
+        return HitTarget::Empty;
+    };
     let row = snapshot
         .rows
         .get(snapshot.rows.partition_point(|row| row.phys_y1 <= phys_y));
@@ -1022,6 +1102,7 @@ pub fn hit_test(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i32) -> Hi
     {
         return HitTarget::BodyCell {
             token,
+            identity_mode: snapshot.identity_mode,
             pin: col.pin,
             rank: row.rank,
             key: row.key,
@@ -1051,6 +1132,7 @@ pub fn resolve_hit(
 ) -> Result<Option<ResolvedHit>, PlanError> {
     let HitTarget::BodyCell {
         token,
+        identity_mode,
         rank,
         col_id,
         key,
@@ -1069,7 +1151,10 @@ pub fn resolve_hit(
             actual,
         });
     }
-    if source.revision() != token.data_rev {
+    let topo_rev = source
+        .topology()
+        .map_or(0, crate::source::TreeTopologySource::topology_revision);
+    if source.revision() != token.data_rev || topo_rev != token.topology_rev {
         return Err(PlanError::StaleFrameToken);
     }
     let row = match key {
@@ -1077,7 +1162,9 @@ pub fn resolve_hit(
             Some(topology) => topology.node(occurrence).value().map(|node| node.row),
             None => Some(RowId(occurrence.0)),
         },
-        None if source.topology().is_none() => source.row_at(rank.0).value(),
+        None if identity_mode == RowIdentityMode::IdentityFlat && source.topology().is_none() => {
+            source.row_at(rank.0).value()
+        }
         Some(DisplayKey::Group(_) | DisplayKey::Gap { .. }) | None => None,
     };
     Ok(row.and_then(|row_id| {
@@ -1108,6 +1195,7 @@ mod tests {
     const TOKEN: FrameToken = FrameToken {
         source: SourceId(7),
         data_rev: 12,
+        topology_rev: 0,
         view_epoch: 3,
         layout_epoch: 5,
         frame_id: 9,
@@ -1284,6 +1372,7 @@ mod tests {
                         let key = [OUTER, INNER].get(rank).copied();
                         return HitTarget::BodyCell {
                             token,
+                            identity_mode: RowIdentityMode::IdentityFlat,
                             pin,
                             rank: ViewRank(rank as u64),
                             key,
@@ -1528,6 +1617,7 @@ mod tests {
             hit_test(&view, 0, 0),
             HitTarget::BodyCell {
                 token: TOKEN,
+                identity_mode: RowIdentityMode::IdentityFlat,
                 pin: PinZone::Center,
                 rank: ViewRank(scroll + 31),
                 key: None,
@@ -1668,6 +1758,7 @@ mod tests {
         };
         let body_hit = |key, rank| HitTarget::BodyCell {
             token: TOKEN,
+            identity_mode: RowIdentityMode::IdentityFlat,
             pin: PinZone::Center,
             rank: ViewRank(rank),
             key,
@@ -1718,15 +1809,40 @@ mod tests {
         assert_eq!(resolve_hit(&lease, body_hit(Some(gap), 0), TOKEN), Ok(None));
         assert_eq!(resolve_hit(&lease, HitTarget::Empty, TOKEN), Ok(None));
         lease.tree = true;
+        let tree_token = FrameToken {
+            topology_rev: 1,
+            ..TOKEN
+        };
+        let tree_hit = |key, rank| HitTarget::BodyCell {
+            token: tree_token,
+            identity_mode: RowIdentityMode::Materialized,
+            pin: PinZone::Center,
+            rank: ViewRank(rank),
+            key,
+            display_col: 0,
+            col_id: ColId(5),
+        };
+        assert_eq!(
+            resolve_hit(
+                &lease,
+                tree_hit(Some(DisplayKey::Data(OccurrenceId(99))), 0),
+                tree_token
+            ),
+            Ok(Some(ResolvedHit {
+                token: tree_token,
+                ..expected
+            }))
+        );
+        // P1-35: stale topology_rev (0 vs 1) must be rejected!
         assert_eq!(
             resolve_hit(
                 &lease,
                 body_hit(Some(DisplayKey::Data(OccurrenceId(99))), 0),
                 TOKEN
             ),
-            Ok(Some(expected))
+            Err(PlanError::StaleFrameToken)
         );
-        assert_eq!(resolve_hit(&lease, body_hit(None, 0), TOKEN), Ok(None));
+        assert_eq!(resolve_hit(&lease, tree_hit(None, 0), tree_token), Ok(None));
         assert_eq!(
             resolve_hit(
                 &lease,

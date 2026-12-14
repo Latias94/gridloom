@@ -105,8 +105,10 @@ struct ChunkedRows {
 
 impl ChunkedRows {
     fn new(heights: impl ExactSizeIterator<Item = u32>) -> Result<Self, OverflowError> {
-        validate_resident_len(heights.len() as u64)?;
-        let mut ends = Vec::with_capacity(heights.len());
+        let len = validate_resident_len(heights.len() as u64)?;
+        let mut ends = Vec::new();
+        ends.try_reserve_exact(len)
+            .map_err(|_| OverflowError::RowCountLimit)?;
         let mut minimum = Minimum::EMPTY;
         let mut end = 0_u32;
         let mut total = 0_u64;
@@ -462,9 +464,7 @@ pub struct RowMeasurementStore {
 
 impl RowMeasurementStore {
     pub fn new(default_height_subpx: u32) -> Result<Self, OverflowError> {
-        if default_height_subpx == 0 {
-            return Err(OverflowError::RowHeightZero);
-        }
+        validate_chunked_height(default_height_subpx)?;
         Ok(Self {
             default_height_subpx,
             override_height: BTreeMap::new(),
@@ -477,9 +477,7 @@ impl RowMeasurementStore {
         occurrence: OccurrenceId,
         height_subpx: u32,
     ) -> Result<Option<u32>, OverflowError> {
-        if height_subpx == 0 {
-            return Err(OverflowError::RowHeightZero);
-        }
+        validate_chunked_height(height_subpx)?;
         Ok(self.override_height.insert(occurrence, height_subpx))
     }
 
@@ -488,15 +486,18 @@ impl RowMeasurementStore {
     }
 
     /// Registers the expected key before measurements are requested. Older revisions
-    /// cannot replace it, and changes to layout signatures invalidate the old value.
+    /// or older request generations cannot replace it, and changes to layout signatures
+    /// invalidate the old value.
     pub fn set_current_key(&mut self, key: MeasurementKey) -> bool {
         let slot = self
             .measured
             .entry(key.occurrence)
             .or_insert(MeasurementSlot { key, value: None });
-        if key.content_rev < slot.key.content_rev
-            || key.font_rev < slot.key.font_rev
-            || key.scale_rev < slot.key.scale_rev
+        if slot.key.source == key.source
+            && (key.request_gen < slot.key.request_gen
+                || key.content_rev < slot.key.content_rev
+                || key.font_rev < slot.key.font_rev
+                || key.scale_rev < slot.key.scale_rev)
         {
             return false;
         }
@@ -506,21 +507,23 @@ impl RowMeasurementStore {
         true
     }
 
-    /// Records a measurement only for the expected key (or the first key seen).
-    /// A partial measurement never replaces a reported height for the same key.
+    /// Records a measurement strictly for a previously registered current key.
+    ///
+    /// Rejects unregistered keys (preventing stale cross-source replies after `clear()`),
+    /// out-of-range heights (`0` or `> MAX_CHUNKED_ROW_HEIGHT_SUBPX`), and partial updates
+    /// that would downgrade an already-reported height for the same key.
     pub fn insert_measurement(
         &mut self,
         key: MeasurementKey,
         height_subpx: u32,
         reported: bool,
     ) -> bool {
-        if height_subpx == 0 {
+        if validate_chunked_height(height_subpx).is_err() {
             return false;
         }
-        let slot = self
-            .measured
-            .entry(key.occurrence)
-            .or_insert(MeasurementSlot { key, value: None });
+        let Some(slot) = self.measured.get_mut(&key.occurrence) else {
+            return false;
+        };
         if slot.key != key {
             return false;
         }
@@ -563,6 +566,13 @@ impl RowMeasurementStore {
     /// Returns `true` when neither overrides nor measurements are recorded.
     pub fn is_empty(&self) -> bool {
         self.override_height.is_empty() && self.measured.is_empty()
+    }
+
+    /// Returns `true` only when at least one explicit override or concrete measured height exists.
+    ///
+    /// Merely registering a pending [`MeasurementKey`] does not force dense row-axis allocation.
+    pub fn has_resolved_heights(&self) -> bool {
+        !self.override_height.is_empty() || self.measured.values().any(|s| s.value.is_some())
     }
 
     /// Clears all overrides and recorded measurements (used when switching data sources).
@@ -746,6 +756,7 @@ mod tests {
     fn measurements_respect_precedence_and_reject_old_keys() {
         let mut store = RowMeasurementStore::new(64).unwrap();
         let key = MeasurementKey {
+            source: crate::id::SourceId(1),
             occurrence: OccurrenceId(9),
             content_rev: 1,
             width_sig: 2,
@@ -753,16 +764,25 @@ mod tests {
             font_rev: 4,
             wrap_mode: 5,
             scale_rev: 6,
+            request_gen: 1,
         };
         assert_eq!(store.height_for(key), 64);
+        // P1-17: Unregistered key must be rejected before set_current_key!
+        assert!(!store.insert_measurement(key, 100, false));
+        assert!(store.set_current_key(key));
+        assert!(!store.has_resolved_heights());
         assert!(store.insert_measurement(key, 100, false));
+        assert!(store.has_resolved_heights());
         assert_eq!(store.height_for(key), 100);
+        // P1-16: Out-of-bounds height must be rejected without mutating stored value!
+        assert!(!store.insert_measurement(key, MAX_CHUNKED_ROW_HEIGHT_SUBPX + 1, true));
         assert!(store.insert_measurement(key, 90, true));
         assert!(store.insert_measurement(key, 110, false));
         assert_eq!(store.height_for(key), 90);
         store.set_override(key.occurrence, 70).unwrap();
         let resized = MeasurementKey {
             width_sig: 1,
+            request_gen: 2,
             ..key
         };
         assert!(store.set_current_key(resized));
@@ -773,6 +793,7 @@ mod tests {
         let revised = MeasurementKey {
             content_rev: 2,
             scale_rev: 7,
+            request_gen: 3,
             ..resized
         };
         assert!(store.set_current_key(revised));

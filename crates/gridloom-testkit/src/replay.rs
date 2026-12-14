@@ -3,16 +3,20 @@
 //! Replays identical normalized inputs, viewport updates, row measurements, and async
 //! validation/write replies through two distinct simulated host adapters:
 //! - [`SimHostMode::ImmediatePull`]: re-projects every frame unconditionally.
-//! - [`SimHostMode::RetainedPush`]: only re-projects when `DirtyFlags` or `Effect::NeedsRedraw` demands it.
+//! - [`SimHostMode::RetainedPush`]: only re-projects when `DirtyFlags` or effects demand it.
 //!
-//! Both hosts must emit bit-identical canonical [`FrameDigest`]s after every trace step.
+//! Unlike synchronous nested reducers, async replies (`ValidationReply`, `WriteReply`) are
+//! queued in an explicit FIFO event queue and drained cleanly after each effect batch
+//! (honoring ADR-0004).
+
+use std::collections::VecDeque;
 
 use gridloom::{OwnedTableSource, OwnedTreeSource};
 use gridloom_core::{
-    CellPatch, ColId, ColumnDef, DataSource, DirtyFlags, EditSessionId, Effect, EffectQueue,
-    FilterExpr, FilterId, FrameBuffers, GridEngine, GridViewSnapshot, HistoryOwner, HitHint, Input,
-    KeyCode, Modifiers, OccurrenceId, OwnedValue, PointerButton, PointerId, RequestId, SortSpec,
-    Viewport, WheelUnit, WriteOutcome,
+    CellPatch, CellValue, ColId, ColumnDef, DataSource, DisplayKey, EditPhase, EditSessionId,
+    Effect, EffectQueue, FilterExpr, FilterId, FocusTarget, FrameBuffers, GridEngine,
+    GridViewSnapshot, HistoryOwner, HitHint, Input, KeyCode, Modifiers, OccurrenceId, OwnedValue,
+    PointerButton, PointerId, RequestId, SortSpec, TxId, Viewport, WheelUnit, WriteOutcome,
 };
 
 /// Host adapter simulation strategy.
@@ -24,7 +28,7 @@ pub enum SimHostMode {
     RetainedPush,
 }
 
-/// Canonical deterministic digest of a projected frame + engine state.
+/// Canonical deterministic digest of a projected frame + interactive engine state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameDigest {
     pub hash: u64,
@@ -33,6 +37,9 @@ pub struct FrameDigest {
     pub selection_fragments: usize,
     pub scroll_x: u64,
     pub scroll_y: u64,
+    pub in_flight_writes: usize,
+    pub undo_len: usize,
+    pub redo_len: usize,
 }
 
 struct Fnv64(u64);
@@ -57,16 +64,43 @@ impl Fnv64 {
         self.write_u64(u64::from(value as u32));
     }
 
+    fn write_display_key(&mut self, key: Option<DisplayKey>) {
+        match key {
+            None => self.write_u64(0),
+            Some(DisplayKey::Data(occ)) => {
+                self.write_u64(1);
+                self.write_u64(occ.0);
+            }
+            Some(DisplayKey::Group(gid)) => {
+                self.write_u64(2);
+                self.write_u64(gid.0);
+            }
+            Some(DisplayKey::Gap {
+                source,
+                query_epoch,
+                route,
+                ordinal,
+            }) => {
+                self.write_u64(3);
+                self.write_u64(source.0);
+                self.write_u64(query_epoch);
+                self.write_u64(route.0);
+                self.write_u64(ordinal);
+            }
+        }
+    }
+
     fn finish(self) -> u64 {
         self.0
     }
 }
 
-/// Computes a canonical platform-independent digest over a projected [`GridViewSnapshot`].
-pub fn digest_snapshot(snapshot: &GridViewSnapshot<'_>) -> FrameDigest {
+/// Computes a canonical platform-independent digest over a projected snapshot and engine state.
+pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> FrameDigest {
     let mut hasher = Fnv64::new();
     hasher.write_u64(snapshot.token.source.0);
     hasher.write_u64(snapshot.token.data_rev);
+    hasher.write_u64(snapshot.token.topology_rev);
     hasher.write_u64(snapshot.token.view_epoch);
     hasher.write_u64(snapshot.token.layout_epoch);
     hasher.write_u64(snapshot.scroll.0.0);
@@ -82,6 +116,7 @@ pub fn digest_snapshot(snapshot: &GridViewSnapshot<'_>) -> FrameDigest {
     let mut visible_rows = 0;
     for r in snapshot.rows {
         hasher.write_u64(r.rank.0);
+        hasher.write_display_key(r.key);
         hasher.write_i64(r.local_y0);
         hasher.write_i64(r.local_y1);
         hasher.write_i32(r.phys_y0);
@@ -110,6 +145,16 @@ pub fn digest_snapshot(snapshot: &GridViewSnapshot<'_>) -> FrameDigest {
         hasher.write_i32(h.phys_rect.y1);
         hasher.write_i64(h.sticky_label_x_subpx);
     }
+    for handle in snapshot.handles {
+        hasher.write_u64(u64::from(handle.col_id.0));
+        hasher.write_i32(handle.phys_rect.x0);
+        hasher.write_i32(handle.phys_rect.x1);
+    }
+    for sticky in snapshot.sticky {
+        hasher.write_display_key(Some(sticky.key));
+        hasher.write_i32(sticky.phys_y0);
+        hasher.write_i32(sticky.phys_y1);
+    }
     for sel in snapshot.selections {
         hasher.write_i32(sel.phys_rect.x0);
         hasher.write_i32(sel.phys_rect.y0);
@@ -117,6 +162,50 @@ pub fn digest_snapshot(snapshot: &GridViewSnapshot<'_>) -> FrameDigest {
         hasher.write_i32(sel.phys_rect.y1);
         hasher.write_u64(u64::from(sel.borders.0));
     }
+
+    // Include interactive semantics (focus, edit phase, history counts, conflict)
+    match engine.interaction().selection.focus {
+        FocusTarget::None => hasher.write_u64(0),
+        FocusTarget::Header(c) => {
+            hasher.write_u64(1);
+            hasher.write_u64(u64::from(c.0));
+        }
+        FocusTarget::Row(k) => {
+            hasher.write_u64(2);
+            hasher.write_display_key(Some(k));
+        }
+        FocusTarget::Cell { key, col } => {
+            hasher.write_u64(3);
+            hasher.write_display_key(Some(key));
+            hasher.write_u64(u64::from(col.0));
+        }
+        FocusTarget::TreeChevron(occ) => {
+            hasher.write_u64(4);
+            hasher.write_u64(occ.0);
+        }
+    }
+    let edit_tag = match engine.interaction().edit.as_ref().map(|e| e.phase) {
+        None => 0,
+        Some(EditPhase::AwaitingOriginal) => 1,
+        Some(EditPhase::Draft { composing: false }) => 2,
+        Some(EditPhase::Draft { composing: true }) => 3,
+        Some(EditPhase::Validating { .. }) => 4,
+        Some(EditPhase::Committing { .. }) => 5,
+        Some(EditPhase::Conflict { .. }) => 6,
+    };
+    hasher.write_u64(edit_tag);
+    let in_flight_writes = engine.interaction().in_flight.len();
+    let (undo_len, redo_len) = engine
+        .interaction()
+        .undo()
+        .map_or((0, 0), |u| (u.undo_len(), u.redo_len()));
+    hasher.write_u64(in_flight_writes as u64);
+    hasher.write_u64(undo_len as u64);
+    hasher.write_u64(redo_len as u64);
+    hasher.write_u64(u64::from(
+        engine.interaction().last_history_conflict().is_some(),
+    ));
+
     FrameDigest {
         hash: hasher.finish(),
         visible_rows,
@@ -124,6 +213,9 @@ pub fn digest_snapshot(snapshot: &GridViewSnapshot<'_>) -> FrameDigest {
         selection_fragments: snapshot.selections.len(),
         scroll_x: snapshot.scroll.0.0,
         scroll_y: snapshot.scroll.1.0,
+        in_flight_writes,
+        undo_len,
+        redo_len,
     }
 }
 
@@ -200,6 +292,20 @@ pub enum TraceStep {
     },
 }
 
+#[derive(Clone, Debug)]
+enum QueuedReply {
+    Validation {
+        session_id: EditSessionId,
+        draft_rev: u64,
+        req_id: RequestId,
+        valid: bool,
+    },
+    Write {
+        tx_id: TxId,
+        outcome: WriteOutcome,
+    },
+}
+
 /// Simulated host wrapping a [`GridEngine`] and a [`ReplayBackend`].
 #[derive(Debug)]
 pub struct SimHost<B: ReplayBackend> {
@@ -209,7 +315,7 @@ pub struct SimHost<B: ReplayBackend> {
     buffers: FrameBuffers,
     effects: EffectQueue,
     last_digest: Option<FrameDigest>,
-    pending_validation: Option<(EditSessionId, u64, RequestId)>,
+    reply_queue: VecDeque<QueuedReply>,
 }
 
 impl<B: ReplayBackend> SimHost<B> {
@@ -237,7 +343,7 @@ impl<B: ReplayBackend> SimHost<B> {
             buffers,
             effects,
             last_digest: None,
-            pending_validation: None,
+            reply_queue: VecDeque::new(),
         };
         host.project_and_digest();
         host
@@ -250,7 +356,7 @@ impl<B: ReplayBackend> SimHost<B> {
             .engine
             .project_into(&mut self.buffers)
             .expect("projection fits");
-        let digest = digest_snapshot(&snap);
+        let digest = digest_frame(&self.engine, &snap);
         self.last_digest = Some(digest);
         digest
     }
@@ -267,11 +373,53 @@ impl<B: ReplayBackend> SimHost<B> {
             .expect("hit_hint_for valid")
     }
 
+    /// Central single-entry reducer dispatch: ALWAYS drains emitted effects unconditionally
+    /// (fixes P0-13 short-circuit bug) and pumps queued async replies cleanly without nesting.
+    fn dispatch_input(&mut self, input: Input<'_>, hit: HitHint) -> bool {
+        let dirty = self
+            .engine
+            .reduce(input, hit, &mut self.effects)
+            .expect("reduce fits effect queue");
+        let mut needs_redraw = !dirty.is_empty();
+        // Unconditionally drain effects AND any queued async replies until quiescent.
+        loop {
+            let drained = self.drain_effects();
+            needs_redraw |= drained;
+            let Some(reply) = self.reply_queue.pop_front() else {
+                break;
+            };
+            let reply_input = match reply {
+                QueuedReply::Validation {
+                    session_id,
+                    draft_rev,
+                    req_id,
+                    valid,
+                } => Input::ValidationReply {
+                    session_id,
+                    draft_rev,
+                    req_id,
+                    valid,
+                },
+                QueuedReply::Write { tx_id, outcome } => Input::WriteReply { tx_id, outcome },
+            };
+            let reply_dirty = self
+                .engine
+                .reduce(reply_input, HitHint::Empty, &mut self.effects)
+                .expect("reply reduce fits effect queue");
+            needs_redraw |= !reply_dirty.is_empty();
+        }
+        needs_redraw
+    }
+
     fn drain_effects(&mut self) -> bool {
+        if self.effects.as_slice().is_empty() {
+            return false;
+        }
         let mut needs_redraw = false;
         let mut needs_prepare = false;
         let queued: Vec<Effect> = self.effects.as_slice().to_vec();
         self.effects.clear();
+
         for effect in queued {
             if effect == Effect::NeedsRedraw {
                 needs_redraw = true;
@@ -300,10 +448,13 @@ impl<B: ReplayBackend> SimHost<B> {
                             .backend
                             .cell(target.row, target.field)
                             .value()
-                            .map_or(OwnedValue::Null, gridloom_core::CellValue::to_owned_value);
-                        self.engine
-                            .interaction_mut()
-                            .initialize_edit(session_id, target, original);
+                            .map_or(OwnedValue::Null, CellValue::to_owned_value);
+                        assert!(
+                            self.engine
+                                .interaction_mut()
+                                .initialize_edit(session_id, target, original),
+                            "initialize_edit must succeed for newly opened overlay"
+                        );
                     }
                     needs_redraw = true;
                 }
@@ -312,7 +463,12 @@ impl<B: ReplayBackend> SimHost<B> {
                     draft_rev,
                     req_id,
                 } => {
-                    self.pending_validation = Some((session_id, draft_rev, req_id));
+                    self.reply_queue.push_back(QueuedReply::Validation {
+                        session_id,
+                        draft_rev,
+                        req_id,
+                        valid: true,
+                    });
                 }
                 Effect::ApplyWrite { tx_id, atomic } => {
                     let patches = self
@@ -323,50 +479,18 @@ impl<B: ReplayBackend> SimHost<B> {
                         .map(|w| w.patches.clone());
                     if let Some(patches) = patches {
                         let outcome = self.backend.apply_patches(&patches, atomic);
-                        let mut reply_effects = EffectQueue::new(16);
-                        let dirty = self
-                            .engine
-                            .reduce(
-                                Input::WriteReply { tx_id, outcome },
-                                HitHint::Empty,
-                                &mut reply_effects,
-                            )
-                            .expect("write reply fits");
-                        if dirty.contains(DirtyFlags::VIEW) {
-                            needs_prepare = true;
-                        }
-                        if !dirty.is_empty() {
-                            needs_redraw = true;
-                        }
+                        self.reply_queue
+                            .push_back(QueuedReply::Write { tx_id, outcome });
                     }
                 }
                 Effect::InvalidateSourceCache => {
                     needs_prepare = true;
                     needs_redraw = true;
                 }
+                Effect::HistoryConflict(_) => {
+                    needs_redraw = true;
+                }
                 _ => {}
-            }
-        }
-
-        if let Some((session_id, draft_rev, req_id)) = self.pending_validation.take() {
-            let dirty = self
-                .engine
-                .reduce(
-                    Input::ValidationReply {
-                        session_id,
-                        draft_rev,
-                        req_id,
-                        valid: true,
-                    },
-                    HitHint::Empty,
-                    &mut self.effects,
-                )
-                .expect("validation reply fits");
-            if !dirty.is_empty() {
-                needs_redraw = true;
-            }
-            if !self.effects.as_slice().is_empty() {
-                needs_redraw |= self.drain_effects();
             }
         }
 
@@ -374,7 +498,10 @@ impl<B: ReplayBackend> SimHost<B> {
             self.engine
                 .prepare(&self.backend, &mut self.effects)
                 .expect("prepare after effect");
-            self.effects.clear();
+            // Source didn't change, but drain any effects emitted by prepare.
+            if !self.effects.as_slice().is_empty() {
+                let _ = self.drain_effects();
+            }
             needs_redraw = true;
         }
         needs_redraw
@@ -382,11 +509,10 @@ impl<B: ReplayBackend> SimHost<B> {
 
     /// Executes one trace step and returns the canonical [`FrameDigest`].
     pub fn step(&mut self, step: &TraceStep) -> FrameDigest {
-        let mut dirty_redraw = false;
-        match step {
+        let dirty_redraw = match step {
             TraceStep::SetViewport(vp) => {
                 self.engine.set_viewport(*vp).expect("set_viewport");
-                dirty_redraw = true;
+                true
             }
             TraceStep::PointerDown {
                 pointer,
@@ -400,22 +526,17 @@ impl<B: ReplayBackend> SimHost<B> {
                 let scale = self.engine.viewport().scale;
                 let x_subpx = (i64::from(*phys_x) * (1_i64 << 22)) / i64::from(scale.0);
                 let y_subpx = (i64::from(*phys_y) * (1_i64 << 22)) / i64::from(scale.0);
-                let dirty = self
-                    .engine
-                    .reduce(
-                        Input::PointerDown {
-                            pointer: *pointer,
-                            x_subpx,
-                            y_subpx,
-                            button: *button,
-                            click_count: *click_count,
-                            modifiers: *modifiers,
-                        },
-                        hit,
-                        &mut self.effects,
-                    )
-                    .expect("reduce");
-                dirty_redraw |= !dirty.is_empty() || self.drain_effects();
+                self.dispatch_input(
+                    Input::PointerDown {
+                        pointer: *pointer,
+                        x_subpx,
+                        y_subpx,
+                        button: *button,
+                        click_count: *click_count,
+                        modifiers: *modifiers,
+                    },
+                    hit,
+                )
             }
             TraceStep::PointerMove {
                 pointer,
@@ -427,20 +548,15 @@ impl<B: ReplayBackend> SimHost<B> {
                 let scale = self.engine.viewport().scale;
                 let x_subpx = (i64::from(*phys_x) * (1_i64 << 22)) / i64::from(scale.0);
                 let y_subpx = (i64::from(*phys_y) * (1_i64 << 22)) / i64::from(scale.0);
-                let dirty = self
-                    .engine
-                    .reduce(
-                        Input::PointerMove {
-                            pointer: *pointer,
-                            x_subpx,
-                            y_subpx,
-                            modifiers: *modifiers,
-                        },
-                        hit,
-                        &mut self.effects,
-                    )
-                    .expect("reduce");
-                dirty_redraw |= !dirty.is_empty() || self.drain_effects();
+                self.dispatch_input(
+                    Input::PointerMove {
+                        pointer: *pointer,
+                        x_subpx,
+                        y_subpx,
+                        modifiers: *modifiers,
+                    },
+                    hit,
+                )
             }
             TraceStep::PointerUp {
                 pointer,
@@ -453,130 +569,96 @@ impl<B: ReplayBackend> SimHost<B> {
                 let scale = self.engine.viewport().scale;
                 let x_subpx = (i64::from(*phys_x) * (1_i64 << 22)) / i64::from(scale.0);
                 let y_subpx = (i64::from(*phys_y) * (1_i64 << 22)) / i64::from(scale.0);
-                let dirty = self
-                    .engine
-                    .reduce(
-                        Input::PointerUp {
-                            pointer: *pointer,
-                            x_subpx,
-                            y_subpx,
-                            button: *button,
-                            modifiers: *modifiers,
-                        },
-                        hit,
-                        &mut self.effects,
-                    )
-                    .expect("reduce");
-                dirty_redraw |= !dirty.is_empty() || self.drain_effects();
+                self.dispatch_input(
+                    Input::PointerUp {
+                        pointer: *pointer,
+                        x_subpx,
+                        y_subpx,
+                        button: *button,
+                        modifiers: *modifiers,
+                    },
+                    hit,
+                )
             }
             TraceStep::Wheel {
                 dx_subpx,
                 dy_subpx,
                 unit,
                 modifiers,
-            } => {
-                let dirty = self
-                    .engine
-                    .reduce(
-                        Input::Wheel {
-                            dx_subpx: *dx_subpx,
-                            dy_subpx: *dy_subpx,
-                            unit: *unit,
-                            modifiers: *modifiers,
-                        },
-                        HitHint::Empty,
-                        &mut self.effects,
-                    )
-                    .expect("reduce");
-                dirty_redraw |= !dirty.is_empty() || self.drain_effects();
-            }
+            } => self.dispatch_input(
+                Input::Wheel {
+                    dx_subpx: *dx_subpx,
+                    dy_subpx: *dy_subpx,
+                    unit: *unit,
+                    modifiers: *modifiers,
+                },
+                HitHint::Empty,
+            ),
             TraceStep::KeyDown {
                 key,
                 modifiers,
                 ime_composing,
-            } => {
-                let dirty = self
-                    .engine
-                    .reduce(
-                        Input::KeyDown {
-                            key: *key,
-                            modifiers: *modifiers,
-                            ime_composing: *ime_composing,
-                        },
-                        HitHint::Empty,
-                        &mut self.effects,
-                    )
-                    .expect("reduce");
-                dirty_redraw |= !dirty.is_empty() || self.drain_effects();
-            }
+            } => self.dispatch_input(
+                Input::KeyDown {
+                    key: *key,
+                    modifiers: *modifiers,
+                    ime_composing: *ime_composing,
+                },
+                HitHint::Empty,
+            ),
             TraceStep::TextInput {
                 text,
                 ime_composing,
-            } => {
-                let dirty = self
-                    .engine
-                    .reduce(
-                        Input::TextInput {
-                            text,
-                            ime_composing: *ime_composing,
-                        },
-                        HitHint::Empty,
-                        &mut self.effects,
-                    )
-                    .expect("reduce");
-                dirty_redraw |= !dirty.is_empty() || self.drain_effects();
-            }
+            } => self.dispatch_input(
+                Input::TextInput {
+                    text,
+                    ime_composing: *ime_composing,
+                },
+                HitHint::Empty,
+            ),
             TraceStep::ImeComposition { active } => {
-                let dirty = self
-                    .engine
-                    .reduce(
-                        Input::ImeComposition { active: *active },
-                        HitHint::Empty,
-                        &mut self.effects,
-                    )
-                    .expect("reduce");
-                dirty_redraw |= !dirty.is_empty() || self.drain_effects();
+                self.dispatch_input(Input::ImeComposition { active: *active }, HitHint::Empty)
             }
             TraceStep::SetSort(sort) => {
                 self.engine.set_sort(sort.clone());
                 self.engine
                     .prepare(&self.backend, &mut self.effects)
                     .expect("prepare");
-                self.effects.clear();
-                dirty_redraw = true;
+                let _ = self.drain_effects();
+                true
             }
             TraceStep::SetFilter(filter) => {
                 self.engine.set_filter(filter.clone());
                 self.engine
                     .prepare(&self.backend, &mut self.effects)
                     .expect("prepare");
-                self.effects.clear();
-                dirty_redraw = true;
+                let _ = self.drain_effects();
+                true
             }
             TraceStep::ToggleExpand(occ) => {
                 self.engine.toggle_expand(*occ);
                 self.engine
                     .prepare(&self.backend, &mut self.effects)
                     .expect("prepare");
-                self.effects.clear();
-                dirty_redraw = true;
+                let _ = self.drain_effects();
+                true
             }
             TraceStep::SetRowHeightOverride {
                 occurrence,
                 height_subpx,
             } => {
                 self.engine
-                    .set_row_height_override(*occurrence, *height_subpx)
+                    .set_row_height_override_with_source(&self.backend, *occurrence, *height_subpx)
                     .expect("set_row_height_override");
-                dirty_redraw = true;
+                true
             }
             TraceStep::ReorderColumn { col_id, new_index } => {
                 self.engine
                     .reorder_column(*col_id, *new_index)
                     .expect("reorder_column");
-                dirty_redraw = true;
+                true
             }
-        }
+        };
 
         match self.mode {
             SimHostMode::ImmediatePull => self.project_and_digest(),

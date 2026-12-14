@@ -53,8 +53,9 @@ pub mod sources;
 
 #[cfg(feature = "serde")]
 pub use layout_config::{
-    ColumnLayoutEntry, LayoutSnapshot, SerializedPinZone, SortLayoutEntry, apply_layout,
-    capture_layout,
+    ColumnLayoutEntry, LAYOUT_SNAPSHOT_VERSION, LayoutSnapshot, SerializedMissingOrder,
+    SerializedNullOrder, SerializedPinZone, SerializedSortDirection, SerializedTextCollation,
+    SortLayoutEntry, apply_layout, capture_layout,
 };
 pub use sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
 
@@ -126,6 +127,45 @@ mod tests {
             Read::Value(CellValue::Text("b"))
         );
         assert_eq!(table.row_version(r2), Some(RecordVersion(1)));
+
+        // P0-02 & P0-03 regression: non-atomic second patch to SAME row with stale version
+        // MUST fail OCC, report PartialCommit for committed prefix, and bump table revision!
+        let rev_before = table.revision();
+        let non_atomic = table.apply_patches(
+            &[
+                CellPatch {
+                    target: WriteTarget {
+                        source: SourceId(1),
+                        row: r2,
+                        field: FieldId(0),
+                        expected_version: RecordVersion(1),
+                    },
+                    before: OwnedValue::Int(2),
+                    after: OwnedValue::Int(20),
+                },
+                CellPatch {
+                    target: WriteTarget {
+                        source: SourceId(1),
+                        row: r2,
+                        field: FieldId(1),
+                        expected_version: RecordVersion(999),
+                    },
+                    before: OwnedValue::Text(Box::from("b")),
+                    after: OwnedValue::Text(Box::from("bad")),
+                },
+            ],
+            false,
+        );
+        assert!(matches!(
+            non_atomic,
+            WriteOutcome::PartialCommit { ref committed, .. } if committed.len() == 1
+        ));
+        assert!(table.revision() > rev_before);
+        assert_eq!(table.cell(r2, FieldId(0)), Read::Value(CellValue::Int(20)));
+        assert_eq!(
+            table.cell(r2, FieldId(1)),
+            Read::Value(CellValue::Text("b"))
+        );
     }
 
     #[test]
@@ -163,18 +203,26 @@ mod tests {
         assert_eq!(view.row_count(), 3);
         assert_eq!(view.tree_nodes()[1].occurrence, occ_mesh_a);
         assert_eq!(view.tree_nodes()[1].row, shared_mesh);
+
+        // P1-34: dangling entity / dangling parent / removing referenced entity must fail!
+        assert!(tree.try_attach_occurrence(RowId(999), None, 0).is_err());
+        assert!(
+            tree.try_attach_occurrence(shared_mesh, Some(OccurrenceId(999)), 0)
+                .is_err()
+        );
+        assert!(tree.try_remove_entity(shared_mesh).is_err());
     }
 
     #[cfg(feature = "serde")]
     #[test]
-    fn layout_snapshot_round_trips_columns_and_sort() {
+    fn layout_snapshot_preserves_flex_policy_full_sort_and_rejects_bad_version() {
         let cols = vec![
             ColumnDef {
                 id: ColId(1),
                 field: FieldId(0),
-                width: WidthPolicy::Fixed(100 * SUBPX_PER_PX),
+                width: WidthPolicy::Flex { weight: 1 },
                 min_subpx: 40 * SUBPX_PER_PX,
-                max_subpx: 400 * SUBPX_PER_PX,
+                max_subpx: 800 * SUBPX_PER_PX,
                 pin: PinZone::Left,
                 visible: true,
                 pin_priority: 10,
@@ -203,13 +251,33 @@ mod tests {
         engine
             .set_column_width(ColId(2), 180 * SUBPX_PER_PX)
             .unwrap();
-        engine.toggle_sort(ColId(2), false);
+        engine.set_sort(SortSpec::single(SortKeySpec {
+            field: FieldId(1),
+            direction: SortDirection::Descending,
+            nulls: NullOrder::First,
+            missing: MissingOrder::First,
+            collation: TextCollation::AsciiCaseInsensitive,
+        }));
 
         let snap = capture_layout(&engine);
+        assert_eq!(snap.columns[1].manual_width_subpx, None);
+        assert_eq!(snap.columns[0].manual_width_subpx, Some(180 * SUBPX_PER_PX));
+
         let mut restored = GridEngine::new(cols, 24 * SUBPX_PER_PX).unwrap();
+        restored
+            .set_column_width(ColId(1), 222 * SUBPX_PER_PX)
+            .unwrap();
         apply_layout(&mut restored, &snap).unwrap();
         assert_eq!(restored.columns()[0].id, ColId(2));
-        assert_eq!(restored.query().sort.keys.len(), 1);
-        assert_eq!(restored.query().sort.keys[0].field, FieldId(1));
+        assert_eq!(restored.manual_width(ColId(1)), None);
+        let k = restored.query().sort.keys[0];
+        assert_eq!(k.direction, SortDirection::Descending);
+        assert_eq!(k.nulls, NullOrder::First);
+        assert_eq!(k.missing, MissingOrder::First);
+        assert_eq!(k.collation, TextCollation::AsciiCaseInsensitive);
+
+        let mut bad = snap;
+        bad.version = 99;
+        assert!(apply_layout(&mut restored, &bad).is_err());
     }
 }

@@ -67,25 +67,30 @@ pub struct TreeIndex {
 }
 
 impl TreeIndex {
-    /// Indexes readable occurrence slots within the topology's known count.
+    /// Indexes an exact dense set of readable occurrence slots from `topo`.
     /// Every indexed non-root must have its parent in those slots.
     pub fn from_topology(topo: &dyn TreeTopologySource) -> Result<Self, TopologyError> {
-        let count = u32::try_from(topo.occurrence_count().known_floor())
+        let exact = topo
+            .occurrence_count()
+            .exact()
+            .ok_or(TopologyError::IncompleteTopology)?;
+        let count = u32::try_from(exact)
             .ok()
             .filter(|&n| n < u32::MAX)
             .ok_or(TopologyError::OccurrenceCountLimit)?;
         let mut nodes = Vec::new();
         let mut original_slots = BTreeMap::new();
         for ordinal in 0..count {
-            if let Read::Value(node) = topo.occurrence_at(ordinal) {
-                if original_slots
-                    .insert(node.occurrence, nodes.len() as u32)
-                    .is_some()
-                {
-                    return Err(TopologyError::DuplicateOccurrence(node.occurrence));
-                }
-                nodes.push(node);
+            let Read::Value(node) = topo.occurrence_at(ordinal) else {
+                return Err(TopologyError::IncompleteTopology);
+            };
+            if original_slots
+                .insert(node.occurrence, nodes.len() as u32)
+                .is_some()
+            {
+                return Err(TopologyError::DuplicateOccurrence(node.occurrence));
             }
+            nodes.push(node);
         }
 
         let parents = nodes
@@ -187,47 +192,65 @@ impl TreeIndex {
         self.occ_to_slot.get(&occurrence).copied().map(Slot)
     }
 
-    pub fn occurrence(&self, slot: Slot) -> OccurrenceId {
-        self.occurrences[slot.0 as usize]
+    pub fn occurrence(&self, slot: Slot) -> Option<OccurrenceId> {
+        self.occurrences.get(slot.0 as usize).copied()
     }
 
-    pub fn row(&self, slot: Slot) -> RowId {
-        self.rows[slot.0 as usize]
+    pub fn row(&self, slot: Slot) -> Option<RowId> {
+        self.rows.get(slot.0 as usize).copied()
     }
 
     pub fn parent(&self, slot: Slot) -> Option<Slot> {
-        self.parent_slot[slot.0 as usize].map(Slot)
+        self.parent_slot
+            .get(slot.0 as usize)
+            .copied()
+            .flatten()
+            .map(Slot)
     }
 
     /// Display depth, saturated at `u16::MAX`. Traversal and level expansion
     /// still use the full structural depth.
-    pub fn depth(&self, slot: Slot) -> u16 {
-        self.depths[slot.0 as usize]
+    pub fn depth(&self, slot: Slot) -> Option<u16> {
+        self.depths.get(slot.0 as usize).copied()
     }
 
-    pub fn subtree_end(&self, slot: Slot) -> u32 {
-        self.subtree_end[slot.0 as usize]
+    pub fn subtree_end(&self, slot: Slot) -> Option<u32> {
+        self.subtree_end.get(slot.0 as usize).copied()
     }
 
-    pub fn children(&self, slot: Slot) -> &[u32] {
-        &self.children[self.child_range(slot)]
+    pub fn children(&self, slot: Slot) -> Option<&[u32]> {
+        let idx = slot.0 as usize;
+        if idx >= self.occurrences.len() {
+            return None;
+        }
+        Some(&self.children[self.child_range_unchecked(slot)])
     }
 
-    fn child_range(&self, slot: Slot) -> Range<usize> {
+    fn child_range_unchecked(&self, slot: Slot) -> Range<usize> {
         let slot = slot.0 as usize;
         self.child_offsets[slot] as usize..self.child_offsets[slot + 1] as usize
     }
 
-    pub fn has_children(&self, slot: Slot) -> bool {
-        self.has_children[slot.0 as usize]
+    pub fn has_children(&self, slot: Slot) -> Option<bool> {
+        self.has_children.get(slot.0 as usize).copied()
     }
 
-    pub fn child_coverage(&self, slot: Slot) -> SubtreeCoverage {
-        self.child_coverage[slot.0 as usize]
+    pub fn child_coverage(&self, slot: Slot) -> Option<SubtreeCoverage> {
+        self.child_coverage.get(slot.0 as usize).copied()
     }
 
     pub fn roots(&self) -> &[u32] {
         &self.roots
+    }
+
+    #[inline]
+    pub(crate) fn row_unchecked(&self, slot: Slot) -> RowId {
+        self.rows[slot.0 as usize]
+    }
+
+    #[inline]
+    pub(crate) fn children_unchecked(&self, slot: Slot) -> &[u32] {
+        &self.children[self.child_range_unchecked(slot)]
     }
 }
 
@@ -405,6 +428,27 @@ impl TreeExpansionState {
         }
     }
 
+    /// Returns the explicit override recorded for `occ` in the active scope, if any.
+    pub fn current_override(&self, occ: OccurrenceId) -> Option<bool> {
+        if self.active_filter.is_some() {
+            self.filter_overrides.get(&occ).copied()
+        } else {
+            self.base_overrides.get(&occ).copied()
+        }
+    }
+
+    /// Returns the currently synchronized filter scope.
+    pub const fn active_filter(&self) -> Option<FilterId> {
+        self.active_filter
+    }
+
+    /// Resets per-dataset overrides while restoring the configured default expand depth.
+    pub fn reset_for_source_switch(&mut self, configured_default: ExpandDepth) {
+        self.default_depth = configured_default;
+        self.base_overrides.clear();
+        self.filter_overrides.clear();
+    }
+
     pub(crate) fn for_filter(&self, filter_id: Option<FilterId>) -> Cow<'_, Self> {
         if filter_id.is_none()
             || self.active_filter == filter_id
@@ -487,7 +531,7 @@ pub fn flatten_tree(
         let rank = |&slot: &u32| (ranks.get(slot as usize).copied().unwrap_or(u32::MAX), slot);
         roots.sort_unstable_by_key(rank);
         for slot in 0..index.len() as u32 {
-            children[index.child_range(Slot(slot))].sort_unstable_by_key(rank);
+            children[index.child_range_unchecked(Slot(slot))].sort_unstable_by_key(rank);
         }
         (roots, children)
     });
@@ -524,9 +568,10 @@ pub fn flatten_tree(
             continue;
         }
         let slot = Slot(slot);
-        let occurrence = index.occurrence(slot);
-        let has_children = index.has_children(slot);
-        let child_slots = &children[index.child_range(slot)];
+        let idx = slot.0 as usize;
+        let occurrence = index.occurrences[idx];
+        let has_children = index.has_children[idx];
+        let child_slots = &children[index.child_range_unchecked(slot)];
         let expanded = has_children
             && expansion.expanded_at_depth(
                 occurrence,
@@ -537,9 +582,9 @@ pub fn flatten_tree(
         visible.push(VisibleTreeNode {
             slot,
             occurrence,
-            row: index.row(slot),
-            parent: index.parent(slot).map(|parent| index.occurrence(parent)),
-            depth: index.depth(slot),
+            row: index.rows[idx],
+            parent: index.parent_slot[idx].map(|parent| index.occurrences[parent as usize]),
+            depth: index.depths[idx],
             has_children,
             expanded,
             keep,
@@ -657,12 +702,15 @@ mod tests {
         assert_eq!(index.len(), 7);
         assert!(!index.is_empty());
         assert_eq!(index.roots(), [0, 3]);
-        assert_eq!(index.children(Slot(0)), [1, 2]);
-        assert_eq!(index.children(Slot(3)), [4, 5]);
-        assert_eq!(index.children(Slot(5)), [6]);
-        assert_eq!(index.children(Slot(6)), []);
-        assert!(index.has_children(Slot(5)));
-        assert!(!index.has_children(Slot(6)));
+        assert_eq!(index.children(Slot(0)), Some([1, 2].as_slice()));
+        assert_eq!(index.children(Slot(3)), Some([4, 5].as_slice()));
+        assert_eq!(index.children(Slot(5)), Some([6].as_slice()));
+        assert_eq!(index.children(Slot(6)), Some([].as_slice()));
+        assert_eq!(index.has_children(Slot(5)), Some(true));
+        assert_eq!(index.has_children(Slot(6)), Some(false));
+        // P0-11: out-of-bounds / stale Slot returns None instead of panicking!
+        assert_eq!(index.occurrence(Slot(999)), None);
+        assert_eq!(index.children(Slot(999)), None);
         let expected = [
             (20, None, 0, 3),
             (21, Some(0), 1, 2),
@@ -674,12 +722,12 @@ mod tests {
         ];
         for (slot, (occurrence, parent, depth, end)) in expected.into_iter().enumerate() {
             let slot = Slot(slot as u32);
-            assert_eq!(index.occurrence(slot), OccurrenceId(occurrence));
-            assert_eq!(index.row(slot), RowId(occurrence));
+            assert_eq!(index.occurrence(slot), Some(OccurrenceId(occurrence)));
+            assert_eq!(index.row(slot), Some(RowId(occurrence)));
             assert_eq!(index.slot_of(OccurrenceId(occurrence)), Some(slot));
             assert_eq!(index.parent(slot), parent.map(Slot));
-            assert_eq!(index.depth(slot), depth);
-            assert_eq!(index.subtree_end(slot), end);
+            assert_eq!(index.depth(slot), Some(depth));
+            assert_eq!(index.subtree_end(slot), Some(end));
         }
     }
 
@@ -725,12 +773,12 @@ mod tests {
         let index = TreeIndex::from_topology(&TestTopology(&nodes)).unwrap();
         let leaf = Slot(count - 1);
         assert_eq!(index.roots(), [0]);
-        assert_eq!(index.depth(Slot(65_534)), 65_534);
-        assert_eq!(index.depth(leaf), u16::MAX);
+        assert_eq!(index.depth(Slot(65_534)), Some(65_534));
+        assert_eq!(index.depth(leaf), Some(u16::MAX));
         assert_eq!(index.parent(leaf), Some(Slot(count - 2)));
-        assert_eq!(index.subtree_end(Slot(0)), count);
-        assert_eq!(index.subtree_end(Slot(count / 2)), count);
-        assert_eq!(index.subtree_end(leaf), count);
+        assert_eq!(index.subtree_end(Slot(0)), Some(count));
+        assert_eq!(index.subtree_end(Slot(count / 2)), Some(count));
+        assert_eq!(index.subtree_end(leaf), Some(count));
 
         let expansion = TreeExpansionState::default();
         let policy = ParentMatchPolicy::PathOnly;
@@ -869,7 +917,10 @@ mod tests {
         assert!(path[1..].iter().all(|node| node.keep == Keep::Unknown));
         assert!(path[1].expanded);
         assert!(path[2].has_children);
-        assert_eq!(index.child_coverage(path[2].slot), SubtreeCoverage::Unknown);
+        assert_eq!(
+            index.child_coverage(path[2].slot),
+            Some(SubtreeCoverage::Unknown)
+        );
 
         let include = ParentMatchPolicy::IncludeSubtree;
         let subtree = flatten_tree(&index, &expansion, Some(&matched), include, None);

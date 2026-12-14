@@ -55,9 +55,10 @@ impl LinearAxisOracle {
     }
 
     pub fn set_height(&mut self, index: u64, height: u32) -> i64 {
-        let idx = index as usize;
-        let old = self.heights[idx];
-        self.heights[idx] = height;
+        let idx = usize::try_from(index).expect("oracle index fits usize");
+        let slot = self.heights.get_mut(idx).expect("oracle index in bounds");
+        let old = *slot;
+        *slot = height;
         i64::from(height) - i64::from(old)
     }
 
@@ -155,6 +156,7 @@ pub fn pixel_hit_oracle(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i3
             }
             return HitTarget::BodyCell {
                 token,
+                identity_mode: snapshot.identity_mode,
                 pin: col.pin,
                 rank: row.rank,
                 key: row.key,

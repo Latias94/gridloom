@@ -1,8 +1,12 @@
 //! Bounded streaming RFC-4180 CSV and plain/quoted TSV codecs.
+//!
+//! Encodes directly to a [`ClipboardSink`] using small stack buffers (zero full-row
+//! string pre-allocation) and supports row-level rollback on [`BoundedStringSink`].
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::error::{CapacityError, CapacityKind, GridError};
 use crate::source::CellValue;
@@ -13,8 +17,34 @@ pub enum TsvDialect {
     Quoted,
 }
 
+/// Hard budgets protecting clipboard parsing from memory amplification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseLimits {
+    pub max_cells: usize,
+    pub max_input_bytes: usize,
+    pub max_field_bytes: usize,
+}
+
+impl ParseLimits {
+    pub const fn with_max_cells(max_cells: usize) -> Self {
+        Self {
+            max_cells,
+            max_input_bytes: 32 * 1024 * 1024,
+            max_field_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
 pub trait ClipboardSink {
     fn write_str(&mut self, s: &str) -> Result<(), CapacityError>;
+
+    /// Optional checkpoint for atomic row rollback (implemented by [`BoundedStringSink`]).
+    fn checkpoint(&self) -> Option<usize> {
+        None
+    }
+
+    /// Rolls back to a checkpoint returned by [`Self::checkpoint`] on row-level failure.
+    fn rollback(&mut self, _mark: usize) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +87,46 @@ impl ClipboardSink for BoundedStringSink {
         self.output.push_str(s);
         Ok(())
     }
+
+    fn checkpoint(&self) -> Option<usize> {
+        Some(self.output.len())
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        self.output.truncate(mark);
+    }
+}
+
+/// Fixed stack buffer for formatting scalar cell values without heap allocation.
+struct StackText {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackText {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).expect("ASCII scalar format")
+    }
+}
+
+impl core::fmt::Write for StackText {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len.checked_add(bytes.len()).ok_or(core::fmt::Error)?;
+        if end > self.buf.len() {
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
 }
 
 pub fn encode_tsv_row(
@@ -64,7 +134,14 @@ pub fn encode_tsv_row(
     dialect: TsvDialect,
     sink: &mut dyn ClipboardSink,
 ) -> Result<(), GridError> {
-    encode_delimited_row(cells, b'\t', matches!(dialect, TsvDialect::Quoted), sink)
+    let mark = sink.checkpoint();
+    let res = encode_delimited_row(cells, b'\t', matches!(dialect, TsvDialect::Quoted), sink);
+    if res.is_err()
+        && let Some(m) = mark
+    {
+        sink.rollback(m);
+    }
+    res
 }
 
 pub fn encode_csv_row(
@@ -72,9 +149,28 @@ pub fn encode_csv_row(
     crlf: bool,
     sink: &mut dyn ClipboardSink,
 ) -> Result<(), GridError> {
-    encode_delimited_row(cells, b',', true, sink)?;
-    sink.write_str(if crlf { "\r\n" } else { "\n" })
-        .map_err(GridError::Capacity)
+    let mark = sink.checkpoint();
+    let res = encode_delimited_row(cells, b',', true, sink).and_then(|()| {
+        sink.write_str(if crlf { "\r\n" } else { "\n" })
+            .map_err(GridError::Capacity)
+    });
+    if res.is_err()
+        && let Some(m) = mark
+    {
+        sink.rollback(m);
+    }
+    res
+}
+
+fn cell_is_empty(cell: CellValue<'_>) -> bool {
+    match cell {
+        CellValue::Null => true,
+        CellValue::Text(s) => s.is_empty(),
+        CellValue::Bytes(b) => b.is_empty(),
+        CellValue::Bool(_) | CellValue::Int(_) | CellValue::Float(_) | CellValue::Custom(_) => {
+            false
+        }
+    }
 }
 
 fn encode_delimited_row(
@@ -83,66 +179,119 @@ fn encode_delimited_row(
     quote_special: bool,
     sink: &mut dyn ClipboardSink,
 ) -> Result<(), GridError> {
-    let texts: Vec<String> = cells.iter().copied().map(cell_to_string).collect();
-    if !quote_special
-        && texts.iter().any(|text| {
-            text.as_bytes()
-                .iter()
-                .any(|&byte| byte == delimiter || byte == b'\n' || byte == b'\r')
-        })
-    {
-        return Err(GridError::InvalidInput);
-    }
-
-    for (index, text) in texts.iter().enumerate() {
-        if index != 0 {
-            sink.write_str(if delimiter == b'\t' { "\t" } else { "," })
-                .map_err(GridError::Capacity)?;
-        }
-        let needs_quotes = quote_special
-            && text
-                .as_bytes()
-                .iter()
-                .any(|&byte| byte == delimiter || byte == b'\n' || byte == b'\r' || byte == b'"');
-        if !needs_quotes {
-            sink.write_str(text).map_err(GridError::Capacity)?;
-            continue;
-        }
-        sink.write_str("\"").map_err(GridError::Capacity)?;
-        let mut start = 0;
-        for (offset, character) in text.char_indices() {
-            if character == '"' {
-                sink.write_str(&text[start..offset])
-                    .map_err(GridError::Capacity)?;
-                sink.write_str("\"\"").map_err(GridError::Capacity)?;
-                start = offset + character.len_utf8();
+    if !quote_special {
+        for &cell in cells {
+            if let CellValue::Text(text) = cell
+                && text
+                    .as_bytes()
+                    .iter()
+                    .any(|&byte| byte == delimiter || byte == b'\n' || byte == b'\r')
+            {
+                return Err(GridError::InvalidInput);
             }
         }
-        sink.write_str(&text[start..])
-            .map_err(GridError::Capacity)?;
-        sink.write_str("\"").map_err(GridError::Capacity)?;
+    }
+
+    let single_cell = cells.len() == 1;
+    let delim_str = if delimiter == b'\t' { "\t" } else { "," };
+
+    for (index, &cell) in cells.iter().enumerate() {
+        if index != 0 {
+            sink.write_str(delim_str).map_err(GridError::Capacity)?;
+        }
+        match cell {
+            CellValue::Null => {
+                if quote_special && single_cell {
+                    sink.write_str("\"\"").map_err(GridError::Capacity)?;
+                }
+            }
+            CellValue::Text(text) => {
+                let starts_with_bom = index == 0 && text.starts_with('\u{feff}');
+                let needs_quotes = quote_special
+                    && (starts_with_bom
+                        || (single_cell && cell_is_empty(cell))
+                        || text.as_bytes().iter().any(|&byte| {
+                            byte == delimiter || byte == b'\n' || byte == b'\r' || byte == b'"'
+                        }));
+                write_text_field(text, needs_quotes, sink)?;
+            }
+            CellValue::Bytes(bytes) => {
+                if bytes.is_empty() && quote_special && single_cell {
+                    sink.write_str("\"\"").map_err(GridError::Capacity)?;
+                } else {
+                    write_hex_streaming(bytes, sink)?;
+                }
+            }
+            CellValue::Bool(v) => {
+                let mut stack = StackText::new();
+                let _ = write!(&mut stack, "{v}");
+                sink.write_str(stack.as_str())
+                    .map_err(GridError::Capacity)?;
+            }
+            CellValue::Int(v) => {
+                let mut stack = StackText::new();
+                let _ = write!(&mut stack, "{v}");
+                sink.write_str(stack.as_str())
+                    .map_err(GridError::Capacity)?;
+            }
+            CellValue::Float(v) => {
+                let mut stack = StackText::new();
+                let _ = write!(&mut stack, "{v}");
+                sink.write_str(stack.as_str())
+                    .map_err(GridError::Capacity)?;
+            }
+            CellValue::Custom(v) => {
+                let mut stack = StackText::new();
+                let _ = write!(&mut stack, "{v}");
+                sink.write_str(stack.as_str())
+                    .map_err(GridError::Capacity)?;
+            }
+        }
     }
     Ok(())
 }
 
-fn cell_to_string(cell: CellValue<'_>) -> String {
-    match cell {
-        CellValue::Null => String::new(),
-        CellValue::Bool(value) => alloc::format!("{value}"),
-        CellValue::Int(value) => alloc::format!("{value}"),
-        CellValue::Float(value) => alloc::format!("{value}"),
-        CellValue::Text(value) => String::from(value),
-        CellValue::Bytes(value) => {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            let mut text = String::with_capacity(value.len().saturating_mul(2));
-            for &byte in value {
-                text.push(HEX[(byte >> 4) as usize] as char);
-                text.push(HEX[(byte & 0x0f) as usize] as char);
-            }
-            text
-        }
-        CellValue::Custom(value) => alloc::format!("{value}"),
+fn write_text_field(
+    text: &str,
+    needs_quotes: bool,
+    sink: &mut dyn ClipboardSink,
+) -> Result<(), GridError> {
+    if !needs_quotes {
+        return sink.write_str(text).map_err(GridError::Capacity);
     }
+    sink.write_str("\"").map_err(GridError::Capacity)?;
+    let mut start = 0;
+    for (offset, character) in text.char_indices() {
+        if character == '"' {
+            if offset > start {
+                sink.write_str(&text[start..offset])
+                    .map_err(GridError::Capacity)?;
+            }
+            sink.write_str("\"\"").map_err(GridError::Capacity)?;
+            start = offset + character.len_utf8();
+        }
+    }
+    if start < text.len() {
+        sink.write_str(&text[start..])
+            .map_err(GridError::Capacity)?;
+    }
+    sink.write_str("\"").map_err(GridError::Capacity)
+}
+
+fn write_hex_streaming(bytes: &[u8], sink: &mut dyn ClipboardSink) -> Result<(), GridError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut chunk_buf = [0_u8; 64];
+    for chunk in bytes.chunks(32) {
+        let mut pos = 0;
+        for &byte in chunk {
+            chunk_buf[pos] = HEX[(byte >> 4) as usize];
+            chunk_buf[pos + 1] = HEX[(byte & 0x0f) as usize];
+            pos += 2;
+        }
+        let s = core::str::from_utf8(&chunk_buf[..pos]).expect("ASCII hex");
+        sink.write_str(s).map_err(GridError::Capacity)?;
+    }
+    Ok(())
 }
 
 pub fn parse_tsv(
@@ -150,24 +299,70 @@ pub fn parse_tsv(
     dialect: TsvDialect,
     max_cells: usize,
 ) -> Result<Vec<Vec<Box<str>>>, GridError> {
-    parse_delimited(
-        input,
-        b'\t',
-        matches!(dialect, TsvDialect::Quoted),
-        max_cells,
-    )
+    parse_tsv_bounded(input, dialect, ParseLimits::with_max_cells(max_cells))
+}
+
+pub fn parse_tsv_bounded(
+    input: &str,
+    dialect: TsvDialect,
+    limits: ParseLimits,
+) -> Result<Vec<Vec<Box<str>>>, GridError> {
+    parse_delimited(input, b'\t', matches!(dialect, TsvDialect::Quoted), limits)
 }
 
 pub fn parse_csv(input: &str, max_cells: usize) -> Result<Vec<Vec<Box<str>>>, GridError> {
-    parse_delimited(input, b',', true, max_cells)
+    parse_csv_bounded(input, ParseLimits::with_max_cells(max_cells))
+}
+
+pub fn parse_csv_bounded(
+    input: &str,
+    limits: ParseLimits,
+) -> Result<Vec<Vec<Box<str>>>, GridError> {
+    parse_delimited(input, b',', true, limits)
+}
+
+fn push_char_bounded(
+    field: &mut String,
+    ch: char,
+    max_field_bytes: usize,
+) -> Result<(), GridError> {
+    let required = field.len().saturating_add(ch.len_utf8());
+    if required > max_field_bytes {
+        return Err(GridError::Capacity(CapacityError {
+            kind: CapacityKind::ClipboardBytes,
+            required,
+            available: max_field_bytes,
+        }));
+    }
+    field.push(ch);
+    Ok(())
+}
+
+fn ensure_cell_slot(total_cells: usize, max_cells: usize) -> Result<(), GridError> {
+    let required = total_cells.saturating_add(1);
+    if required > max_cells {
+        return Err(GridError::Capacity(CapacityError {
+            kind: CapacityKind::ClipboardCells,
+            required,
+            available: max_cells,
+        }));
+    }
+    Ok(())
 }
 
 fn parse_delimited(
     input: &str,
     delimiter: u8,
     allow_quotes: bool,
-    max_cells: usize,
+    limits: ParseLimits,
 ) -> Result<Vec<Vec<Box<str>>>, GridError> {
+    if input.len() > limits.max_input_bytes {
+        return Err(GridError::Capacity(CapacityError {
+            kind: CapacityKind::ClipboardBytes,
+            required: input.len(),
+            available: limits.max_input_bytes,
+        }));
+    }
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     if input.is_empty() {
         return Ok(Vec::new());
@@ -184,10 +379,13 @@ fn parse_delimited(
     let mut ended_with_newline = false;
 
     while index < bytes.len() {
+        if !field_started {
+            ensure_cell_slot(total_cells, limits.max_cells)?;
+        }
         if in_quotes {
             if bytes[index] == b'"' {
                 if bytes.get(index + 1) == Some(&b'"') {
-                    field.push('"');
+                    push_char_bounded(&mut field, '"', limits.max_field_bytes)?;
                     index += 2;
                 } else {
                     in_quotes = false;
@@ -199,7 +397,7 @@ fn parse_delimited(
                     .chars()
                     .next()
                     .ok_or(GridError::InvalidInput)?;
-                field.push(character);
+                push_char_bounded(&mut field, character, limits.max_field_bytes)?;
                 index += character.len_utf8();
             }
             ended_with_newline = false;
@@ -208,7 +406,7 @@ fn parse_delimited(
 
         if after_quote {
             if bytes[index] == delimiter {
-                push_cell(&mut row, &mut field, &mut total_cells, max_cells)?;
+                push_cell(&mut row, &mut field, &mut total_cells, limits.max_cells)?;
                 after_quote = false;
                 field_started = false;
                 index += 1;
@@ -216,7 +414,7 @@ fn parse_delimited(
                 continue;
             }
             if let Some(length) = newline_len(bytes, index) {
-                push_cell(&mut row, &mut field, &mut total_cells, max_cells)?;
+                push_cell(&mut row, &mut field, &mut total_cells, limits.max_cells)?;
                 rows.push(core::mem::take(&mut row));
                 after_quote = false;
                 field_started = false;
@@ -228,14 +426,14 @@ fn parse_delimited(
         }
 
         if bytes[index] == delimiter {
-            push_cell(&mut row, &mut field, &mut total_cells, max_cells)?;
+            push_cell(&mut row, &mut field, &mut total_cells, limits.max_cells)?;
             field_started = false;
             index += 1;
             ended_with_newline = false;
             continue;
         }
         if let Some(length) = newline_len(bytes, index) {
-            push_cell(&mut row, &mut field, &mut total_cells, max_cells)?;
+            push_cell(&mut row, &mut field, &mut total_cells, limits.max_cells)?;
             rows.push(core::mem::take(&mut row));
             field_started = false;
             index += length;
@@ -256,7 +454,7 @@ fn parse_delimited(
             .chars()
             .next()
             .ok_or(GridError::InvalidInput)?;
-        field.push(character);
+        push_char_bounded(&mut field, character, limits.max_field_bytes)?;
         field_started = true;
         index += character.len_utf8();
         ended_with_newline = false;
@@ -266,7 +464,7 @@ fn parse_delimited(
         return Err(GridError::InvalidInput);
     }
     if !ended_with_newline || !row.is_empty() || !field.is_empty() || field_started {
-        push_cell(&mut row, &mut field, &mut total_cells, max_cells)?;
+        push_cell(&mut row, &mut field, &mut total_cells, limits.max_cells)?;
         rows.push(row);
     }
     Ok(rows)
@@ -286,16 +484,9 @@ fn push_cell(
     total_cells: &mut usize,
     max_cells: usize,
 ) -> Result<(), GridError> {
-    let required = total_cells.saturating_add(1);
-    if required > max_cells {
-        return Err(GridError::Capacity(CapacityError {
-            kind: CapacityKind::ClipboardBytes,
-            required,
-            available: max_cells,
-        }));
-    }
+    ensure_cell_slot(*total_cells, max_cells)?;
     row.push(core::mem::take(field).into_boxed_str());
-    *total_cells = required;
+    *total_cells += 1;
     Ok(())
 }
 
@@ -306,9 +497,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quoted_tsv_round_trips_tabs_newlines_quotes_and_bom() {
+    fn quoted_tsv_round_trips_tabs_newlines_quotes_bom_and_single_empty_cell() {
         let cells = [
-            CellValue::Text("plain"),
+            CellValue::Text("\u{feff}leading_bom"),
             CellValue::Text("a\tb\nc\r\"d"),
             CellValue::Text(""),
         ];
@@ -323,15 +514,35 @@ mod tests {
         assert_eq!(
             parsed,
             vec![vec![
-                Box::from("plain"),
+                Box::from("\u{feff}leading_bom"),
                 Box::from("a\tb\nc\r\"d"),
                 Box::from("")
             ]]
         );
+
+        // Single empty row losslessly round-trips under Quoted TSV (P1-29).
+        let mut empty_row_sink = BoundedStringSink::new(64);
+        encode_tsv_row(
+            &[CellValue::Text("a")],
+            TsvDialect::Quoted,
+            &mut empty_row_sink,
+        )
+        .unwrap();
+        empty_row_sink.write_str("\n").unwrap();
+        encode_tsv_row(
+            &[CellValue::Text("")],
+            TsvDialect::Quoted,
+            &mut empty_row_sink,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_tsv(empty_row_sink.as_str(), TsvDialect::Quoted, 10).unwrap(),
+            vec![vec![Box::from("a")], vec![Box::from("")]]
+        );
     }
 
     #[test]
-    fn csv_supports_crlf_multiline_quotes_and_trailing_empty_cells() {
+    fn csv_supports_crlf_multiline_quotes_and_row_atomic_rollback() {
         let cells = [
             CellValue::Text("a,b"),
             CellValue::Text("line1\nline2"),
@@ -353,10 +564,41 @@ mod tests {
             parse_csv("a,b\n\n", 20).unwrap(),
             vec![vec![Box::from("a"), Box::from("b")], vec![Box::from("")]]
         );
+
+        // Row-level rollback on BoundedStringSink leaves zero truncated residue (P2-09).
+        let mut tight = BoundedStringSink::new(2);
+        let err = encode_csv_row(
+            &[CellValue::Text("a"), CellValue::Text("b")],
+            true,
+            &mut tight,
+        );
+        assert!(matches!(err, Err(GridError::Capacity(_))));
+        assert_eq!(tight.as_str(), "");
     }
 
     #[test]
-    fn plain_tsv_rejects_controls_and_sink_is_bounded() {
+    fn streaming_bytes_and_bounded_parse_limits_enforce_caps() {
+        // Large Bytes slice into a tiny sink fails immediately without formatting the full buffer (P1-28).
+        let big = vec![0xab_u8; 1024];
+        let mut tiny = BoundedStringSink::new(16);
+        assert!(matches!(
+            encode_tsv_row(&[CellValue::Bytes(&big)], TsvDialect::Plain, &mut tiny),
+            Err(GridError::Capacity(CapacityError {
+                kind: CapacityKind::ClipboardBytes,
+                ..
+            }))
+        ));
+        assert_eq!(tiny.as_str(), "");
+
+        // max_cells=0 rejects immediately with ClipboardCells (P2-09/P2-10).
+        assert!(matches!(
+            parse_csv("hello", 0),
+            Err(GridError::Capacity(CapacityError {
+                kind: CapacityKind::ClipboardCells,
+                ..
+            }))
+        ));
+
         let mut sink = BoundedStringSink::new(3);
         sink.write_str("abc").unwrap();
         let before = String::from(sink.as_str());
@@ -371,6 +613,5 @@ mod tests {
             ),
             Err(GridError::InvalidInput)
         );
-        assert!(matches!(parse_csv("a,b,c", 2), Err(GridError::Capacity(_))));
     }
 }

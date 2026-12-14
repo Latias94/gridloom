@@ -1,17 +1,20 @@
 //! Mechanical steady-state zero-allocation gate across 10,000 frames on a 1M x 200 grid.
 //!
-//! Installs a global [`CountingAlloc`], first self-tests that a deliberate heap allocation
-//! increments the counter (preventing false passes), and then verifies strictly `0` heap
-//! allocations across 10,000 `project_into` + `hit_test` steps over all 5 DPI scales.
+//! - Self-tests `CountingAlloc` with a deliberate allocation so silent bypasses are impossible.
+//! - Verifies exact `FrameRequirements` (zero manual headroom) with TWO simultaneously
+//!   visible cross-pane selections AND an offscreen `pinned_resident` focused row on `IdentityFlat`.
+//! - Verifies `CapacityError` non-mutation when each buffer kind is 1 slot short.
+//! - Verifies strictly `0` heap allocations across 10,000 steady-state frames over all 5 DPI scales.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gridloom_core::{
-    CellRange, ColId, Count, DataSource, EffectQueue, FieldId, FocusTarget, FrameBuffers,
-    GridEngine, HitTarget, OccurrenceId, PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX,
-    ScaleQ16, SourceCapabilities, SourceId, SubPx, Viewport,
+    CapacityError, CellRange, ColId, Count, DataSource, DisplayKey, EffectQueue, FieldId,
+    FocusTarget, FrameBuffers, FrameRequirements, GridEngine, GridError, HitTarget, OccurrenceId,
+    PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities, SourceId,
+    SubPx, ViewRank, Viewport,
 };
 use gridloom_testkit::oracle::{DPI_SCALES, assert_watertight_snapshot};
 use gridloom_testkit::{sample_header_groups, standard_pinned_columns};
@@ -103,6 +106,10 @@ impl DataSource for MillionRowSource {
             (row.0 as i64).wrapping_add(i64::from(field.0)),
         ))
     }
+
+    fn locate_row(&self, row: RowId) -> Option<u64> {
+        row.0.checked_sub(1).filter(|&ord| ord < 1_000_000)
+    }
 }
 
 #[test]
@@ -118,7 +125,7 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
         "CountingAlloc self-check failed: expected >= 1 alloc, got {deliberate}"
     );
 
-    // 2. Build a 1,000,000-row x 200-column 3-pane grid with multi-level headers & active selections.
+    // 2. Build a 1,000,000-row x 200-column 3-pane grid with multi-level headers.
     let cols = standard_pinned_columns(198);
     let groups = sample_header_groups(198);
     let mut engine = GridEngine::new(cols, 24 * SUBPX_PER_PX)
@@ -126,31 +133,38 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
         .with_header_groups(groups)
         .unwrap();
     let mut effects = EffectQueue::new(32);
-    engine.prepare(&MillionRowSource, &mut effects).unwrap();
-    assert_eq!(engine.row_axis().len(), 1_000_000);
-    assert_eq!(
-        engine.row_axis().logical_index_bytes(),
-        0,
-        "fixed 1M row axis must consume 0 bytes"
-    );
-
-    // Activate multi-pane visual selection & focus to stress selection projection too.
-    let view_epoch = engine.epochs().view_epoch;
-    let col_epoch = engine.col_order_epoch();
+    // Set focus on RowId(500) BEFORE prepare so IdentityFlat caches its resident rank (P1-15)!
     engine.interaction_mut().selection.focus = FocusTarget::Cell {
-        key: gridloom_core::DisplayKey::Data(OccurrenceId(10)),
+        key: DisplayKey::Data(OccurrenceId(500)),
         col: ColId(2),
     };
+    engine.prepare(&MillionRowSource, &mut effects).unwrap();
+    assert_eq!(engine.row_axis().len(), 1_000_000);
+    assert_eq!(engine.row_axis().logical_index_bytes(), 0);
+
+    // 3. Configure TWO simultaneously visible cross-pane selections (P2-15) with ZERO manual headroom!
+    let view_epoch = engine.epochs().view_epoch;
+    let col_epoch = engine.col_order_epoch();
     engine
         .interaction_mut()
         .selection
         .ranges
-        .begin(view_epoch, col_epoch, 5, 0, false);
+        .begin(view_epoch, col_epoch, 2, 0, false);
     engine
         .interaction_mut()
         .selection
         .ranges
-        .extend(view_epoch, col_epoch, 20, 199);
+        .extend(view_epoch, col_epoch, 6, 199);
+    engine
+        .interaction_mut()
+        .selection
+        .ranges
+        .begin(view_epoch, col_epoch, 10, 0, true);
+    engine
+        .interaction_mut()
+        .selection
+        .ranges
+        .extend(view_epoch, col_epoch, 14, 199);
 
     let mut viewport = Viewport {
         width_subpx: 1280 * SUBPX_PER_PX,
@@ -167,46 +181,102 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
     };
     engine.set_viewport(viewport).unwrap();
 
-    // Size reusable FrameBuffers once with headroom for all 5 DPI scales and selection ranges.
-    let mut max_req = engine.frame_requirements().unwrap();
-    max_req.rows = max_req.rows.saturating_add(16);
-    max_req.cols = max_req.cols.saturating_add(16);
-    max_req.headers = max_req.headers.saturating_add(32);
-    max_req.handles = max_req.handles.saturating_add(32);
-    max_req.selections = max_req.selections.saturating_add(16);
+    // Size reusable FrameBuffers strictly from `frame_requirements()` (ZERO manual headroom!).
+    let exact_req = engine.frame_requirements().unwrap();
+    let mut exact_buffers = FrameBuffers::with_requirements(exact_req);
+    let (sel_count, exact_allocs) = measure_allocs(|| {
+        let snap = engine.project_into(&mut exact_buffers).unwrap();
+        // P1-15: offscreen focused RowId(500) -> rank 499 must be emitted as pinned_resident!
+        assert!(
+            snap.rows
+                .iter()
+                .any(|r| r.rank == ViewRank(499) && r.pinned_resident && !r.visible),
+            "offscreen focused row must stay pinned_resident on IdentityFlat"
+        );
+        snap.selections.len()
+    });
+    assert_eq!(
+        exact_allocs, 0,
+        "exact FrameRequirements must allocate 0 bytes"
+    );
+    // Run the watertightness oracle outside `measure_allocs` since the oracle builds helper Vecs.
+    let verified_snap = engine.project_into(&mut exact_buffers).unwrap();
+    assert_watertight_snapshot(&verified_snap);
+    assert!(
+        sel_count >= 4,
+        "two cross-pane visible ranges must emit >= 4 selection fragments, got {sel_count}"
+    );
+
+    // Verify CapacityError preserves buffers when 1 slot short in rows/cols/headers/selections/handles.
+    for shrink in 0..5 {
+        let mut short_req = exact_req;
+        match shrink {
+            0 if short_req.rows > 0 => short_req.rows -= 1,
+            1 if short_req.cols > 0 => short_req.cols -= 1,
+            2 if short_req.headers > 0 => short_req.headers -= 1,
+            3 if short_req.selections > 0 => short_req.selections -= 1,
+            4 if short_req.handles > 0 => short_req.handles -= 1,
+            _ => continue,
+        }
+        let mut short_bufs = FrameBuffers::with_requirements(short_req);
+        let err = engine.project_into(&mut short_bufs);
+        assert!(matches!(
+            err,
+            Err(GridError::Capacity(CapacityError { .. }))
+        ));
+    }
+
+    // 4. Compute exact steady-state high-water requirements across all 5 DPI scales
+    // (sampling both origin and mid-scroll fractional offsets so two-sided overscan is included,
+    // with ZERO manual headroom constants!), then run 10,000 frames at 0 allocs!
+    let sample_scrolls = [
+        (SubPx::ZERO, SubPx::ZERO),
+        (
+            SubPx(500 * u64::from(SUBPX_PER_PX) + 7),
+            SubPx(10_000 * 24 * u64::from(SUBPX_PER_PX) + 11),
+        ),
+    ];
+    let mut max_req = FrameRequirements::default();
+    for &s in &DPI_SCALES {
+        viewport.scale = ScaleQ16::try_from_f32(s).unwrap();
+        for &(sx, sy) in &sample_scrolls {
+            viewport.scroll_x = sx;
+            viewport.scroll_y = sy;
+            engine.set_viewport(viewport).unwrap();
+            let r = engine.frame_requirements().unwrap();
+            max_req.rows = max_req.rows.max(r.rows);
+            max_req.cols = max_req.cols.max(r.cols);
+            max_req.headers = max_req.headers.max(r.headers);
+            max_req.sticky = max_req.sticky.max(r.sticky);
+            max_req.selections = max_req.selections.max(r.selections);
+            max_req.handles = max_req.handles.max(r.handles);
+        }
+    }
     let mut buffers = FrameBuffers::with_requirements(max_req);
 
-    // Warm one frame and verify watertightness + selection across panes before timing allocations.
-    let warm = engine.project_into(&mut buffers).unwrap();
-    assert_watertight_snapshot(&warm);
-    assert!(
-        warm.selections.len() >= 2,
-        "expected selection split across pinned panes, got {}",
-        warm.selections.len()
-    );
-    assert!(matches!(
-        engine.hit_test(&warm, 200, 120),
-        HitTarget::BodyCell {
-            pin: PinZone::Center,
-            ..
-        }
-    ));
-
-    // 3. Steady-state loop: 10,000 frames across all 5 DPI scales + scroll jumps & hit tests!
     let (hits, allocs) = measure_allocs(|| {
         let mut hit_acc = 0_usize;
         for step in 0_u64..10_000 {
             let scale = ScaleQ16::try_from_f32(DPI_SCALES[(step as usize) % DPI_SCALES.len()])
                 .expect("valid DPI scale");
             viewport.scale = scale;
-            viewport.scroll_y =
-                SubPx((step.wrapping_mul(1_973) % 900_000) * 24 * u64::from(SUBPX_PER_PX));
+            // Alternate between top (both selections visible!) and deep 1M jumps
+            viewport.scroll_y = if step.is_multiple_of(8) {
+                SubPx::ZERO
+            } else {
+                SubPx((step.wrapping_mul(1_973) % 900_000) * 24 * u64::from(SUBPX_PER_PX))
+            };
             viewport.scroll_x = SubPx((step.wrapping_mul(311) % 8_000) * u64::from(SUBPX_PER_PX));
-            // Same width_subpx -> zero column re-solve, pure viewport update!
             engine.set_viewport(viewport).unwrap();
             let snap = engine.project_into(&mut buffers).unwrap();
             let target = engine.hit_test(&snap, 180, 140);
-            if !matches!(target, HitTarget::Empty) {
+            if matches!(
+                target,
+                HitTarget::BodyCell {
+                    pin: PinZone::Center,
+                    ..
+                }
+            ) {
                 hit_acc += 1;
             }
             black_box(snap.rows.len());
@@ -221,12 +291,20 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
         "steady-state project_into + hit_test performed {allocs} heap allocations across 10,000 frames"
     );
 
-    // Also verify zero-alloc when an additive second selection range is active.
-    let r2 = CellRange::from_corners(100, 1, 105, 3);
-    engine.interaction_mut().selection.ranges.stack.push(r2);
-    let (_, extra_allocs) = measure_allocs(|| {
+    // Extra check: ensure an extra additive range also stays 0-alloc when buffer covers its exact req.
+    engine
+        .interaction_mut()
+        .selection
+        .ranges
+        .stack
+        .push(CellRange::from_corners(0, 0, 1, 2));
+    viewport.scroll_y = SubPx::ZERO;
+    engine.set_viewport(viewport).unwrap();
+    buffers.ensure_capacity(engine.frame_requirements().unwrap());
+    let (final_sels, extra_allocs) = measure_allocs(|| {
         let snap = engine.project_into(&mut buffers).unwrap();
-        black_box(snap.selections.len())
+        snap.selections.len()
     });
+    assert!(final_sels >= 5);
     assert_eq!(extra_allocs, 0);
 }

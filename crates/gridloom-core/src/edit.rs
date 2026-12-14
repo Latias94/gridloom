@@ -1,4 +1,5 @@
-//! Versioned editing sessions, in-flight writes, and bounded OCC history.
+//! Versioned editing sessions, in-flight writes, and bounded OCC history with
+//! unbroken-chain version rebasing.
 
 use alloc::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use alloc::vec::Vec;
@@ -11,10 +12,22 @@ use crate::id::{
 };
 use crate::source::OwnedValue;
 
+/// Granularity at which [`DataSource::record_version`](crate::source::DataSource::record_version)
+/// tracks optimistic concurrency versions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VersionScope {
+    /// One [`RecordVersion`] per `(SourceId, RowId)` (default, matching `DataSource::record_version`).
+    #[default]
+    Row,
+    /// Independent [`RecordVersion`] per `(SourceId, RowId, FieldId)`.
+    Field,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryBudget {
     pub max_entries: usize,
     pub max_bytes: usize,
+    pub version_scope: VersionScope,
 }
 
 impl Default for HistoryBudget {
@@ -22,6 +35,7 @@ impl Default for HistoryBudget {
         Self {
             max_entries: 256,
             max_bytes: 8 * 1024 * 1024,
+            version_scope: VersionScope::Row,
         }
     }
 }
@@ -35,8 +49,28 @@ pub enum HistoryOwner {
     Disabled,
 }
 
+/// Direction of a grid-owned history transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HistoryDirection {
+    Undo,
+    Redo,
+}
+
+/// Actionable conflict surfaced when a grid-owned Undo or Redo transaction collides
+/// with an external or concurrent modification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HistoryConflict {
+    pub direction: HistoryDirection,
+    pub tx_id: TxId,
+    pub target: WriteTarget,
+    pub actual_version: Option<RecordVersion>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditPhase {
+    /// Overlay opened; host must supply the authoritative baseline via `initialize_edit`
+    /// before validation or commit is allowed.
+    AwaitingOriginal,
     Draft {
         composing: bool,
     },
@@ -58,17 +92,25 @@ pub struct EditSession {
     pub origin: VisualOrigin,
     pub original: OwnedValue,
     pub draft: OwnedValue,
+    pub seed_char: Option<char>,
     pub draft_rev: u64,
     pub phase: EditPhase,
 }
 
 impl EditSession {
+    /// Returns `true` once `initialize_edit` has supplied the authoritative baseline value.
+    pub fn is_initialized(&self) -> bool {
+        self.phase != EditPhase::AwaitingOriginal
+    }
+
     pub fn update_draft(&mut self, next: OwnedValue) {
         self.draft = next;
         self.draft_rev = self.draft_rev.saturating_add(1);
-        self.phase = EditPhase::Draft {
-            composing: self.is_composing(),
-        };
+        if self.phase != EditPhase::AwaitingOriginal {
+            self.phase = EditPhase::Draft {
+                composing: self.is_composing(),
+            };
+        }
     }
 
     pub fn set_composing(&mut self, active: bool) {
@@ -130,6 +172,10 @@ pub enum DuplicateTargetPolicy {
     LastWriteWins,
 }
 
+/// Deduplicates batch patches targeting the same canonical `(SourceId, RowId, FieldId)`.
+///
+/// Requires duplicate targets to agree on both `expected_version` and `before` baseline so
+/// patches from incompatible snapshots are never silently merged.
 pub fn dedup_batch_patches(
     patches: Vec<CellPatch>,
     policy: DuplicateTargetPolicy,
@@ -145,6 +191,14 @@ pub fn dedup_batch_patches(
                 continue;
             }
         };
+        if result[index].target.expected_version != patch.target.expected_version
+            || result[index].before != patch.before
+        {
+            return Err(GridError::BatchVersionMismatch {
+                row: patch.target.row,
+                field: patch.target.field,
+            });
+        }
         if result[index].after == patch.after {
             continue;
         }
@@ -172,6 +226,13 @@ pub enum WriteOutcome {
         target: WriteTarget,
         actual_version: Option<RecordVersion>,
     },
+    /// Honest partial outcome for non-atomic batches where a non-empty prefix committed
+    /// before hitting a conflict or missing target.
+    PartialCommit {
+        committed: Vec<(RowId, FieldId, RecordVersion)>,
+        failed_target: WriteTarget,
+        actual_version: Option<RecordVersion>,
+    },
     CancelledByBackend,
 }
 
@@ -197,8 +258,15 @@ pub struct InFlightWriteTable {
 }
 
 impl InFlightWriteTable {
-    pub fn insert(&mut self, write: InFlightWrite) {
-        self.writes.insert(write.tx_id, write);
+    /// Inserts a new in-flight transaction. Returns `false` without overwriting if `tx_id` already exists.
+    pub fn insert(&mut self, write: InFlightWrite) -> bool {
+        match self.writes.entry(write.tx_id) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(write);
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
     }
 
     /// Borrows the patches for an `ApplyWrite` effect without settling the transaction.
@@ -237,11 +305,105 @@ impl InFlightWriteTable {
     }
 }
 
+/// One cell patch stored inside an [`UndoEntry`] along with its exact pre-commit and
+/// post-commit version link so rebasing never crosses an external write discontinuity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UndoPatch {
+    pub patch: CellPatch,
+    /// Authoritative version immediately before this patch was applied (for Undo continuity).
+    pub pre_commit_version: RecordVersion,
+    /// Authoritative version immediately after this patch was applied (or after Undo/Redo rebase).
+    pub post_commit_version: RecordVersion,
+}
+
+impl UndoPatch {
+    fn estimated_bytes(&self) -> usize {
+        self.patch
+            .estimated_bytes()
+            .saturating_add(2 * size_of::<RecordVersion>())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UndoEntry {
     pub tx_id: TxId,
-    pub patches: Vec<CellPatch>,
+    pub patches: Vec<UndoPatch>,
     pub approx_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ScopeKey {
+    Row(SourceId, RowId),
+    Field(SourceId, RowId, FieldId),
+}
+
+fn scope_key(target: WriteTarget, scope: VersionScope) -> ScopeKey {
+    match scope {
+        VersionScope::Row => ScopeKey::Row(target.source, target.row),
+        VersionScope::Field => ScopeKey::Field(target.source, target.row, target.field),
+    }
+}
+
+/// Validates that `new_versions` matches `patches` 1-to-1 with no duplicates, no extra targets,
+/// and consistent per-row versions when `scope == VersionScope::Row`.
+fn validate_receipt(
+    patches: &[CellPatch],
+    new_versions: &[(RowId, FieldId, RecordVersion)],
+    scope: VersionScope,
+) -> Option<BTreeMap<(RowId, FieldId), RecordVersion>> {
+    if patches.len() != new_versions.len() {
+        return None;
+    }
+    let mut by_cell: BTreeMap<(RowId, FieldId), RecordVersion> = BTreeMap::new();
+    let mut by_row: BTreeMap<RowId, RecordVersion> = BTreeMap::new();
+    for &(row, field, version) in new_versions {
+        if by_cell.insert((row, field), version).is_some() {
+            return None;
+        }
+        if scope == VersionScope::Row
+            && let Some(&prev) = by_row.get(&row)
+            && prev != version
+        {
+            return None;
+        }
+        by_row.insert(row, version);
+    }
+    for patch in patches {
+        if !by_cell.contains_key(&(patch.target.row, patch.target.field)) {
+            return None;
+        }
+    }
+    Some(by_cell)
+}
+
+fn validate_undo_receipt(
+    patches: &[UndoPatch],
+    new_versions: &[(RowId, FieldId, RecordVersion)],
+    scope: VersionScope,
+) -> Option<BTreeMap<(RowId, FieldId), RecordVersion>> {
+    if patches.len() != new_versions.len() {
+        return None;
+    }
+    let mut by_cell: BTreeMap<(RowId, FieldId), RecordVersion> = BTreeMap::new();
+    let mut by_row: BTreeMap<RowId, RecordVersion> = BTreeMap::new();
+    for &(row, field, version) in new_versions {
+        if by_cell.insert((row, field), version).is_some() {
+            return None;
+        }
+        if scope == VersionScope::Row
+            && let Some(&prev) = by_row.get(&row)
+            && prev != version
+        {
+            return None;
+        }
+        by_row.insert(row, version);
+    }
+    for item in patches {
+        if !by_cell.contains_key(&(item.patch.target.row, item.patch.target.field)) {
+            return None;
+        }
+    }
+    Some(by_cell)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -262,35 +424,63 @@ impl UndoStack {
         }
     }
 
-    /// Records patches whose targets already carry the versions confirmed by the backend.
-    pub fn record_committed(&mut self, tx_id: TxId, patches: Vec<CellPatch>) {
+    /// Records a committed forward write after strictly validating the backend version receipt.
+    ///
+    /// Each `patch.target.expected_version` MUST carry the pre-commit version sent to the backend;
+    /// `new_versions` supplies the exact post-commit version for every patch.
+    /// Returns `false` (leaving the stack cleared) if the receipt does not match 1-to-1.
+    pub fn record_committed(
+        &mut self,
+        tx_id: TxId,
+        patches: Vec<CellPatch>,
+        new_versions: &[(RowId, FieldId, RecordVersion)],
+    ) -> bool {
+        let Some(receipt) = validate_receipt(&patches, new_versions, self.budget.version_scope)
+        else {
+            self.clear();
+            return false;
+        };
         for entry in self.redo.drain(..) {
-            self.bytes -= entry.approx_bytes;
+            self.bytes = self.bytes.saturating_sub(entry.approx_bytes);
         }
-        let approx_bytes = patches.iter().fold(0_usize, |total, patch| {
-            total.saturating_add(patch.estimated_bytes())
+        let undo_patches: Vec<UndoPatch> = patches
+            .into_iter()
+            .map(|mut patch| {
+                let pre = patch.target.expected_version;
+                let post = receipt[&(patch.target.row, patch.target.field)];
+                patch.target.expected_version = post;
+                UndoPatch {
+                    patch,
+                    pre_commit_version: pre,
+                    post_commit_version: post,
+                }
+            })
+            .collect();
+        let approx_bytes = undo_patches.iter().fold(0_usize, |total, item| {
+            total.saturating_add(item.estimated_bytes())
         });
-        if patches.is_empty()
+        if undo_patches.is_empty()
             || self.budget.max_entries == 0
             || approx_bytes > self.budget.max_bytes
         {
-            return;
+            return true;
         }
         while self.undo.len() >= self.budget.max_entries
             || self.bytes > self.budget.max_bytes.saturating_sub(approx_bytes)
         {
             if let Some(oldest) = self.undo.pop_front() {
-                self.bytes -= oldest.approx_bytes;
+                self.bytes = self.bytes.saturating_sub(oldest.approx_bytes);
             } else {
                 break;
             }
         }
         self.undo.push_back(UndoEntry {
             tx_id,
-            patches,
+            patches: undo_patches,
             approx_bytes,
         });
-        self.bytes += approx_bytes;
+        self.bytes = self.bytes.saturating_add(approx_bytes);
+        true
     }
 
     pub fn peek_undo_patches(&self) -> Option<Vec<CellPatch>> {
@@ -298,41 +488,130 @@ impl UndoStack {
             entry
                 .patches
                 .iter()
-                .map(|patch| CellPatch {
-                    target: patch.target,
-                    before: patch.after.clone(),
-                    after: patch.before.clone(),
+                .map(|item| CellPatch {
+                    target: item.patch.target,
+                    before: item.patch.after.clone(),
+                    after: item.patch.before.clone(),
                 })
                 .collect()
         })
     }
 
     pub fn peek_redo_patches(&self) -> Option<Vec<CellPatch>> {
-        self.redo.last().map(|entry| entry.patches.clone())
+        self.redo.last().map(|entry| {
+            entry
+                .patches
+                .iter()
+                .map(|item| item.patch.clone())
+                .collect()
+        })
     }
 
-    pub fn confirm_undo(&mut self, new_versions: &[(RowId, FieldId, RecordVersion)]) {
+    /// Confirms an Undo transaction after validating the exact receipt.
+    ///
+    /// Rebases the immediately preceding Undo entry for each touched scope key ONLY if
+    /// its `post_commit_version` strictly equals the undone entry's `pre_commit_version`
+    /// (proving zero interleaved external writes). Any discontinuity stops rebasing so
+    /// subsequent Undo attempts fail safely with an OCC conflict instead of overwriting
+    /// third-party changes.
+    pub fn confirm_undo(&mut self, new_versions: &[(RowId, FieldId, RecordVersion)]) -> bool {
         let Some(mut entry) = self.undo.pop_back() else {
-            return;
+            return false;
         };
-        if update_patch_versions(&mut entry.patches, new_versions) {
-            rebase_frontier_versions(self.undo.iter_mut().rev(), new_versions);
-            self.redo.push(entry);
-        } else {
+        let scope = self.budget.version_scope;
+        let Some(receipt) = validate_undo_receipt(&entry.patches, new_versions, scope) else {
             self.clear();
+            return false;
+        };
+
+        // Map scope_key -> (expected_prev_post_version, new_live_version)
+        let mut links: BTreeMap<ScopeKey, (RecordVersion, RecordVersion)> = BTreeMap::new();
+        for item in &mut entry.patches {
+            let new_ver = receipt[&(item.patch.target.row, item.patch.target.field)];
+            let key = scope_key(item.patch.target, scope);
+            links.insert(key, (item.pre_commit_version, new_ver));
+            // For subsequent Redo of this entry:
+            // - expected_version becomes `new_ver` (the live version after undo)
+            // - pre_commit_version remembers what version was active right before undo
+            //   so Redo continuity can link to any older redo entry waiting beneath it.
+            item.post_commit_version = item.patch.target.expected_version;
+            item.pre_commit_version = new_ver;
+            item.patch.target.expected_version = new_ver;
         }
+
+        // Rebase ONLY unbroken adjacent links in the remaining undo stack.
+        for prev_entry in self.undo.iter_mut().rev() {
+            if links.is_empty() {
+                break;
+            }
+            for item in &mut prev_entry.patches {
+                let key = scope_key(item.patch.target, scope);
+                if let Some((expected_prev_post, new_live)) = links.remove(&key)
+                    && item.post_commit_version == expected_prev_post
+                {
+                    item.post_commit_version = new_live;
+                    item.patch.target.expected_version = new_live;
+                }
+            }
+        }
+
+        self.redo.push(entry);
+        true
     }
 
-    pub fn confirm_redo(&mut self, new_versions: &[(RowId, FieldId, RecordVersion)]) {
+    /// Confirms a Redo transaction after validating the exact receipt, rebasing adjacent
+    /// Redo entries strictly along unbroken version links.
+    pub fn confirm_redo(&mut self, new_versions: &[(RowId, FieldId, RecordVersion)]) -> bool {
         let Some(mut entry) = self.redo.pop() else {
-            return;
+            return false;
         };
-        if update_patch_versions(&mut entry.patches, new_versions) {
-            rebase_frontier_versions(self.redo.iter_mut().rev(), new_versions);
-            self.undo.push_back(entry);
-        } else {
+        let scope = self.budget.version_scope;
+        let Some(receipt) = validate_undo_receipt(&entry.patches, new_versions, scope) else {
             self.clear();
+            return false;
+        };
+
+        let mut links: BTreeMap<ScopeKey, (RecordVersion, RecordVersion)> = BTreeMap::new();
+        for item in &mut entry.patches {
+            let new_ver = receipt[&(item.patch.target.row, item.patch.target.field)];
+            let key = scope_key(item.patch.target, scope);
+            // `item.post_commit_version` held the version before this entry was undone;
+            // the next deeper redo entry expects that exact version if unbroken!
+            links.insert(key, (item.post_commit_version, new_ver));
+            // Restore forward undo metadata:
+            // - pre_commit_version is the live version just before this redo (`expected_version`)
+            // - post_commit_version & expected_version become `new_ver`
+            item.pre_commit_version = item.patch.target.expected_version;
+            item.post_commit_version = new_ver;
+            item.patch.target.expected_version = new_ver;
         }
+
+        // Rebase ONLY unbroken adjacent links in the remaining redo stack.
+        for next_redo in self.redo.iter_mut().rev() {
+            if links.is_empty() {
+                break;
+            }
+            for item in &mut next_redo.patches {
+                let key = scope_key(item.patch.target, scope);
+                if let Some((expected_next_pre, new_live)) = links.remove(&key)
+                    && item.patch.target.expected_version == expected_next_pre
+                {
+                    item.pre_commit_version = new_live;
+                    item.patch.target.expected_version = new_live;
+                }
+            }
+        }
+
+        self.undo.push_back(entry);
+        true
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo.len()
     }
 
     pub fn clear(&mut self) {
@@ -343,43 +622,6 @@ impl UndoStack {
 
     pub(crate) fn budget(&self) -> HistoryBudget {
         self.budget
-    }
-}
-
-pub(crate) fn update_patch_versions(
-    patches: &mut [CellPatch],
-    new_versions: &[(RowId, FieldId, RecordVersion)],
-) -> bool {
-    let versions: BTreeMap<_, _> = new_versions
-        .iter()
-        .map(|&(row, field, version)| ((row, field), version))
-        .collect();
-    patches.iter_mut().all(|patch| {
-        let Some(&version) = versions.get(&(patch.target.row, patch.target.field)) else {
-            return false;
-        };
-        patch.target.expected_version = version;
-        true
-    })
-}
-
-fn rebase_frontier_versions<'a>(
-    entries: impl Iterator<Item = &'a mut UndoEntry>,
-    new_versions: &[(RowId, FieldId, RecordVersion)],
-) {
-    let mut remaining: BTreeMap<_, _> = new_versions
-        .iter()
-        .map(|&(row, field, version)| ((row, field), version))
-        .collect();
-    for entry in entries {
-        if remaining.is_empty() {
-            break;
-        }
-        for patch in &mut entry.patches {
-            if let Some(version) = remaining.remove(&(patch.target.row, patch.target.field)) {
-                patch.target.expected_version = version;
-            }
-        }
     }
 }
 
@@ -398,25 +640,42 @@ mod tests {
         }
     }
 
-    fn patch(row: u64, field: u32, before: i64, after: i64, version: u64) -> CellPatch {
+    fn patch(row: u64, field: u32, before: i64, after: i64, pre_version: u64) -> CellPatch {
         CellPatch {
-            target: target(row, field, version),
+            target: target(row, field, pre_version),
             before: OwnedValue::Int(before),
             after: OwnedValue::Int(after),
         }
     }
 
     #[test]
-    fn dedup_rejects_conflicting_targets_and_lww_preserves_original_identity() {
-        let patches = vec![patch(1, 2, 0, 1, 7), patch(1, 2, 0, 2, 99)];
+    fn dedup_rejects_mismatched_versions_and_conflicts_while_lww_preserves_identity() {
+        let mismatched = vec![patch(1, 2, 0, 1, 7), patch(1, 2, 0, 2, 99)];
         assert_eq!(
-            dedup_batch_patches(patches.clone(), DuplicateTargetPolicy::RejectConflict),
+            dedup_batch_patches(mismatched.clone(), DuplicateTargetPolicy::RejectConflict),
+            Err(GridError::BatchVersionMismatch {
+                row: RowId(1),
+                field: FieldId(2),
+            })
+        );
+        assert_eq!(
+            dedup_batch_patches(mismatched, DuplicateTargetPolicy::LastWriteWins),
+            Err(GridError::BatchVersionMismatch {
+                row: RowId(1),
+                field: FieldId(2),
+            })
+        );
+
+        let same_snapshot = vec![patch(1, 2, 0, 1, 7), patch(1, 2, 0, 2, 7)];
+        assert_eq!(
+            dedup_batch_patches(same_snapshot.clone(), DuplicateTargetPolicy::RejectConflict),
             Err(GridError::DuplicateWriteTarget {
                 row: RowId(1),
                 field: FieldId(2),
             })
         );
-        let result = dedup_batch_patches(patches, DuplicateTargetPolicy::LastWriteWins).unwrap();
+        let result =
+            dedup_batch_patches(same_snapshot, DuplicateTargetPolicy::LastWriteWins).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].before, OwnedValue::Int(0));
         assert_eq!(result[0].after, OwnedValue::Int(2));
@@ -424,29 +683,108 @@ mod tests {
     }
 
     #[test]
-    fn history_round_trip_updates_occ_version_and_evicts_by_both_caps() {
-        let mut history = UndoStack::new(HistoryBudget {
-            max_entries: 2,
-            max_bytes: patch(0, 0, 0, 0, 0).estimated_bytes() * 2,
-        });
-        history.record_committed(TxId(1), vec![patch(1, 1, 0, 1, 1)]);
-        history.record_committed(TxId(2), vec![patch(2, 1, 0, 1, 1)]);
-        history.record_committed(TxId(3), vec![patch(3, 1, 0, 1, 1)]);
-        assert_eq!(history.peek_undo_patches().unwrap()[0].target.row, RowId(3));
-        assert!(history.peek_redo_patches().is_none());
-        let inverse = history.peek_undo_patches().unwrap();
-        assert_eq!(inverse[0].before, OwnedValue::Int(1));
-        assert_eq!(inverse[0].after, OwnedValue::Int(0));
-        history.confirm_undo(&[(RowId(3), FieldId(1), RecordVersion(4))]);
-        let redo = history.peek_redo_patches().unwrap();
-        assert_eq!(redo[0].target.expected_version, RecordVersion(4));
-        history.confirm_redo(&[(RowId(3), FieldId(1), RecordVersion(5))]);
+    fn undo_rebasing_stops_at_interleaved_external_write_but_chains_cross_field_row_edits() {
+        // P0-01 regression: A(v1) -> B(v2), EXTERNAL B->X(v3), X->C(v4).
+        // Undo 1 restores X(v5). Undo 2 MUST still expect v2 (NOT v5!) so OCC rejects it.
+        let mut history = UndoStack::new(HistoryBudget::default());
+        assert!(history.record_committed(
+            TxId(1),
+            vec![patch(1, 1, 10, 20, 1)],
+            &[(RowId(1), FieldId(1), RecordVersion(2))],
+        ));
+        assert!(history.record_committed(
+            TxId(2),
+            vec![patch(1, 1, 99, 30, 3)], // pre=v3 != prev post=v2 -> external write happened!
+            &[(RowId(1), FieldId(1), RecordVersion(4))],
+        ));
+        assert!(history.confirm_undo(&[(RowId(1), FieldId(1), RecordVersion(5))]));
+        let next_undo = history.peek_undo_patches().unwrap();
         assert_eq!(
-            history.peek_undo_patches().unwrap()[0]
+            next_undo[0].target.expected_version,
+            RecordVersion(2),
+            "Undo rebasing MUST NOT bridge across external write discontinuity"
+        );
+
+        // P1-01 regression: continuous cross-field edits on the same row (Row VersionScope).
+        let mut row_hist = UndoStack::new(HistoryBudget::default());
+        assert!(row_hist.record_committed(
+            TxId(1),
+            vec![patch(1, 1, 1, 2, 1)],
+            &[(RowId(1), FieldId(1), RecordVersion(2))],
+        ));
+        assert!(row_hist.record_committed(
+            TxId(2),
+            vec![patch(1, 2, 10, 20, 2)],
+            &[(RowId(1), FieldId(2), RecordVersion(3))],
+        ));
+        // Undo F2 (v3 -> v4) -> must rebase F1 from v2 to v4!
+        assert!(row_hist.confirm_undo(&[(RowId(1), FieldId(2), RecordVersion(4))]));
+        assert_eq!(
+            row_hist.peek_undo_patches().unwrap()[0]
+                .target
+                .expected_version,
+            RecordVersion(4)
+        );
+        // Undo F1 (v4 -> v5) -> Redo F1 (v5 -> v6) -> must rebase Redo F2 to v6!
+        assert!(row_hist.confirm_undo(&[(RowId(1), FieldId(1), RecordVersion(5))]));
+        assert_eq!(
+            row_hist.peek_redo_patches().unwrap()[0]
                 .target
                 .expected_version,
             RecordVersion(5)
         );
+        assert!(row_hist.confirm_redo(&[(RowId(1), FieldId(1), RecordVersion(6))]));
+        assert_eq!(
+            row_hist.peek_redo_patches().unwrap()[0]
+                .target
+                .expected_version,
+            RecordVersion(6)
+        );
+    }
+
+    #[test]
+    fn history_round_trip_validates_receipts_and_evicts_by_both_caps() {
+        let sample_bytes = UndoPatch {
+            patch: patch(0, 0, 0, 0, 0),
+            pre_commit_version: RecordVersion(0),
+            post_commit_version: RecordVersion(1),
+        }
+        .estimated_bytes();
+        let mut history = UndoStack::new(HistoryBudget {
+            max_entries: 2,
+            max_bytes: sample_bytes * 2,
+            version_scope: VersionScope::Row,
+        });
+        assert!(history.record_committed(
+            TxId(1),
+            vec![patch(1, 1, 0, 1, 0)],
+            &[(RowId(1), FieldId(1), RecordVersion(1))],
+        ));
+        assert!(history.record_committed(
+            TxId(2),
+            vec![patch(2, 1, 0, 1, 0)],
+            &[(RowId(2), FieldId(1), RecordVersion(1))],
+        ));
+        assert!(history.record_committed(
+            TxId(3),
+            vec![patch(3, 1, 0, 1, 0)],
+            &[(RowId(3), FieldId(1), RecordVersion(1))],
+        ));
+        assert_eq!(history.peek_undo_patches().unwrap()[0].target.row, RowId(3));
+        assert!(history.peek_redo_patches().is_none());
+
+        // P1-06 regression: extra/duplicate receipt entries must be rejected!
+        let mut strict = UndoStack::new(HistoryBudget::default());
+        assert!(!strict.record_committed(
+            TxId(1),
+            vec![patch(1, 1, 0, 1, 0)],
+            &[
+                (RowId(1), FieldId(1), RecordVersion(1)),
+                (RowId(2), FieldId(1), RecordVersion(1)),
+            ],
+        ));
+        assert_eq!(strict.undo_len(), 0);
+
         let oversized = CellPatch {
             target: target(9, 9, 0),
             before: OwnedValue::Text(Box::from("a")),
@@ -454,21 +792,28 @@ mod tests {
         };
         let mut bounded = UndoStack::new(HistoryBudget {
             max_entries: 10,
-            max_bytes: oversized.estimated_bytes().saturating_sub(1),
+            max_bytes: 8,
+            version_scope: VersionScope::Row,
         });
-        bounded.record_committed(TxId(9), vec![oversized]);
+        assert!(bounded.record_committed(
+            TxId(9),
+            vec![oversized],
+            &[(RowId(9), FieldId(9), RecordVersion(1))],
+        ));
         assert!(bounded.peek_undo_patches().is_none());
     }
 
     #[test]
-    fn late_write_table_entries_can_settle_after_editor_closes() {
+    fn in_flight_table_rejects_duplicate_tx_ids() {
         let mut writes = InFlightWriteTable::default();
-        writes.insert(InFlightWrite {
+        let entry = InFlightWrite {
             tx_id: TxId(1),
             session_id: Some(EditSessionId(2)),
             origin_kind: WriteOriginKind::Edit,
             patches: vec![patch(1, 1, 0, 1, 1)],
-        });
+        };
+        assert!(writes.insert(entry.clone()));
+        assert!(!writes.insert(entry));
         assert_eq!(writes.take(TxId(1)).unwrap().patches.len(), 1);
         assert!(writes.is_empty());
     }

@@ -1,18 +1,19 @@
-//! Deterministic dual-host replay tests and executable algorithmic complexity checks.
+//! Deterministic dual-host replay tests (flat edit/undo/redo, 40-wheel regression,
+//! live drag-resize commit & Escape cancel, DAG `TreeGrid`) and complexity-scaling checks.
 
 use gridloom::{OwnedTableSource, OwnedTreeSource};
 use gridloom_core::{
     CellValue, ColId, DataSource, FieldId, FilterExpr, FilterId, FilterOp, FrameBuffers,
     HistoryBudget, HistoryOwner, KeyCode, Modifiers, OccurrenceId, OwnedValue, PointerButton,
-    PointerId, ProjectionInput, Read, RowAxis, SUBPX_PER_PX, ScaleQ16, SortDirection, SortKeySpec,
-    SortSpec, SourceId, SubPx, Viewport, WheelUnit, compute_frame_requirements, project_into,
-    solve_column_widths,
+    PointerId, ProjectionInput, Read, RecordVersion, RowAxis, RowId, SUBPX_PER_PX, ScaleQ16,
+    SortDirection, SortKeySpec, SortSpec, SourceId, SubPx, ViewRank, Viewport, WheelUnit,
+    compute_frame_requirements, project_into, solve_column_widths,
 };
-use gridloom_testkit::replay::{TraceStep, run_dual_host_replay};
+use gridloom_testkit::replay::{SimHost, SimHostMode, TraceStep, run_dual_host_replay};
 use gridloom_testkit::standard_pinned_columns;
 
 #[test]
-fn dual_host_replay_flat_grid_edit_sort_resize_undo_is_bit_identical() {
+fn dual_host_replay_flat_grid_edit_sort_undo_redo_targets_exact_row_and_version() {
     let cols = standard_pinned_columns(3);
     let make_backend = || {
         let mut table = OwnedTableSource::new(SourceId(1), 5);
@@ -28,7 +29,10 @@ fn dual_host_replay_flat_grid_edit_sort_resize_undo_is_bit_identical() {
         table
     };
 
-    let trace = vec![
+    // Viewport at 1.5x DPI: header = 28px (42 phys px), row_h = 24px.
+    // Wheel(4 Lines) scrolls 4 * 16px = 64px.
+    // Double-click at phys_y = 90 => body logical y = (90 - 42)/1.5 = 32px => global y = 96px => rank 4 => RowId(5) ("item-04").
+    let trace_edit = vec![
         TraceStep::SetViewport(Viewport {
             width_subpx: 640 * SUBPX_PER_PX,
             height_subpx: 360 * SUBPX_PER_PX,
@@ -60,13 +64,14 @@ fn dual_host_replay_flat_grid_edit_sort_resize_undo_is_bit_identical() {
             button: PointerButton::Primary,
             modifiers: Modifiers::NONE,
         },
-        // Wheel scroll + double-click to edit an editable center cell
+        // Wheel scroll 4 lines (64 logical px)
         TraceStep::Wheel {
             dx_subpx: 0,
             dy_subpx: 4,
             unit: WheelUnit::Lines,
             modifiers: Modifiers::NONE,
         },
+        // Double-click editable center cell -> MUST hit RowId(5) ("item-04")!
         TraceStep::PointerDown {
             pointer: PointerId(1),
             phys_x: 220,
@@ -75,6 +80,7 @@ fn dual_host_replay_flat_grid_edit_sort_resize_undo_is_bit_identical() {
             click_count: 2,
             modifiers: Modifiers::NONE,
         },
+        // CJK IME composing must suspend Enter!
         TraceStep::ImeComposition { active: true },
         TraceStep::KeyDown {
             key: KeyCode::Enter,
@@ -91,18 +97,56 @@ fn dual_host_replay_flat_grid_edit_sort_resize_undo_is_bit_identical() {
             modifiers: Modifiers::NONE,
             ime_composing: false,
         },
-        // Undo & Redo via Grid-owned OCC stack
-        TraceStep::KeyDown {
-            key: KeyCode::Undo,
-            modifiers: Modifiers::CTRL,
-            ime_composing: false,
-        },
-        TraceStep::KeyDown {
-            key: KeyCode::Redo,
-            modifiers: Modifiers::CTRL,
-            ime_composing: false,
-        },
-        // Sort + filter + column reorder + height override
+    ];
+
+    let (mut host_a, mut host_b, digests) = run_dual_host_replay(
+        &cols,
+        24 * SUBPX_PER_PX,
+        HistoryOwner::Grid(HistoryBudget::default()),
+        make_backend,
+        &trace_edit,
+    );
+    assert_eq!(digests.len(), trace_edit.len());
+    // Verify exact scroll (64px = 4096 subpx) and exact target RowId(5) was edited to v2!
+    assert_eq!(host_a.engine.viewport().scroll_y, SubPx::from_px(64));
+    assert_eq!(
+        host_a.backend.cell(RowId(5), FieldId(1)),
+        Read::Value(CellValue::Text("edited-value"))
+    );
+    assert_eq!(host_a.backend.row_version(RowId(5)), Some(RecordVersion(2)));
+    assert_eq!(
+        host_b.backend.cell(RowId(5), FieldId(1)),
+        Read::Value(CellValue::Text("edited-value"))
+    );
+
+    // Undo MUST restore RowId(5) to "item-04" at v3 on BOTH hosts!
+    let undo_step = TraceStep::KeyDown {
+        key: KeyCode::Undo,
+        modifiers: Modifiers::CTRL,
+        ime_composing: false,
+    };
+    assert_eq!(host_a.step(&undo_step), host_b.step(&undo_step));
+    assert_eq!(
+        host_a.backend.cell(RowId(5), FieldId(1)),
+        Read::Value(CellValue::Text("item-04"))
+    );
+    assert_eq!(host_a.backend.row_version(RowId(5)), Some(RecordVersion(3)));
+
+    // Redo MUST reapply "edited-value" at v4 on BOTH hosts!
+    let redo_step = TraceStep::KeyDown {
+        key: KeyCode::Redo,
+        modifiers: Modifiers::CTRL,
+        ime_composing: false,
+    };
+    assert_eq!(host_a.step(&redo_step), host_b.step(&redo_step));
+    assert_eq!(
+        host_a.backend.cell(RowId(5), FieldId(1)),
+        Read::Value(CellValue::Text("edited-value"))
+    );
+    assert_eq!(host_a.backend.row_version(RowId(5)), Some(RecordVersion(4)));
+
+    // Sort + Filter + Reorder + Row height override
+    for step in [
         TraceStep::SetSort(SortSpec::single(SortKeySpec {
             field: FieldId(0),
             direction: SortDirection::Ascending,
@@ -120,35 +164,138 @@ fn dual_host_replay_flat_grid_edit_sort_resize_undo_is_bit_identical() {
             new_index: 1,
         },
         TraceStep::SetRowHeightOverride {
-            occurrence: OccurrenceId(1),
+            occurrence: OccurrenceId(5),
             height_subpx: 48 * SUBPX_PER_PX,
         },
-    ];
+    ] {
+        assert_eq!(host_a.step(&step), host_b.step(&step));
+    }
+    assert_eq!(host_a.engine.prepared().unwrap().row_count(), 1);
+    assert_eq!(
+        host_a.engine.prepared().unwrap().row_id_at(ViewRank(0)),
+        Some(RowId(5))
+    );
+}
 
-    let (host_a, host_b, digests) = run_dual_host_replay(
+#[test]
+fn dual_host_replay_handles_40_consecutive_wheel_events_and_real_drag_resize_commit_and_cancel() {
+    let cols = standard_pinned_columns(3);
+    let make_backend = || {
+        let mut table = OwnedTableSource::new(SourceId(2), 5);
+        for i in 0..200_i64 {
+            table.insert_row(vec![
+                OwnedValue::Int(i),
+                OwnedValue::Text(Box::from("row")),
+                OwnedValue::Float(0.0),
+                OwnedValue::Bool(false),
+                OwnedValue::Text(Box::from("r")),
+            ]);
+        }
+        table
+    };
+
+    // P0-13 regression: 40 consecutive non-zero Wheel events MUST drain effects cleanly without panicking!
+    let mut trace = vec![TraceStep::SetViewport(Viewport {
+        width_subpx: 800 * SUBPX_PER_PX,
+        height_subpx: 400 * SUBPX_PER_PX,
+        header_row_height_subpx: 28 * SUBPX_PER_PX,
+        scale: ScaleQ16::ONE,
+        ..Viewport::default()
+    })];
+    for _ in 0..40 {
+        trace.push(TraceStep::Wheel {
+            dx_subpx: 0,
+            dy_subpx: 1,
+            unit: WheelUnit::Lines,
+            modifiers: Modifiers::NONE,
+        });
+    }
+
+    // P1-09 regression: live drag-resize on Left column ColId(1) (handle [92, 96) inside Left pane, header y=10px)
+    // Preview MUST NOT cancel its own drag; PointerUp MUST commit the new width (+40px => 136px)!
+    trace.push(TraceStep::PointerDown {
+        pointer: PointerId(1),
+        phys_x: 94,
+        phys_y: 10,
+        button: PointerButton::Primary,
+        click_count: 1,
+        modifiers: Modifiers::NONE,
+    });
+    trace.push(TraceStep::PointerMove {
+        pointer: PointerId(1),
+        phys_x: 114,
+        phys_y: 10,
+        modifiers: Modifiers::NONE,
+    });
+    trace.push(TraceStep::PointerMove {
+        pointer: PointerId(1),
+        phys_x: 134,
+        phys_y: 10,
+        modifiers: Modifiers::NONE,
+    });
+    trace.push(TraceStep::PointerUp {
+        pointer: PointerId(1),
+        phys_x: 134,
+        phys_y: 10,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    });
+
+    let (mut host_a, mut host_b, _) = run_dual_host_replay(
         &cols,
         24 * SUBPX_PER_PX,
-        HistoryOwner::Grid(HistoryBudget::default()),
+        HistoryOwner::Host,
         make_backend,
         &trace,
     );
-    assert_eq!(digests.len(), trace.len());
-    // Filter matched the single edited row on BOTH hosts identically!
-    assert_eq!(host_a.engine.prepared().unwrap().row_count(), 1);
-    assert_eq!(host_b.engine.prepared().unwrap().row_count(), 1);
-    let row_a = host_a
-        .engine
-        .prepared()
-        .unwrap()
-        .row_id_at(gridloom_core::ViewRank(0))
-        .unwrap();
+    assert_eq!(host_a.engine.viewport().scroll_y, SubPx::from_px(40 * 16));
     assert_eq!(
-        host_a.backend.cell(row_a, FieldId(1)),
-        Read::Value(CellValue::Text("edited-value"))
+        host_a.engine.manual_width(ColId(1)),
+        Some(136 * SUBPX_PER_PX),
+        "live column resize drag must commit new width"
     );
     assert_eq!(
-        host_b.backend.cell(row_a, FieldId(1)),
-        Read::Value(CellValue::Text("edited-value"))
+        host_b.engine.manual_width(ColId(1)),
+        Some(136 * SUBPX_PER_PX)
+    );
+
+    // P1-10 regression: drag Flex ColId(2) then press Escape -> manual_width(ColId(2)) MUST remain None!
+    let col2_handle_x =
+        (host_a.engine.solved_columns().edges[2] / u64::from(SUBPX_PER_PX)) as i32 - 1;
+    for step in [
+        TraceStep::PointerDown {
+            pointer: PointerId(2),
+            phys_x: col2_handle_x,
+            phys_y: 10,
+            button: PointerButton::Primary,
+            click_count: 1,
+            modifiers: Modifiers::NONE,
+        },
+        TraceStep::PointerMove {
+            pointer: PointerId(2),
+            phys_x: col2_handle_x + 30,
+            phys_y: 10,
+            modifiers: Modifiers::NONE,
+        },
+        TraceStep::KeyDown {
+            key: KeyCode::Escape,
+            modifiers: Modifiers::NONE,
+            ime_composing: false,
+        },
+    ] {
+        assert_eq!(host_a.step(&step), host_b.step(&step));
+    }
+    assert_eq!(
+        host_a.engine.manual_width(ColId(2)),
+        None,
+        "cancelling resize on Flex column must not freeze it into a manual width"
+    );
+    let _ = SimHost::new(
+        SimHostMode::ImmediatePull,
+        cols,
+        24 * SUBPX_PER_PX,
+        HistoryOwner::Host,
+        make_backend(),
     );
 }
 
@@ -183,9 +330,7 @@ fn dual_host_replay_dag_treegrid_preserves_independent_occurrences_and_filter_re
     };
 
     let trace = vec![
-        // Expand SceneA only (OccurrenceId(1)), keeping SceneB (OccurrenceId(2)) collapsed
         TraceStep::ToggleExpand(OccurrenceId(1)),
-        // Filter for "Mesh42" -> auto-expands BOTH SceneA and SceneB paths
         TraceStep::SetFilter(Some((
             FilterId(10),
             FilterExpr::Predicate {
@@ -193,7 +338,6 @@ fn dual_host_replay_dag_treegrid_preserves_independent_occurrences_and_filter_re
                 op: FilterOp::Contains(Box::from("Mesh42")),
             },
         ))),
-        // Clear filter -> restores exact base intent (SceneA expanded, SceneB collapsed!)
         TraceStep::SetFilter(None),
     ];
 
@@ -204,15 +348,12 @@ fn dual_host_replay_dag_treegrid_preserves_independent_occurrences_and_filter_re
         make_backend,
         &trace,
     );
-    // Base intent restored: SceneA, Mesh42(under A), SceneB -> 3 visible rows!
     assert_eq!(host_a.engine.prepared().unwrap().row_count(), 3);
     assert_eq!(host_b.engine.prepared().unwrap().row_count(), 3);
 }
 
 #[test]
 fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
-    // Structural algorithmic verification (no fragile wall-clock thresholds):
-    // 1. Fixed RowAxis has 0 B logical index regardless of N = 1_000_000.
     let fixed_1m = RowAxis::fixed(1_000_000, 24 * SUBPX_PER_PX).unwrap();
     assert_eq!(fixed_1m.logical_index_bytes(), 0);
     assert_eq!(
@@ -220,7 +361,6 @@ fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
         Some((500_000, SubPx(7)))
     );
 
-    // 2. Chunked256 RowAxis at 1M rows uses <= 4.1 MiB (4 bytes/row + block Fenwick directory).
     let chunked_1m = RowAxis::chunked_uniform(1_000_000, 24 * SUBPX_PER_PX).unwrap();
     assert!(
         chunked_1m.logical_index_bytes() <= 4_100_000,
@@ -228,7 +368,6 @@ fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
         chunked_1m.logical_index_bytes()
     );
 
-    // 3. Projection output size is O(V) (independent of N = 1_000 vs N = 1_000_000).
     let cols = standard_pinned_columns(198);
     let solved = solve_column_widths(
         &cols,
@@ -250,6 +389,7 @@ fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
     let token = gridloom_core::FrameToken {
         source: SourceId(1),
         data_rev: 1,
+        topology_rev: 0,
         view_epoch: 1,
         layout_epoch: 1,
         frame_id: 1,
@@ -270,19 +410,10 @@ fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
     };
     let req_small = compute_frame_requirements(&input_small, 0).unwrap();
     let req_large = compute_frame_requirements(&input_large, 0).unwrap();
-    assert_eq!(
-        req_small, req_large,
-        "projection requirements must be O(V), independent of N"
-    );
+    assert_eq!(req_small, req_large);
 
     let mut bufs = FrameBuffers::with_requirements(req_large);
     let snap = project_into(&input_large, &mut bufs).unwrap();
-    assert!(
-        snap.rows.len() <= 40,
-        "projected rows should match viewport + overscan"
-    );
-    assert!(
-        snap.cols.len() <= 20,
-        "projected cols should match viewport + overscan"
-    );
+    assert!(snap.rows.len() <= 40);
+    assert!(snap.cols.len() <= 20);
 }
