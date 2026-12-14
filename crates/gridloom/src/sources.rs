@@ -98,7 +98,7 @@ where
     }
 
     /// Replaces the row-ID extractor and pre-builds an `O(log N)` reverse index so sorting and
-    /// point lookups never degrade to `O(N^2 log N)` on arbitrary business keys (P2-11).
+    /// point lookups never degrade to `O(N^2 log N)` on arbitrary business keys.
     pub fn with_row_id_indexed<K2>(self, key_fn: K2) -> SliceSource<'a, T, F, K2>
     where
         K2: Fn(&T, usize) -> RowId,
@@ -214,7 +214,7 @@ pub struct OwnedTableSource {
 
 impl OwnedTableSource {
     /// Creates an empty table with `field_count` dense fields (`FieldId(0..field_count)`),
-    /// rejecting counts that exceed `FieldId` (`u32`) or addressable slice bounds (P2-13).
+    /// rejecting counts that exceed `FieldId` (`u32`) or addressable slice bounds.
     pub fn try_new(source_id: SourceId, field_count: usize) -> Result<Self, GridError> {
         if u32::try_from(field_count).is_err()
             || field_count > (isize::MAX as usize) / size_of::<OwnedValue>()
@@ -355,12 +355,12 @@ impl OwnedTableSource {
     /// Applies OCC-guarded [`CellPatch`]es.
     ///
     /// - Every patch (in both atomic and non-atomic modes) validates against the row's
-    ///   pre-batch [`RecordVersion`] (P0-02).
+    ///   pre-batch [`RecordVersion`].
     /// - When `atomic` is `true`, all patches and version increments are checked upfront
     ///   before mutating any cell.
     /// - When `atomic` is `false` and a failure occurs after a non-empty prefix committed,
     ///   `self.revision` is still bumped and [`WriteOutcome::PartialCommit`] reports both
-    ///   the committed prefix and the failing target (P0-03).
+    ///   the committed prefix and the failing target.
     pub fn apply_patches(&mut self, patches: &[CellPatch], atomic: bool) -> WriteOutcome {
         if patches.is_empty() {
             return WriteOutcome::Committed {
@@ -542,7 +542,7 @@ impl OwnedTreeSource {
         id
     }
 
-    /// Removes an entity ONLY if no tree occurrence currently references it (P1-34).
+    /// Removes an entity ONLY if no tree occurrence currently references it.
     pub fn try_remove_entity(&mut self, row: RowId) -> Result<bool, GridError> {
         if self.nodes.iter().any(|n| n.row == row) {
             return Err(GridError::InvalidInput);
@@ -572,7 +572,7 @@ impl OwnedTreeSource {
     }
 
     /// Attaches an existing entity [`RowId`] under an existing `parent` (or as a root),
-    /// rejecting dangling entity or parent references before allocating an [`OccurrenceId`] (P1-34).
+    /// rejecting dangling entity or parent references before allocating an [`OccurrenceId`].
     pub fn try_attach_occurrence(
         &mut self,
         row: RowId,
@@ -661,7 +661,7 @@ impl OwnedTreeSource {
     }
 
     /// Applies OCC-guarded [`CellPatch`]es against the backing entities and advances revision
-    /// only when a non-empty write actually mutated state (P2-C).
+    /// only when a non-empty write actually mutated state.
     pub fn apply_patches(&mut self, patches: &[CellPatch], atomic: bool) -> WriteOutcome {
         if patches.is_empty() {
             return WriteOutcome::Committed {

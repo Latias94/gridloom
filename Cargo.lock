@@ -273,6 +273,7 @@ dependencies = [
  "gridloom-core",
  "proptest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

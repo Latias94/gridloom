@@ -2,8 +2,94 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust `#![no_std]` + `alloc` headless Data Grid & `TreeGrid` kernel.
 //!
-//! `gridloom-core` has zero third-party runtime dependencies and is strictly
-//! monomorphic (`Send + Sync`, no business row generics, no host borrows).
+//! `gridloom-core` has **zero third-party runtime dependencies**, forbids `unsafe`
+//! crate-wide, and exposes a strictly monomorphic (`Send + Sync`) architecture with no
+//! business-row type parameters or retained host data borrows.
+//!
+//! Most application consumers should depend on the ergonomic [`gridloom`](https://docs.rs/gridloom)
+//! facade crate, which re-exports everything in `gridloom-core` alongside in-memory data sources
+//! and optional `serde` layout snapshots. Depend on `gridloom-core` directly when embedding inside
+//! custom `#![no_std]`, WASM, or zero-dependency UI runtimes.
+//!
+//! # Architecture at a Glance
+//!
+//! - **Monomorphic core + short read leases** ([`source`]): Hosts implement [`DataSource`] (and
+//!   optionally [`TreeTopologySource`]) and lend `&dyn DataSource` only during [`GridEngine::prepare`],
+//!   hit resolution, and clipboard operations.
+//! - **Fixed-point geometry & 0-allocation projection** ([`units`], [`axis`], [`mod@column`], [`geometry`]):
+//!   Subpixel coordinates (`1 px = 64 SubPx`), watertight fractional-DPI snapping, 3-pane horizontal
+//!   pinning (`Left` / `Center` / `Right`), multi-level header trees, and caller-owned [`FrameBuffers`]
+//!   so [`GridEngine::project_into`] and [`GridEngine::hit_test`] perform **0 heap allocations** and
+//!   never call back into [`DataSource`].
+//! - **Unified Table + `TreeGrid` query pipeline** ([`plan`], [`tree`], [`pipeline`]): Total-order
+//!   multi-key sorting, 3-valued [`FilterExpr`] evaluation, iterative stack-safe [`TreeIndex`]
+//!   (supports 100k+ depth without recursion), multi-occurrence DAG identity (`RowId` vs
+//!   `OccurrenceId`), and reversible ancestor-preserving filtered expansion state.
+//! - **Atomic desktop interaction & anti-ABA OCC writes** ([`selection`], [`interaction`], [`edit`],
+//!   [`clipboard`]): Bounded [`EffectQueue`] commits (strong atomicity on [`CapacityError`]),
+//!   capture-first pointer gestures, token-verified hit hints, optimistic concurrency
+//!   [`WriteTarget`]s, configurable [`HistoryOwner`], and streaming bounded TSV/CSV codecs.
+//!
+//! # Minimal `#![no_std]` Kernel Example
+//!
+//! ```rust
+//! use gridloom_core::{
+//!     CellValue, ColId, ColumnDef, ColumnFlags, Count, DataSource, EffectQueue, FieldId,
+//!     FrameBuffers, GridEngine, PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16,
+//!     SourceCapabilities, SourceId, Viewport, WidthPolicy,
+//! };
+//!
+//! struct StaticRows;
+//!
+//! impl DataSource for StaticRows {
+//!     fn source_id(&self) -> SourceId { SourceId(1) }
+//!     fn revision(&self) -> u64 { 1 }
+//!     fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::local_complete() }
+//!     fn count(&self) -> Count { Count::Exact(2) }
+//!     fn row_at(&self, ordinal: u64) -> Read<RowId> {
+//!         (ordinal < 2).then_some(RowId(ordinal + 1)).map_or(Read::Missing, Read::Value)
+//!     }
+//!     fn record_version(&self, row: RowId) -> Read<RecordVersion> {
+//!         (row.0 == 1 || row.0 == 2).then_some(RecordVersion(1)).map_or(Read::Missing, Read::Value)
+//!     }
+//!     fn cell(&self, row: RowId, _field: FieldId) -> Read<CellValue<'_>> {
+//!         match row.0 {
+//!             1 => Read::Value(CellValue::Text("alpha")),
+//!             2 => Read::Value(CellValue::Text("beta")),
+//!             _ => Read::Missing,
+//!         }
+//!     }
+//! }
+//!
+//! let cols = vec![ColumnDef {
+//!     id: ColId(1),
+//!     field: FieldId(0),
+//!     width: WidthPolicy::Fixed(120 * SUBPX_PER_PX),
+//!     min_subpx: 40 * SUBPX_PER_PX,
+//!     max_subpx: 400 * SUBPX_PER_PX,
+//!     pin: PinZone::Center,
+//!     visible: true,
+//!     pin_priority: 0,
+//!     flags: ColumnFlags::SORTABLE | ColumnFlags::RESIZABLE,
+//!     format_id: 0,
+//!     compare_id: 0,
+//!     editor_id: None,
+//! }];
+//! let mut engine = GridEngine::new(cols, 24 * SUBPX_PER_PX).unwrap();
+//! engine.set_viewport(Viewport {
+//!     width_subpx: 400 * SUBPX_PER_PX,
+//!     height_subpx: 200 * SUBPX_PER_PX,
+//!     header_row_height_subpx: 28 * SUBPX_PER_PX,
+//!     scale: ScaleQ16::ONE,
+//!     ..Viewport::default()
+//! }).unwrap();
+//! let mut effects = EffectQueue::new(16);
+//! engine.prepare(&StaticRows, &mut effects).unwrap();
+//!
+//! let mut buffers = FrameBuffers::with_requirements(engine.frame_requirements().unwrap());
+//! let snap = engine.project_into(&mut buffers).unwrap();
+//! assert_eq!(snap.rows.len(), 2);
+//! ```
 
 extern crate alloc;
 

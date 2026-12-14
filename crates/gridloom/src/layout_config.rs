@@ -2,6 +2,37 @@
 //!
 //! Preserves committed manual width overrides (`Option<u32>`, never freezing responsive
 //! `Flex` / `Auto` policies) and full [`SortKeySpec`] collation/null/missing policies.
+//!
+//! # Example
+//!
+//! ```rust
+//! use gridloom::{
+//!     ColId, ColumnDef, ColumnFlags, FieldId, GridEngine, PinZone, SUBPX_PER_PX, WidthPolicy,
+//!     apply_layout, capture_layout,
+//! };
+//!
+//! let cols = vec![ColumnDef {
+//!     id: ColId(1),
+//!     field: FieldId(0),
+//!     width: WidthPolicy::Flex { weight: 1 },
+//!     min_subpx: 80 * SUBPX_PER_PX,
+//!     max_subpx: 600 * SUBPX_PER_PX,
+//!     pin: PinZone::Center,
+//!     visible: true,
+//!     pin_priority: 0,
+//!     flags: ColumnFlags::SORTABLE | ColumnFlags::RESIZABLE,
+//!     format_id: 0,
+//!     compare_id: 0,
+//!     editor_id: None,
+//! }];
+//! let mut engine = GridEngine::new(cols, 24 * SUBPX_PER_PX).unwrap();
+//! engine.toggle_sort(ColId(1), false);
+//! let snapshot = capture_layout(&engine);
+//! let json = serde_json::to_string(&snapshot).unwrap();
+//! let restored: gridloom::LayoutSnapshot = serde_json::from_str(&json).unwrap();
+//! apply_layout(&mut engine, &restored).unwrap();
+//! assert_eq!(engine.query().sort.keys.len(), 1);
+//! ```
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
@@ -214,7 +245,7 @@ pub fn capture_layout(engine: &GridEngine) -> LayoutSnapshot {
 /// Validates and applies a previously captured [`LayoutSnapshot`] to `engine`.
 ///
 /// Rejects unsupported schema versions, duplicate column IDs, and zero width overrides
-/// BEFORE mutating `engine` (P1-36 / P1-37).
+/// before mutating `engine`.
 pub fn apply_layout(engine: &mut GridEngine, snapshot: &LayoutSnapshot) -> Result<(), GridError> {
     if snapshot.version != LAYOUT_SNAPSHOT_VERSION {
         return Err(GridError::InvalidInput);

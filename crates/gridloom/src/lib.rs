@@ -2,11 +2,32 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust headless Data Grid & `TreeGrid` engine.
 //!
-//! `gridloom` re-exports the zero-dependency `#![no_std]` [`gridloom_core`] kernel
-//! and adds ergonomic in-memory data sources ([`SliceSource`], [`OwnedTableSource`],
-//! [`OwnedTreeSource`]) plus optional `serde` layout configuration snapshots.
+//! `gridloom` unifies **Table** data semantics (column trees, multi-level headers, total-order
+//! sorting, 3-valued filtering, DAG-safe `TreeGrid`, local and remote [`ExecutionPlan`]) and
+//! **Grid** desktop spatial interaction (fixed-point `SubPx` axes, 3-pane horizontal pinning,
+//! watertight fractional-DPI snapping, zero-allocation steady-state projection & hit-testing,
+//! 2D range selection, transactional editing, anti-ABA OCC history, and TSV/CSV codecs).
 //!
-//! # Quick Start
+//! This facade crate re-exports the zero-dependency `#![no_std]` [`gridloom_core`] kernel and adds
+//! ergonomic in-memory data sources ([`SliceSource`], [`OwnedTableSource`], [`OwnedTreeSource`])
+//! plus optional `serde` layout snapshots (`layout_config`).
+//!
+//! # Feature Flags
+//!
+//! | Feature | Default | Description |
+//! | :--- | :---: | :--- |
+//! | `std` | Yes | Standard library support (disable with `default-features = false` for `#![no_std] + alloc`). |
+//! | `serde` | No | Enables versioned `LayoutSnapshot` serialization in the `layout_config` module. |
+//!
+//! # Choosing an Entry Point
+//!
+//! - [`TableView`]: Lightweight read-only table wrapper for sorted/filtered tables and zero-alloc
+//!   projection (great for dashboards, logs, and read-only inspectors).
+//! - [`GridEngine`]: Full single-authority engine adding column resizing previews, box selection,
+//!   keyboard navigation, transactional cell editing, configurable [`HistoryOwner`], `TreeGrid`
+//!   expansion/filtering, and TSV/CSV clipboard workflows.
+//!
+//! # Quick Start (`TableView` + `SliceSource`)
 //!
 //! ```rust
 //! use gridloom::{
@@ -42,6 +63,41 @@
 //! let snapshot = table.project_into(&mut buffers).unwrap();
 //! assert_eq!(snapshot.rows.len(), 2);
 //! ```
+//!
+//! # Interactive `TreeGrid` with Multi-Occurrence DAG Support
+//!
+//! ```rust
+//! use gridloom::prelude::*;
+//!
+//! let mut tree = OwnedTreeSource::new(SourceId(10), 1);
+//! let root_row = tree.insert_entity(vec![OwnedValue::Text("workspace".into())]);
+//! let shared_row = tree.insert_entity(vec![OwnedValue::Text("shared.rs".into())]);
+//! let root = tree.attach_occurrence(root_row, None, 0);
+//! let occ_a = tree.attach_occurrence(shared_row, Some(root), 0);
+//! let occ_b = tree.attach_occurrence(shared_row, Some(root), 1);
+//! assert_ne!(occ_a, occ_b);
+//!
+//! let cols = vec![ColumnDef {
+//!     id: ColId(1),
+//!     field: FieldId(0),
+//!     width: WidthPolicy::Flex { weight: 1 },
+//!     min_subpx: 80 * SUBPX_PER_PX,
+//!     max_subpx: 800 * SUBPX_PER_PX,
+//!     pin: PinZone::Center,
+//!     visible: true,
+//!     pin_priority: 0,
+//!     flags: ColumnFlags::RESIZABLE,
+//!     format_id: 0,
+//!     compare_id: 0,
+//!     editor_id: None,
+//! }];
+//! let mut engine = GridEngine::new(cols, 24 * SUBPX_PER_PX)
+//!     .unwrap()
+//!     .with_tree_expand_depth(ExpandDepth::All);
+//! let mut effects = EffectQueue::new(16);
+//! engine.prepare(&tree, &mut effects).unwrap();
+//! assert_eq!(engine.prepared().unwrap().tree_nodes().len(), 3);
+//! ```
 
 extern crate alloc;
 
@@ -69,8 +125,8 @@ pub mod prelude {
         GridViewSnapshot, HeaderId, HistoryBudget, HistoryOwner, HitHint, HitTarget, Input,
         KeyCode, Modifiers, OccurrenceId, OwnedValue, ParentMatchPolicy, PinZone, PointerButton,
         PointerId, QuerySpec, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection,
-        SortKeySpec, SortSpec, SourceId, SubPx, TableView, TreeTopologySource, TsvDialect,
-        ViewRank, Viewport, WidthPolicy, WriteOutcome,
+        SortKeySpec, SortSpec, SourceId, SubPx, TableView, TreeTopologySource, TsvDialect, TxId,
+        VersionScope, ViewRank, Viewport, WidthPolicy, WriteOutcome,
     };
 }
 
