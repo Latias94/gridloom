@@ -42,6 +42,9 @@ pub(crate) enum RowHeightOp {
     ClearOverride {
         target: MeasureTarget,
     },
+    ClearMeasurement {
+        target: MeasureTarget,
+    },
     RecordMeasurement {
         key: MeasurementKey,
         height_subpx: u32,
@@ -712,6 +715,19 @@ impl BoundDataset {
                     }
                     Ok(Some(HeightMutationStatus::PendingUnlocated))
                 }
+                RowHeightOp::ClearMeasurement { target } => {
+                    if let Some(src) = source {
+                        let src_id = src.source_id();
+                        if let Some(store) = u.pending_by_source.get_mut(&src_id) {
+                            store.clear_measurement_for_source(src_id, target);
+                        }
+                    } else {
+                        for store in u.pending_by_source.values_mut() {
+                            store.clear_measurement(target);
+                        }
+                    }
+                    Ok(Some(HeightMutationStatus::PendingUnlocated))
+                }
                 RowHeightOp::RecordMeasurement {
                     key,
                     height_subpx,
@@ -737,6 +753,11 @@ impl BoundDataset {
                     RowHeightOp::ClearOverride { target } => (
                         target,
                         b.measurements.preview_clear_override(b.source_id, target),
+                    ),
+                    RowHeightOp::ClearMeasurement { target } => (
+                        target,
+                        b.measurements
+                            .preview_clear_measurement(b.source_id, target),
                     ),
                     RowHeightOp::RecordMeasurement {
                         key,
@@ -802,6 +823,9 @@ impl BoundDataset {
                     }
                     RowHeightOp::ClearOverride { target } => {
                         b.measurements.clear_override(target);
+                    }
+                    RowHeightOp::ClearMeasurement { target } => {
+                        b.measurements.clear_measurement(target);
                     }
                     RowHeightOp::RecordMeasurement {
                         key,

@@ -97,7 +97,7 @@ fn main() -> Result<(), GridError> {
 fn print_tree(engine: &GridEngine, tree: &OwnedTreeSource) {
     for node in engine.prepared().expect("prepared tree").tree_nodes() {
         let indent = "  ".repeat(usize::from(node.depth));
-        let glyph = if !node.has_children {
+        let glyph = if !node.has_children() {
             "-"
         } else if node.expanded {
             "v"

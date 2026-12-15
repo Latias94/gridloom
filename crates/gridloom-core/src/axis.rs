@@ -888,6 +888,32 @@ impl RowMeasurementStore {
         }
     }
 
+    pub fn clear_measurement(&mut self, target: MeasureTarget) -> bool {
+        self.measured.remove(&target).is_some()
+    }
+
+    pub(crate) fn clear_measurement_for_source(
+        &mut self,
+        source: SourceId,
+        target: MeasureTarget,
+    ) -> bool {
+        if self
+            .measured
+            .get(&target)
+            .is_some_and(|slot| slot.key.source == source)
+        {
+            self.measured.remove(&target).is_some()
+        } else {
+            false
+        }
+    }
+
+    /// Zero-clone fallback height computation for transactional `clear_measurement`.
+    pub(crate) fn preview_clear_measurement(&self, source: SourceId, target: MeasureTarget) -> u32 {
+        self.override_height_for_source(source, target)
+            .unwrap_or(self.default_height_subpx)
+    }
+
     /// Zero-clone validation helper for transactional `set_override`.
     pub(crate) fn preview_set_override(height_subpx: u32) -> Result<u32, OverflowError> {
         validate_row_height(height_subpx)?;

@@ -628,6 +628,16 @@ impl TreeExpansionState {
         self.active_filter
     }
 
+    /// Removes all expansion overrides and pending toggles for `occ` across both base and filter scopes.
+    pub fn clear_override(&mut self, occ: OccurrenceId) -> bool {
+        let removed_base = self.base_overrides.remove(&occ).is_some();
+        let removed_filter = self.filter_overrides.remove(&occ).is_some();
+        let removed_pending_base = self.pending_base_toggles.remove(&occ);
+        let removed_pending_filter = self.pending_filter_toggles.remove(&occ);
+        self.visible_override_fresh.remove(&occ);
+        removed_base || removed_filter || removed_pending_base || removed_pending_filter
+    }
+
     /// Resets per-dataset overrides while restoring the configured default expand depth.
     pub fn reset_for_source_switch(&mut self, configured_default: ExpandDepth) {
         self.default_depth = configured_default;
@@ -637,6 +647,30 @@ impl TreeExpansionState {
         self.pending_base_toggles.clear();
         self.pending_filter_toggles.clear();
         self.visible_override_fresh.clear();
+    }
+}
+
+/// Structural and filter-visible child presence for a projected row or tree node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChildPresence {
+    /// Leaf row with no children.
+    #[default]
+    None,
+    /// Structurally has children, all of which are excluded by the active filter.
+    FilteredOut,
+    /// Has at least one child present in the active view (or unloaded children in a remote tree).
+    Present,
+}
+
+impl ChildPresence {
+    /// Returns `true` when the row has structural children (even if currently filtered out).
+    pub const fn has_structural(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns `true` when at least one child survives the active filter.
+    pub const fn has_kept(self) -> bool {
+        matches!(self, Self::Present)
     }
 }
 
@@ -650,9 +684,21 @@ pub struct VisibleTreeNode {
     pub structural_depth: u32,
     pub group_depth: u16,
     pub direct_match: bool,
-    pub has_children: bool,
+    pub children: ChildPresence,
     pub expanded: bool,
     pub keep: Keep,
+}
+
+impl VisibleTreeNode {
+    /// Returns `true` when the node structurally has children.
+    pub const fn has_children(&self) -> bool {
+        self.children.has_structural()
+    }
+
+    /// Returns `true` when at least one child survives the active filter.
+    pub const fn has_kept_children(&self) -> bool {
+        self.children.has_kept()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -754,6 +800,13 @@ pub fn flatten_tree(
                 has_kept_child,
                 matched.is_some(),
             );
+        let children_state = if !has_children {
+            ChildPresence::None
+        } else if matched.is_some() && !has_kept_child {
+            ChildPresence::FilteredOut
+        } else {
+            ChildPresence::Present
+        };
         visible.push(VisibleTreeNode {
             slot,
             occurrence,
@@ -763,7 +816,7 @@ pub fn flatten_tree(
             structural_depth,
             group_depth: 0,
             direct_match,
-            has_children,
+            children: children_state,
             expanded,
             keep,
         });
@@ -1094,7 +1147,7 @@ mod tests {
         assert!(!path[0].expanded);
         assert!(path[1..].iter().all(|node| node.keep == Keep::Unknown));
         assert!(path[1].expanded);
-        assert!(path[2].has_children);
+        assert!(path[2].has_children());
         assert_eq!(
             index.child_coverage(path[2].slot),
             Some(SubtreeCoverage::Unknown)

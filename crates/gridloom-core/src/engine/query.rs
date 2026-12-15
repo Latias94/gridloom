@@ -235,6 +235,14 @@ impl GridEngine {
         self.view_dirty = true;
     }
 
+    /// Removes any recorded tree expansion override or pending toggle for `occ`.
+    /// Useful when retiring deleted row identities on long-lived sources.
+    pub fn clear_tree_expansion_override(&mut self, occ: OccurrenceId) -> bool {
+        let removed = self.tree_expansion.clear_override(occ);
+        self.view_dirty |= removed;
+        removed
+    }
+
     /// Expands all nodes in the active scope without clobbering base intent while filtering.
     pub fn expand_all(&mut self) {
         self.tree_expansion.expand_all();
@@ -250,7 +258,7 @@ impl GridEngine {
             .map(|p| {
                 p.tree_nodes()
                     .iter()
-                    .filter(|n| n.has_children)
+                    .filter(|n| n.has_children())
                     .map(|n| n.occurrence)
                     .collect()
             })
@@ -327,6 +335,34 @@ impl GridEngine {
         Ok(self
             .mutate_row_height(source, op)?
             .expect("a valid override is always accepted"))
+    }
+
+    /// Clears any registered row measurement for `target` without affecting explicit overrides.
+    /// Useful when retiring deleted row identities on long-lived sources.
+    pub fn clear_row_measurement(
+        &mut self,
+        target: impl Into<MeasureTarget>,
+    ) -> Result<HeightMutationStatus, GridError> {
+        self.override_row_height(
+            None,
+            RowHeightOp::ClearMeasurement {
+                target: target.into(),
+            },
+        )
+    }
+
+    /// Clears any registered row measurement for `target` under a validated read lease.
+    pub fn clear_row_measurement_with_source(
+        &mut self,
+        source: &dyn DataSource,
+        target: impl Into<MeasureTarget>,
+    ) -> Result<HeightMutationStatus, GridError> {
+        self.override_row_height(
+            Some(source),
+            RowHeightOp::ClearMeasurement {
+                target: target.into(),
+            },
+        )
     }
 
     /// Registers the active layout key for a target prior to host row measurement.

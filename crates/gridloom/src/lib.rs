@@ -119,9 +119,9 @@ pub use sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
 pub mod prelude {
     pub use crate::sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
     pub use gridloom_core::{
-        Aggregation, AnchorMode, CellPatch, CellRange, CellValue, ColId, ColumnDef, ColumnFacets,
-        ColumnFlags, ColumnGroup, ColumnGroupChild, CustomFilterId, DataSource, DisplayKey,
-        DuplicateTargetPolicy, Effect, EffectQueue, ExpandDepth, FacetOrder, FieldId,
+        Aggregation, AnchorMode, CellPatch, CellRange, CellValue, ChildPresence, ColId, ColumnDef,
+        ColumnFacets, ColumnFlags, ColumnGroup, ColumnGroupChild, CustomFilterId, DataSource,
+        DisplayKey, DuplicateTargetPolicy, Effect, EffectQueue, ExpandDepth, FacetOrder, FieldId,
         FilterExpandPolicy, FilterExpr, FilterId, FilterOp, FrameBuffers, GridEngine, GridError,
         GridViewSnapshot, GroupId, GroupSortPolicy, GroupValue, HeaderId, HeightMutationStatus,
         HistoryBudget, HistoryOwner, HitHint, HitTarget, Input, KeyCode, LayoutDirection,

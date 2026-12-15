@@ -29,7 +29,9 @@ use crate::selection::MatchMembership;
 use crate::source::{
     CellValue, Count, DataCoverage, DataSource, GroupValue, Read, TreeTopologySource,
 };
-use crate::tree::{Keep, TreeExpansionState, TreeIndex, VisibleTreeNode, flatten_tree};
+use crate::tree::{
+    ChildPresence, Keep, TreeExpansionState, TreeIndex, VisibleTreeNode, flatten_tree,
+};
 use crate::units::VerticalBand;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -51,12 +53,22 @@ pub struct PreparedRowInfo {
     pub structural_depth: u32,
     pub group_depth: u16,
     pub direct_match: bool,
-    pub has_children: bool,
+    pub children: ChildPresence,
     pub expanded: bool,
     pub keep: Keep,
 }
 
 impl PreparedRowInfo {
+    /// Returns `true` when the row structurally has children.
+    pub const fn has_children(&self) -> bool {
+        self.children.has_structural()
+    }
+
+    /// Returns `true` when at least one child survives the active filter.
+    pub const fn has_kept_children(&self) -> bool {
+        self.children.has_kept()
+    }
+
     fn flat(rank: ViewRank, key: DisplayKey, row: Option<RowId>) -> Self {
         Self {
             rank,
@@ -66,7 +78,7 @@ impl PreparedRowInfo {
             structural_depth: 0,
             group_depth: 0,
             direct_match: row.is_some(),
-            has_children: false,
+            children: ChildPresence::None,
             expanded: false,
             keep: if row.is_some() {
                 Keep::Yes
@@ -85,7 +97,7 @@ impl PreparedRowInfo {
             structural_depth: node.structural_depth,
             group_depth: node.group_depth,
             direct_match: node.direct_match,
-            has_children: node.has_children,
+            children: node.children,
             expanded: node.expanded,
             keep: node.keep,
         }
@@ -752,7 +764,7 @@ pub(crate) fn prepare_view_candidate(
             .interner
             .evict(expansion.interner.retention(expansion.groups)?);
     }
-    let (rows, mut direct_matches, has_unknown_filter_matches) = match (topology, plan.tree) {
+    let (rows, direct_matches, has_unknown_filter_matches) = match (topology, plan.tree) {
         (Some(topology), StageExecutor::Local) => prepare_tree(source, topology, query, expansion)?,
         (Some(topology), StageExecutor::Remote) => (
             PreparedRows::RemoteTree(prepare_remote_tree(
@@ -773,8 +785,7 @@ pub(crate) fn prepare_view_candidate(
             expansion,
         )?,
     };
-    let direct_match_rows = direct_matches.as_mut().map(|matches| {
-        matches.sort_unstable();
+    let direct_match_rows = direct_matches.as_ref().map(|matches| {
         let mut rows: Vec<_> = matches.iter().map(|entry| entry.row).collect();
         rows.sort_unstable();
         rows.dedup();
@@ -853,28 +864,31 @@ fn prepare_flat(
     if local_sort && let Some(sort) = RowSort::new(source, &query.sort, row_ids.iter().copied()) {
         sort.sort_slots(&mut order, |slot| row_ids[slot as usize]);
     }
+    let direct: Vec<_> = row_ids.iter().copied().map(DirectMatch::flat).collect();
     if plan.grouping == StageExecutor::Local {
-        let matches: Vec<_> = order
+        let ordered_matches: Vec<_> = order
             .iter()
             .map(|&slot| DirectMatch::flat(row_ids[slot as usize]))
             .collect();
-        let roots = matches.iter().enumerate().map(|(slot, entry)| GroupRoot {
-            row: entry.row,
-            visible: slot..slot + 1,
-            direct: slot..slot + 1,
-        });
+        let roots = ordered_matches
+            .iter()
+            .enumerate()
+            .map(|(slot, entry)| GroupRoot {
+                row: entry.row,
+                visible: slot..slot + 1,
+                direct: slot..slot + 1,
+            });
         let groups = group_rows(
             source,
             query,
             expansion.interner,
             expansion.groups,
             roots,
-            GroupInput::Flat(&matches),
-            &matches,
+            GroupInput::Flat(&ordered_matches),
+            &ordered_matches,
         )?;
-        return Ok((PreparedRows::Grouped(groups), Some(matches), has_unknown));
+        return Ok((PreparedRows::Grouped(groups), Some(direct), has_unknown));
     }
-    let direct = row_ids.iter().copied().map(DirectMatch::flat).collect();
     let mut row_to_rank = Vec::with_capacity(order.len());
     for (rank, &slot) in order.iter().enumerate() {
         row_to_rank.push((row_ids[slot as usize], ViewRank(rank as u64)));

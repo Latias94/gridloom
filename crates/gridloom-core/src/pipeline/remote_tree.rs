@@ -6,7 +6,7 @@ use super::PreparedView;
 use crate::error::{GridError, OverflowError, TopologyError};
 use crate::id::{OccurrenceId, PageRoute, RowId, Slot, ViewRank};
 use crate::source::{Count, TreeNodeMeta, TreeTopologySource};
-use crate::tree::{Keep, TreeExpansionState, VisibleTreeNode};
+use crate::tree::{ChildPresence, Keep, TreeExpansionState, VisibleTreeNode};
 
 /// Limits both the resident index and the materialized segment list. Root depth is zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,7 +330,11 @@ pub(super) fn prepare_remote_tree(
                 depth,
                 structural_depth: u32::from(depth),
                 group_depth: 0,
-                has_children,
+                children: if has_children {
+                    ChildPresence::Present
+                } else {
+                    ChildPresence::None
+                },
                 expanded,
                 direct_match,
                 keep: Keep::Yes,

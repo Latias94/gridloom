@@ -12,7 +12,7 @@ use crate::group::{
 use crate::id::{DisplayKey, GroupId, OccurrenceId, RowId, ViewRank};
 use crate::plan::QuerySpec;
 use crate::source::{DataSource, GroupValue};
-use crate::tree::{Keep, VisibleTreeNode};
+use crate::tree::{ChildPresence, Keep, VisibleTreeNode};
 use crate::units::SortDirection;
 
 #[derive(Debug)]
@@ -167,7 +167,7 @@ impl Emitter<'_> {
                 depth,
                 structural_depth: 0,
                 group_depth: depth,
-                has_children: true,
+                children: ChildPresence::Present,
                 expanded,
                 keep: Keep::Yes,
                 direct_match: false,

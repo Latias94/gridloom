@@ -179,8 +179,8 @@ pub use source::{
 };
 pub use table_view::TableView;
 pub use tree::{
-    ExpandDepth, FilterExpandPolicy, Keep, TreeExpansionState, TreeIndex, VisibleTreeNode,
-    flatten_tree,
+    ChildPresence, ExpandDepth, FilterExpandPolicy, Keep, TreeExpansionState, TreeIndex,
+    VisibleTreeNode, flatten_tree,
 };
 pub use units::{
     BorderEdges, LayoutDirection, LocalRect, PhysicalRect, PinZone, ResizeEdge, SUBPX_PER_PX,

@@ -310,7 +310,8 @@ fn filter_expand_policy_preserve_expansion_respects_disclosure_and_persists_acro
     // Ancestor path is retained, but collapsed parent stays closed!
     assert_eq!(view.tree_nodes().len(), 1);
     assert_eq!(view.tree_nodes()[0].occurrence, OccurrenceId(1));
-    assert!(view.tree_nodes()[0].has_children);
+    assert!(view.tree_nodes()[0].has_children());
+    assert!(view.tree_nodes()[0].has_kept_children());
     assert!(!view.tree_nodes()[0].expanded);
 
     // Expanding while filtered updates base disclosure and reveals the matching child.
@@ -867,4 +868,103 @@ fn audit_regressions_edit_fence_deferred_identity_reconcile_and_policy_builder()
         };
     }
     drop(deep);
+}
+
+#[test]
+fn filtered_tree_has_kept_children_identity_retirement_and_source_order_footer_ties() {
+    use gridloom_core::{Aggregation, MeasureTarget, MeasurementKey};
+
+    // 1. Filtered parent matching directly with zero matching children has has_kept_children == false.
+    let tree = VecSource::tree(
+        1,
+        vec![
+            (1, vec![OwnedValue::Text("parent-match".into())]),
+            (2, vec![OwnedValue::Text("child-miss".into())]),
+        ],
+        vec![tree_node(1, None, 0, true), tree_node(2, Some(1), 0, false)],
+    );
+    let mut effects = EffectQueue::new(16);
+    let mut engine = GridEngine::new(
+        vec![fixed_col(1, 0, 100, PinZone::Center)],
+        24 * SUBPX_PER_PX,
+    )
+    .unwrap()
+    .with_filter_expand_policy(FilterExpandPolicy::PreserveExpansion);
+    engine.set_expanded(OccurrenceId(1), true);
+    engine.set_filter(Some((
+        FilterId(1),
+        FilterExpr::Predicate {
+            field: FieldId(0),
+            op: FilterOp::Contains("parent".into()),
+        },
+    )));
+    let view = engine.prepare(&tree, &mut effects).unwrap();
+    assert_eq!(view.tree_nodes().len(), 1);
+    assert!(view.tree_nodes()[0].has_children());
+    assert!(!view.tree_nodes()[0].has_kept_children());
+
+    // 2. Identity retirement clears tree expansion overrides and frees measurement slots cleanly.
+    assert!(engine.clear_tree_expansion_override(OccurrenceId(1)));
+    assert!(!engine.clear_tree_expansion_override(OccurrenceId(1)));
+    engine.set_filter(None);
+    let view = engine.prepare(&tree, &mut effects).unwrap();
+    assert!(!view.tree_nodes()[0].expanded);
+
+    let key = MeasurementKey {
+        source: SourceId(1),
+        target: MeasureTarget::Data(OccurrenceId(1)),
+        content_rev: 1,
+        width_sig: 1,
+        indent_level: 0,
+        font_rev: 0,
+        wrap_mode: 0,
+        scale_rev: 0,
+        request_gen: 1,
+    };
+    engine.set_max_measured_entries(Some(1));
+    assert!(engine.register_measurement_key(key));
+    assert!(
+        engine
+            .record_row_measurement_with_source(&tree, key, 48 * SUBPX_PER_PX, true)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(engine.row_axis().height_at(0), Some(48 * SUBPX_PER_PX));
+    engine
+        .clear_row_measurement_with_source(&tree, OccurrenceId(1))
+        .unwrap();
+    assert_eq!(engine.row_axis().height_at(0), Some(24 * SUBPX_PER_PX));
+    // Slot was freed, so registering a different target succeeds under cap = 1!
+    let key2 = MeasurementKey {
+        target: MeasureTarget::Data(OccurrenceId(2)),
+        ..key
+    };
+    assert!(engine.register_measurement_key(key2));
+
+    // 3. Materialized footer_aggregates preserves source order for equal numeric values
+    // (row 20 with UInt(1) precedes row 10 with Int(1) in source order!).
+    let tie_source = VecSource::flat(
+        2,
+        vec![
+            (20, vec![OwnedValue::UInt(1)]),
+            (10, vec![OwnedValue::Int(1)]),
+        ],
+    );
+    let mut flat = GridEngine::new(
+        vec![fixed_col(1, 0, 100, PinZone::Center)],
+        24 * SUBPX_PER_PX,
+    )
+    .unwrap();
+    flat.set_filter(Some((
+        FilterId(1),
+        FilterExpr::Predicate {
+            field: FieldId(0),
+            op: FilterOp::NotNull,
+        },
+    )));
+    flat.prepare(&tie_source, &mut effects).unwrap();
+    let agg = flat
+        .footer_aggregates(&tie_source, &[(FieldId(0), Aggregation::Min)])
+        .unwrap();
+    assert_eq!(agg, vec![OwnedValue::UInt(1)]);
 }
