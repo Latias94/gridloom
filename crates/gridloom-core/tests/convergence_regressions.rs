@@ -373,6 +373,7 @@ fn convergence_preview_layout_isolation_and_pin_demotion() {
     assert_eq!(
         eng2.export_range_tsv(
             &src_a,
+            snap.token,
             CellRange::from_corners(0, 0, 0, 0),
             TsvDialect::Quoted,
             &mut sink,
@@ -382,10 +383,11 @@ fn convergence_preview_layout_isolation_and_pin_demotion() {
     assert_eq!(
         eng2.plan_paste_patches(
             &src_a,
-            ViewRank(0),
-            0,
+            snap.token,
+            (ViewRank(0), 0),
             &[vec!["x".into()]],
             DuplicateTargetPolicy::RejectConflict,
+            gridloom_core::SyntheticRowPastePolicy::Reject,
         ),
         Err(GridError::InvalidInput)
     );
@@ -397,6 +399,7 @@ fn convergence_preview_layout_isolation_and_pin_demotion() {
     assert_eq!(order_ids(&eng2), vec![ColId(1), ColId(2), ColId(3)]);
     eng2.export_range_tsv(
         &src_a,
+        eng2.current_token(),
         CellRange::from_corners(0, 0, 0, 0),
         TsvDialect::Quoted,
         &mut sink,
@@ -451,10 +454,11 @@ fn convergence_occ_version_scope_source_ownership_and_linear_rebase() {
     let patches_a = eng
         .plan_paste_patches(
             &src_a,
-            ViewRank(0),
-            0,
+            eng.current_token(),
+            (ViewRank(0), 0),
             &[vec!["10".into(), "bb".into()]],
             DuplicateTargetPolicy::RejectConflict,
+            gridloom_core::SyntheticRowPastePolicy::Reject,
         )
         .unwrap();
     assert_eq!(patches_a.len(), 2);
@@ -582,6 +586,7 @@ fn convergence_occ_version_scope_source_ownership_and_linear_rebase() {
         center_x1_subpx: px(800),
         can_write_history: true,
         hit: HitHint::Empty,
+        ..ReduceContext::default()
     };
     let p1 = patch(1, 0, 1, 2, 1);
     let p2 = patch(2, 0, 1, 2, 1);
@@ -755,6 +760,7 @@ fn convergence_dataset_anchoring_tree_expand_and_gesture_focus() {
 
     // P2-9a: Coalesced resize PointerDown -> PointerUp at +30px commits initial+30px.
     let handle_hit = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token,
         col_id: ColId(2),
         pin: PinZone::Center,
@@ -833,13 +839,14 @@ fn convergence_dataset_anchoring_tree_expand_and_gesture_focus() {
     );
 
     // P2-10: Auto-scroll tick stops after viewport widens so last_x_subpx leaves right hot zone.
-    let cell0_hit = HitHint::BodyCell {
+    let cell0_hit = HitHint::Cell {
+        band: gridloom_core::VerticalBand::Body,
         token,
         rank: ViewRank(0),
         key: DisplayKey::Data(OccurrenceId::from_flat_row(RowId(1))),
-        row: RowId(1),
-        version: RecordVersion(1),
-        display_col: 0,
+        row: Some(RowId(1)),
+        version: Some(RecordVersion(1)),
+        visual_col: 0,
         col_id: ColId(1),
         field: FieldId(0),
         editable: true,
@@ -908,13 +915,14 @@ fn convergence_dataset_anchoring_tree_expand_and_gesture_focus() {
     let req2 = ui_eng.frame_requirements().unwrap();
     let mut bufs2 = FrameBuffers::with_requirements(req2);
     let fresh_token = ui_eng.project_into(&mut bufs2).unwrap().token;
-    let click_hit = HitHint::BodyCell {
+    let click_hit = HitHint::Cell {
+        band: gridloom_core::VerticalBand::Body,
         token: fresh_token,
         rank: ViewRank(0),
         key: DisplayKey::Data(OccurrenceId::from_flat_row(RowId(1))),
-        row: RowId(1),
-        version: RecordVersion(1),
-        display_col: 0,
+        row: Some(RowId(1)),
+        version: Some(RecordVersion(1)),
+        visual_col: 0,
         col_id: ColId(1),
         field: FieldId(0),
         editable: true,
@@ -963,8 +971,8 @@ fn convergence_dataset_anchoring_tree_expand_and_gesture_focus() {
     let after_arrow = ui_eng.focus_hit_hint(&src_tall).unwrap();
     assert!(matches!(
         after_arrow,
-        HitHint::BodyCell {
-            display_col: 1,
+        HitHint::Cell {
+            visual_col: 1,
             col_id: ColId(2),
             ..
         }
@@ -993,16 +1001,17 @@ fn convergence_dataset_anchoring_tree_expand_and_gesture_focus() {
 
     // P2-12: Stale-token PointerDown is rejected as a no-op without clearing existing focus.
     let focused_before = ui_eng.interaction().selection.focus;
-    let stale_hit = HitHint::BodyCell {
+    let stale_hit = HitHint::Cell {
+        band: gridloom_core::VerticalBand::Body,
         token: FrameToken {
             frame_id: fresh_token.frame_id.wrapping_add(999),
             ..fresh_token
         },
         rank: ViewRank(5),
         key: DisplayKey::Data(OccurrenceId::from_flat_row(RowId(6))),
-        row: RowId(6),
-        version: RecordVersion(1),
-        display_col: 0,
+        row: Some(RowId(6)),
+        version: Some(RecordVersion(1)),
+        visual_col: 0,
         col_id: ColId(1),
         field: FieldId(0),
         editable: true,

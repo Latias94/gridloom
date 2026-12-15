@@ -247,6 +247,7 @@ impl GroupSpanIndex {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StickyLayer {
     pub id: GroupId,
+    pub rank: ViewRank,
     pub depth: u16,
     pub offset_start_subpx: i64,
     pub offset_end_subpx: i64,
@@ -319,6 +320,7 @@ pub fn sticky_stack_at(
         enclosing = span.start_rank..span.end_rank;
         stack.layers[stack.len] = StickyLayer {
             id: span.id,
+            rank: span.start_rank,
             depth: span.depth,
             offset_start_subpx: (i128::from(offset_end) - i128::from(height)) as i64,
             offset_end_subpx: i64::try_from(offset_end).unwrap_or(i64::MAX),

@@ -122,8 +122,8 @@ pub use axis::{
     RowAxis, RowMeasurementStore, ScrollAnchorState, reconcile_scroll_anchor,
 };
 pub use clipboard::{
-    BoundedStringSink, ClipboardSink, ParseLimits, TsvDialect, encode_csv_row, encode_tsv_row,
-    parse_csv, parse_csv_bounded, parse_tsv, parse_tsv_bounded,
+    BoundedStringSink, ClipboardSink, ParseLimits, SyntheticRowPastePolicy, TsvDialect,
+    encode_csv_row, encode_tsv_row, parse_csv, parse_csv_bounded, parse_tsv, parse_tsv_bounded,
 };
 pub use column::{
     ColumnDef, ColumnFlags, ColumnGroup, ColumnGroupChild, CompiledHeaders, HeaderKind, HeaderSpan,
@@ -141,8 +141,8 @@ pub use error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError
 pub use geometry::{
     ColBand, FrameBuffers, FrameRequirements, GridViewSnapshot, HeaderFragment, HitTarget,
     ProjectionInput, ResizeHandleRect, ResolvedHit, RowBand, RowIdentityMode, SelectionFragment,
-    StickyGroupFragment, Viewport, compute_frame_requirements, hit_test, project_into,
-    project_into_with_view_and_selections, resolve_hit,
+    StickyGroupFragment, VerticalLayout, Viewport, compute_frame_requirements, hit_test,
+    project_into, project_into_with_view_and_selections, resolve_hit,
 };
 pub use group::{
     DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner, GroupNode, GroupSortPolicy,
@@ -159,8 +159,8 @@ pub use interaction::{
     KeyCode, Modifiers, PointerButton, ReduceContext, WheelUnit,
 };
 pub use pipeline::{
-    DirectMatch, PreparedRowInfo, PreparedView, RemoteTreeBudgets, RemoteTreeSegment, ViewEpochs,
-    prepare_view, prepare_view_with_budgets,
+    DirectMatch, PinnedRowSpec, PreparedRowInfo, PreparedView, RemoteTreeBudgets,
+    RemoteTreeSegment, ViewEpochs, prepare_view, prepare_view_with_budgets,
 };
 pub use plan::{
     ExecutionPlan, FilterExpr, FilterOp, MissingOrder, NullOrder, PageKey, PageRequestTracker,

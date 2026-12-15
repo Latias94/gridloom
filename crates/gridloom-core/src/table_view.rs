@@ -10,7 +10,7 @@ use crate::column::{ColumnDef, ColumnGroup, CompiledHeaders, SolvedColumns};
 use crate::error::{GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
-    Viewport, compute_frame_requirements, hit_test as raw_hit_test,
+    VerticalLayout, Viewport, compute_frame_requirements, hit_test as raw_hit_test,
     project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
 };
 use crate::group::{
@@ -93,8 +93,7 @@ impl TableView {
             || viewport.height_subpx != self.viewport.height_subpx
             || viewport.scale != self.viewport.scale
             || viewport.header_row_height_subpx != self.viewport.header_row_height_subpx
-            || viewport.pinned_top_height_subpx != self.viewport.pinned_top_height_subpx
-            || viewport.pinned_bottom_height_subpx != self.viewport.pinned_bottom_height_subpx;
+            || viewport.direction != self.viewport.direction;
         if width_changed {
             let _ = self
                 .layout
@@ -227,7 +226,16 @@ impl TableView {
             columns: self.layout.solved_columns(),
             headers: (headers.depth > 0).then_some(headers),
             viewport: self.viewport,
+            vertical_layout: VerticalLayout::new(
+                self.viewport.height_subpx,
+                u64::from(headers.depth) * u64::from(self.viewport.header_row_height_subpx),
+                0,
+                0,
+            ),
+            pinned_top_axis: None,
+            pinned_bottom_axis: None,
             pinned_resident_ranks: &[],
+            interaction_residents: &[],
             group_spans: self.prepared().and_then(PreparedView::group_spans),
             resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
         }
@@ -260,12 +268,7 @@ impl TableView {
         hit: HitTarget,
     ) -> Result<Option<ResolvedHit>, PlanError> {
         let current = self.current_token();
-        if let HitTarget::BodyCell { token, .. } = hit
-            && token != current
-        {
-            return Err(PlanError::StaleFrameToken);
-        }
-        validate_hit_against_prepared(self.prepared.as_ref(), &hit)?;
+        validate_hit_against_prepared(self.prepared.as_ref(), hit, current, source)?;
         raw_resolve_hit(source, hit, current)
     }
 }
@@ -433,6 +436,7 @@ mod tests {
         assert!(matches!(
             engine.export_range_tsv(
                 &src_b,
+                engine.current_token(),
                 CellRange::from_corners(0, 0, 1, 1),
                 TsvDialect::Quoted,
                 &mut bad_sink,
@@ -446,10 +450,11 @@ mod tests {
         assert!(matches!(
             engine.plan_paste_patches(
                 &stale_a,
-                ViewRank(0),
-                0,
+                engine.current_token(),
+                (ViewRank(0), 0),
                 &parsed,
                 DuplicateTargetPolicy::RejectConflict,
+                crate::SyntheticRowPastePolicy::Reject,
             ),
             Err(GridError::Plan(PlanError::StaleFrameToken))
         ));
@@ -458,6 +463,7 @@ mod tests {
         engine
             .export_range_tsv(
                 &src_a,
+                engine.current_token(),
                 CellRange::from_corners(0, 0, 1, 1),
                 TsvDialect::Quoted,
                 &mut sink,
@@ -468,10 +474,11 @@ mod tests {
         let patches = engine
             .plan_paste_patches(
                 &src_a,
-                ViewRank(0),
-                0,
+                engine.current_token(),
+                (ViewRank(0), 0),
                 &parsed,
                 DuplicateTargetPolicy::RejectConflict,
+                crate::SyntheticRowPastePolicy::Reject,
             )
             .unwrap();
         assert_eq!(patches.len(), 1);

@@ -4,7 +4,7 @@ use crate::error::CapacityError;
 use crate::id::{ColId, PointerId, SourceId};
 use crate::protocol::{CursorHint, DirtyFlags, Effect, EffectQueue, HitHint, ReduceContext};
 use crate::selection::SelectionModel;
-use crate::units::SUBPX_PER_PX;
+use crate::units::{LayoutDirection, ResizeEdge, SUBPX_PER_PX};
 
 const MAX_STAGED_EFFECTS: usize = 8;
 
@@ -57,7 +57,8 @@ impl ReduceStep<'_> {
         let view_epoch = self.ctx.token.view_epoch;
         let col_epoch = self.ctx.col_order_epoch;
         let rows_changed = selection.ranges.view_epoch != view_epoch;
-        let cols_changed = selection.ranges.col_order_epoch != col_epoch;
+        let cols_changed = selection.ranges.col_order_epoch != col_epoch
+            || selection.ranges.direction != self.ctx.direction;
         if (rows_changed && !selection.visual_rows.is_empty())
             || (cols_changed && !selection.visual_cols.is_empty())
             || ((rows_changed || cols_changed)
@@ -69,7 +70,7 @@ impl ReduceStep<'_> {
             staged.push(Effect::NeedsRedraw);
         }
         self.effects.try_push_slice(staged.as_slice())?;
-        selection.on_view_or_columns_changed(view_epoch, col_epoch);
+        selection.on_view_or_columns_changed(view_epoch, col_epoch, self.ctx.direction);
         Ok(dirty)
     }
 }
@@ -90,6 +91,7 @@ pub enum GestureFsm {
         gesture_id: u64,
         pointer: PointerId,
         col: ColId,
+        edge: ResizeEdge,
         layout_epoch: u64,
         start_x_subpx: i64,
         initial_width_subpx: u32,
@@ -101,6 +103,7 @@ pub enum GestureFsm {
         pointer: PointerId,
         view_epoch: u64,
         col_order_epoch: u64,
+        direction: LayoutDirection,
         last_x_subpx: i64,
         auto_scroll_x_per_sec: i64,
     },
@@ -152,16 +155,17 @@ impl GestureFsm {
     pub(crate) fn can_extend_selection(
         selection: &SelectionModel,
         source: SourceId,
-        view_epoch: u64,
-        col_order_epoch: u64,
+        order: (u64, u64, LayoutDirection),
         ctx: &ReduceContext,
     ) -> bool {
         source == ctx.token.source
             && selection.ranges.anchor.is_some()
-            && selection.ranges.view_epoch == view_epoch
-            && view_epoch == ctx.token.view_epoch
-            && selection.ranges.col_order_epoch == col_order_epoch
-            && col_order_epoch == ctx.col_order_epoch
+            && (
+                selection.ranges.view_epoch,
+                selection.ranges.col_order_epoch,
+                selection.ranges.direction,
+            ) == order
+            && order == ctx.visual_order()
     }
 
     /// Cancels this active gesture atomically (clearing box-selection anchor when applicable).
@@ -197,6 +201,7 @@ impl GestureFsm {
             Self::ResizingCol {
                 gesture_id,
                 col,
+                edge,
                 layout_epoch,
                 start_x_subpx,
                 initial_width_subpx,
@@ -206,7 +211,7 @@ impl GestureFsm {
                 if layout_epoch != ctx.token.layout_epoch {
                     return self.cancel_gesture(selection, step);
                 }
-                let width = resized_width_subpx(initial_width_subpx, start_x_subpx, x_subpx);
+                let width = resized_width_subpx(initial_width_subpx, edge, start_x_subpx, x_subpx);
                 if width == current_width_subpx {
                     return Ok(DirtyFlags::NONE);
                 }
@@ -235,6 +240,7 @@ impl GestureFsm {
                 source,
                 view_epoch,
                 col_order_epoch,
+                direction,
                 auto_scroll_x_per_sec,
                 ..
             } => {
@@ -245,8 +251,7 @@ impl GestureFsm {
                     || !Self::can_extend_selection(
                         selection,
                         source,
-                        view_epoch,
-                        col_order_epoch,
+                        (view_epoch, col_order_epoch, direction),
                         ctx,
                     )
                 {
@@ -277,9 +282,7 @@ impl GestureFsm {
                     *auto_scroll_x_per_sec = speed;
                 }
                 if let Some((row, col)) = position {
-                    selection
-                        .ranges
-                        .extend(view_epoch, col_order_epoch, row, col);
+                    selection.ranges.extend(ctx.visual_order(), row, col);
                 }
                 Ok(dirty)
             }
@@ -304,6 +307,7 @@ impl GestureFsm {
             Self::ResizingCol {
                 gesture_id,
                 col,
+                edge,
                 layout_epoch,
                 start_x_subpx,
                 initial_width_subpx,
@@ -313,7 +317,8 @@ impl GestureFsm {
                 if layout_epoch != ctx.token.layout_epoch {
                     return self.cancel_gesture(selection, step);
                 }
-                let final_width = resized_width_subpx(initial_width_subpx, start_x_subpx, x_subpx);
+                let final_width =
+                    resized_width_subpx(initial_width_subpx, edge, start_x_subpx, x_subpx);
                 if final_width != initial_width_subpx {
                     staged.push(Effect::ColumnResizeCommit {
                         gesture_id,
@@ -352,6 +357,7 @@ impl GestureFsm {
                 source,
                 view_epoch,
                 col_order_epoch,
+                direction,
                 ..
             } => {
                 if !source_allowed || source != ctx.token.source {
@@ -361,8 +367,7 @@ impl GestureFsm {
                     || !Self::can_extend_selection(
                         selection,
                         source,
-                        view_epoch,
-                        col_order_epoch,
+                        (view_epoch, col_order_epoch, direction),
                         ctx,
                     )
                 {
@@ -376,9 +381,7 @@ impl GestureFsm {
         let dirty = step.commit(selection, dirty, staged)?;
         *self = Self::Idle;
         if let Some((row, col)) = endpoint {
-            selection
-                .ranges
-                .extend(ctx.token.view_epoch, ctx.col_order_epoch, row, col);
+            selection.ranges.extend(ctx.visual_order(), row, col);
         }
         Ok(dirty)
     }
@@ -397,6 +400,7 @@ impl GestureFsm {
             source,
             view_epoch,
             col_order_epoch,
+            direction,
             last_x_subpx,
             auto_scroll_x_per_sec,
             ..
@@ -408,7 +412,12 @@ impl GestureFsm {
             return Ok(DirtyFlags::NONE);
         }
         if preview_order_diverged
-            || !Self::can_extend_selection(selection, source, view_epoch, col_order_epoch, step.ctx)
+            || !Self::can_extend_selection(
+                selection,
+                source,
+                (view_epoch, col_order_epoch, direction),
+                step.ctx,
+            )
         {
             return self.cancel_gesture(selection, step);
         }
@@ -457,17 +466,25 @@ impl GestureFsm {
             *auto_scroll_x_per_sec = speed;
         }
         if let Some((row, col)) = position {
-            selection
-                .ranges
-                .extend(view_epoch, col_order_epoch, row, col);
+            selection.ranges.extend(step.ctx.visual_order(), row, col);
         }
         Ok(dirty)
     }
 }
 
-fn resized_width_subpx(initial_width_subpx: u32, start_x_subpx: i64, x_subpx: i64) -> u32 {
-    (i128::from(initial_width_subpx) + i128::from(x_subpx) - i128::from(start_x_subpx))
-        .clamp(1, i128::from(u32::MAX)) as u32
+fn resized_width_subpx(
+    initial_width_subpx: u32,
+    edge: ResizeEdge,
+    start_x_subpx: i64,
+    x_subpx: i64,
+) -> u32 {
+    let delta = i128::from(x_subpx) - i128::from(start_x_subpx);
+    let delta = if edge == ResizeEdge::Left {
+        -delta
+    } else {
+        delta
+    };
+    (i128::from(initial_width_subpx) + delta).clamp(1, i128::from(u32::MAX)) as u32
 }
 
 pub(crate) fn hot_zone_width(ctx: &ReduceContext) -> i64 {
@@ -479,7 +496,13 @@ pub(crate) fn auto_scroll_speed(x_subpx: i64, ctx: &ReduceContext) -> i64 {
     let width = hot_zone_width(ctx);
     let left = ctx.center_x0_subpx;
     let right = ctx.center_x1_subpx;
-    let speed = 256 * i64::from(SUBPX_PER_PX);
+    let speed = 256
+        * i64::from(SUBPX_PER_PX)
+        * if ctx.direction == LayoutDirection::Rtl {
+            -1
+        } else {
+            1
+        };
     if (left..left.saturating_add(width)).contains(&x_subpx) {
         -speed
     } else if (right.saturating_sub(width)..right).contains(&x_subpx) {

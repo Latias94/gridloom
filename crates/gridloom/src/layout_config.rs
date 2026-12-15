@@ -1,7 +1,9 @@
 //! Optional `serde`-serializable layout configuration snapshots.
 //!
 //! Preserves committed manual width overrides (`Option<u32>`, never freezing responsive
-//! `Flex` / `Auto` policies) and full [`SortKeySpec`] collation/null/missing policies.
+//! `Flex` / `Auto` policies), center-pane direction, grouping, and full [`SortKeySpec`]
+//! policies including the host comparator ID. Restoring a comparator ID does not register
+//! the comparator; the source must support it when the restored query is prepared.
 //!
 //! # Example
 //!
@@ -39,12 +41,38 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use gridloom_core::{
-    ColId, FieldId, GridEngine, GridError, GroupSortPolicy, MAX_GROUP_DEPTH, MissingOrder,
-    NullOrder, PinZone, SortDirection, SortKeySpec, SortSpec, TextCollation,
+    ColId, FieldId, GridEngine, GridError, GroupSortPolicy, LayoutDirection, MAX_GROUP_DEPTH,
+    MissingOrder, NullOrder, PinZone, SortDirection, SortKeySpec, SortSpec, TextCollation,
 };
 
 /// Current layout snapshot schema version.
-pub const LAYOUT_SNAPSHOT_VERSION: u32 = 4;
+pub const LAYOUT_SNAPSHOT_VERSION: u32 = 5;
+
+/// Serializable physical direction of the center pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerializedLayoutDirection {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
+impl From<LayoutDirection> for SerializedLayoutDirection {
+    fn from(direction: LayoutDirection) -> Self {
+        match direction {
+            LayoutDirection::Ltr => Self::Ltr,
+            LayoutDirection::Rtl => Self::Rtl,
+        }
+    }
+}
+
+impl From<SerializedLayoutDirection> for LayoutDirection {
+    fn from(direction: SerializedLayoutDirection) -> Self {
+        match direction {
+            SerializedLayoutDirection::Ltr => Self::Ltr,
+            SerializedLayoutDirection::Rtl => Self::Rtl,
+        }
+    }
+}
 
 /// Serializable horizontal pin zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,13 +268,14 @@ impl From<SerializedGroupSortPolicy> for GroupSortPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutSnapshot {
     pub version: u32,
+    pub direction: SerializedLayoutDirection,
     pub columns: Vec<ColumnLayoutEntry>,
     pub sort: Vec<SortLayoutEntry>,
     pub group_by: Vec<u32>,
     pub group_sort: SerializedGroupSortPolicy,
 }
 
-/// Captures column order, visibility, pin zones, explicit manual width overrides, and full sort policies.
+/// Captures column layout, direction, grouping, and full sort policies.
 pub fn capture_layout(engine: &GridEngine) -> LayoutSnapshot {
     let columns = engine
         .columns()
@@ -274,6 +303,7 @@ pub fn capture_layout(engine: &GridEngine) -> LayoutSnapshot {
         .collect();
     LayoutSnapshot {
         version: LAYOUT_SNAPSHOT_VERSION,
+        direction: engine.viewport().direction.into(),
         columns,
         sort,
         group_by: engine
@@ -338,5 +368,6 @@ pub fn apply_layout(engine: &mut GridEngine, snapshot: &LayoutSnapshot) -> Resul
     engine.set_sort(SortSpec { keys });
     engine.set_group_by(snapshot.group_by.iter().copied().map(FieldId).collect())?;
     engine.set_group_sort_policy(snapshot.group_sort.into());
+    engine.set_direction(snapshot.direction.into());
     Ok(())
 }

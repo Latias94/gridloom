@@ -655,11 +655,15 @@ fn table_view_and_standalone_share_the_grouped_candidate_order() {
 
 fn sticky_engine() -> GridEngine {
     let mut engine = engine(20);
+    let summary = gridloom_core::SummaryId(1);
+    engine.set_pinned_top_rows(vec![gridloom_core::PinnedRowSpec::Summary(summary)]);
+    engine
+        .set_row_height_override(MeasureTarget::Summary(summary), 21)
+        .unwrap();
     engine
         .set_viewport(Viewport {
             width_subpx: 300,
             height_subpx: 92,
-            pinned_top_height_subpx: 21,
             scale: ScaleQ16::try_from_f32(1.25).unwrap(),
             max_sticky_depth: 2,
             ..Viewport::default()
@@ -722,7 +726,7 @@ fn anchor_restores_outgoing_phase_after_group_measurement() {
     let mut effects = EffectQueue::new(4);
     engine.set_group_by(vec![GROUP, SUBGROUP]).unwrap();
     engine.prepare(&source, &mut effects).unwrap();
-    let group = group_at(&engine, 0);
+    let group = group_at(&engine, 1);
     engine.scroll_to(SubPx::ZERO, SubPx(75), AnchorMode::Anchor);
     let key = MeasurementKey {
         source: source.source,
@@ -796,7 +800,7 @@ fn anchor_uses_a_surviving_previous_neighbor_and_clamps_occluded_body() {
     assert_eq!(stack.sticky_inset_subpx, 10);
     engine.prepare(&source, &mut effects).unwrap();
     assert_eq!(engine.viewport().scroll_y, SubPx(10));
-    let first = group_at(&engine, 0);
+    let first = group_at(&engine, 1);
     let second_rank = engine
         .prepared()
         .unwrap()
@@ -804,7 +808,7 @@ fn anchor_uses_a_surviving_previous_neighbor_and_clamps_occluded_body() {
         .unwrap()
         .spans_by_depth()[0][1]
         .start_rank;
-    let second = group_at(&engine, second_rank.0);
+    let second = group_at(&engine, second_rank.0 + 1);
     engine.scroll_to(SubPx::ZERO, SubPx(u64::MAX), AnchorMode::FollowTail);
     assert!(engine.set_group_expanded(first, false));
     assert!(engine.set_group_expanded(second, false));

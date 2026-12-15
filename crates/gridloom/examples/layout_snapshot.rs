@@ -1,7 +1,7 @@
 //! Versioned `serde` layout snapshot capture and lossless restoration (`--features serde`).
 
 use gridloom::prelude::*;
-use gridloom::{LayoutSnapshot, apply_layout, capture_layout};
+use gridloom::{LayoutSnapshot, TextCollation, apply_layout, capture_layout};
 
 fn main() -> Result<(), GridError> {
     let columns = vec![
@@ -60,7 +60,17 @@ fn main() -> Result<(), GridError> {
     // Customize column widths, visibility, and sort order; leave ColId(2) Flex policy untouched.
     engine.set_column_width(ColId(1), 180 * SUBPX_PER_PX)?;
     engine.set_column_visible(ColId(3), false)?;
-    engine.toggle_sort(ColId(2), false);
+    engine.set_sort(SortSpec {
+        keys: vec![SortKeySpec {
+            field: FieldId(1),
+            collation: TextCollation::UnicodeLowercaseInsensitive,
+            compare_id: 17,
+            ..SortKeySpec::default()
+        }],
+    });
+    engine.set_direction(LayoutDirection::Rtl);
+    engine.set_group_by(vec![FieldId(0), FieldId(2)])?;
+    engine.set_group_sort_policy(GroupSortPolicy::ByGroupValue(SortDirection::Descending));
 
     let snapshot = capture_layout(&engine);
     let json = serde_json::to_string_pretty(&snapshot).expect("serialize layout snapshot");
@@ -71,6 +81,9 @@ fn main() -> Result<(), GridError> {
     engine.set_column_width(ColId(2), 200 * SUBPX_PER_PX)?;
     engine.set_column_visible(ColId(3), true)?;
     engine.set_sort(SortSpec::default());
+    engine.set_direction(LayoutDirection::Ltr);
+    engine.set_group_by(Vec::new())?;
+    engine.set_group_sort_policy(GroupSortPolicy::ByFirstMember);
 
     let parsed: LayoutSnapshot = serde_json::from_str(&json).expect("deserialize layout snapshot");
     apply_layout(&mut engine, &parsed)?;
@@ -81,7 +94,7 @@ fn main() -> Result<(), GridError> {
         None,
         "responsive Flex policy must stay unpinned after restore"
     );
-    assert_eq!(engine.query().sort.keys.len(), 1);
-    println!("Restored layout cleanly with Flex policy and sort keys intact.");
+    assert_eq!(capture_layout(&engine), snapshot);
+    println!("Restored responsive width, RTL direction, grouping, and the custom sort key.");
     Ok(())
 }

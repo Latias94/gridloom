@@ -3,12 +3,12 @@ use alloc::vec::Vec;
 
 use super::GridEngine;
 use crate::clipboard::{
-    ClipboardSink, TsvDialect, encode_csv_row, encode_tsv_row, export_view_range,
-    plan_view_paste_patches,
+    ClipboardSink, PasteView, SyntheticRowPastePolicy, TsvDialect, encode_csv_row, encode_tsv_row,
+    export_view_range, plan_view_paste_patches,
 };
 use crate::edit::{CellPatch, DuplicateTargetPolicy};
-use crate::error::GridError;
-use crate::id::{TxId, ViewRank};
+use crate::error::{GridError, PlanError};
+use crate::id::{FrameToken, TxId, ViewRank};
 use crate::interaction::EffectQueue;
 use crate::selection::CellRange;
 use crate::source::DataSource;
@@ -18,10 +18,14 @@ impl GridEngine {
     pub fn export_range_tsv(
         &self,
         source: &dyn DataSource,
+        origin: FrameToken,
         range: CellRange,
         dialect: TsvDialect,
         sink: &mut dyn ClipboardSink,
     ) -> Result<(), GridError> {
+        if origin != self.current_token() {
+            return Err(PlanError::StaleFrameToken.into());
+        }
         let Some(prepared) = self.dataset.prepared() else {
             return Ok(());
         };
@@ -32,6 +36,7 @@ impl GridEngine {
         export_view_range(
             prepared,
             self.layout.solved_columns(),
+            self.viewport.direction,
             source,
             range,
             sink,
@@ -49,10 +54,14 @@ impl GridEngine {
     pub fn export_range_csv(
         &self,
         source: &dyn DataSource,
+        origin: FrameToken,
         range: CellRange,
         crlf: bool,
         sink: &mut dyn ClipboardSink,
     ) -> Result<(), GridError> {
+        if origin != self.current_token() {
+            return Err(PlanError::StaleFrameToken.into());
+        }
         let Some(prepared) = self.dataset.prepared() else {
             return Ok(());
         };
@@ -63,6 +72,7 @@ impl GridEngine {
         export_view_range(
             prepared,
             self.layout.solved_columns(),
+            self.viewport.direction,
             source,
             range,
             sink,
@@ -71,30 +81,40 @@ impl GridEngine {
     }
 
     /// Plans deduplicated, anti-ABA OCC [`CellPatch`]es for pasting parsed clipboard cells
-    /// starting at `(anchor_rank, anchor_display_col)`.
+    /// starting at `(anchor_rank, anchor_visual_col)` from the originating frame.
     pub fn plan_paste_patches(
         &self,
         source: &dyn DataSource,
-        anchor_rank: ViewRank,
-        anchor_display_col: u32,
+        origin: FrameToken,
+        anchor: (ViewRank, u32),
         grid_cells: &[Vec<Box<str>>],
         policy: DuplicateTargetPolicy,
+        synthetic: SyntheticRowPastePolicy,
     ) -> Result<Vec<CellPatch>, GridError> {
+        let token = self.current_token();
+        if origin != token || self.view_dirty {
+            return Err(PlanError::StaleFrameToken.into());
+        }
         let Some(prepared) = self.dataset.prepared() else {
             return Ok(Vec::new());
         };
-        prepared.validate_lease(source)?;
         if self.layout.preview_order_diverged() {
             return Err(GridError::InvalidInput);
         }
         plan_view_paste_patches(
-            prepared,
-            self.layout.solved_columns(),
-            self.layout.columns(),
+            PasteView {
+                prepared,
+                solved: self.layout.solved_columns(),
+                columns: self.layout.columns(),
+                direction: self.viewport.direction,
+                token,
+            },
+            origin,
             source,
-            (anchor_rank, anchor_display_col),
+            anchor,
             grid_cells,
             policy,
+            synthetic,
         )
     }
 

@@ -1,6 +1,6 @@
 use crate::axis::{AnchorMode, RowAxis};
 use crate::group::{StickyPushOff, StickyStack, sticky_stack_at};
-use crate::id::{DisplayKey, GroupId, RowId, ViewRank};
+use crate::id::{DisplayKey, GroupId, ViewRank};
 use crate::pipeline::PreparedView;
 use crate::source::DataSource;
 use crate::units::SubPx;
@@ -58,7 +58,7 @@ impl AnchorViewport {
         } else {
             SubPx(point)
         })?;
-        let rank = ViewRank(rank);
+        let rank = view.body_to_visual(ViewRank(rank))?;
         let key = view
             .row_info(rank, source)
             .map(|info| info.key)
@@ -97,6 +97,7 @@ impl AnchorViewport {
             AnchorMode::ThumbDrag | AnchorMode::ExplicitJump => current,
             AnchorMode::Anchor => anchor
                 .and_then(|(rank, anchor)| {
+                    let rank = view.visual_to_body(rank)?;
                     let intra = anchor
                         .intra_offset_subpx
                         .min(u64::from(axis.height_at(rank.0)? - 1));
@@ -172,8 +173,9 @@ impl AnchorViewport {
 }
 
 fn outgoing_edges(view: &PreparedView, axis: &RowAxis, id: GroupId) -> Option<(u64, u64)> {
-    let rank = view.locate_display_key(DisplayKey::Group(id))?;
-    let depth = view.row_info(rank, None)?.group_depth;
+    let visual_rank = view.locate_display_key(DisplayKey::Group(id))?;
+    let depth = view.row_info(visual_rank, None)?.group_depth;
+    let rank = view.visual_to_body(visual_rank)?;
     let spans = view
         .group_spans()?
         .spans_by_depth()
@@ -187,7 +189,8 @@ fn outgoing_edges(view: &PreparedView, axis: &RowAxis, id: GroupId) -> Option<(u
     let mut parent = view.group_node(id)?.parent;
     while let Some(id) = parent {
         let rank = view.locate_display_key(DisplayKey::Group(id))?;
-        preceding = preceding.checked_add(u64::from(axis.height_at(rank.0)?))?;
+        preceding =
+            preceding.checked_add(u64::from(axis.height_at(view.visual_to_body(rank)?.0)?))?;
         parent = view.group_node(id)?.parent;
     }
     Some((preceding, axis.prefix(span.end_rank.0)?.0))
@@ -198,13 +201,8 @@ fn resolve_key(
     key: DisplayKey,
     source: Option<&dyn DataSource>,
 ) -> Option<ViewRank> {
-    view.locate_display_key(key).or_else(|| {
-        if !view.is_identity_flat() {
-            return None;
-        }
-        let ordinal = source?.locate_row(RowId(key.occurrence()?.0))?;
-        (ordinal < view.row_count()).then_some(ViewRank(ordinal))
-    })
+    let rank = view.locate_key_with_source(key, source)?;
+    view.visual_to_body(rank).map(|_| rank)
 }
 
 pub(super) fn resolve_in_previous(
@@ -218,9 +216,9 @@ pub(super) fn resolve_in_previous(
         return Some(resolved);
     }
     let limit = if previous.is_identity_flat() || previous.remote_tree_segments().is_some() {
-        previous.row_count().min(SPARSE_NEIGHBOR_LIMIT)
+        previous.body_count().min(SPARSE_NEIGHBOR_LIMIT)
     } else {
-        previous.row_count()
+        previous.body_count()
     };
     let lease = previous.validate_lease(source).is_ok().then_some(source);
     for distance in 1..=limit {
@@ -229,14 +227,18 @@ pub(super) fn resolve_in_previous(
             anchor.rank.0.checked_sub(distance),
         ];
         for rank in ranks.into_iter().flatten() {
-            if let Some(info) = previous.row_info(ViewRank(rank), lease)
+            if previous.visual_to_body(ViewRank(rank)).is_some()
+                && let Some(info) = previous.row_info(ViewRank(rank), lease)
                 && let Some(resolved) = resolve(info.key)
             {
                 return Some(resolved);
             }
         }
     }
-    let rank = anchor.rank.0.min(next.row_count().checked_sub(1)?);
+    let end = next
+        .body_start()
+        .checked_add(next.body_count().checked_sub(1)?)?;
+    let rank = anchor.rank.0.clamp(next.body_start(), end);
     Some((ViewRank(rank), anchor))
 }
 

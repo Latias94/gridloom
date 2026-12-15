@@ -1,4 +1,4 @@
-//! Mechanical steady-state zero-allocation gate across 10,000 frames on a 1M x 200 grid.
+//! Mechanical zero-allocation and capacity gates for flat, grouped, and sparse huge views.
 //!
 //! - Self-tests `CountingAlloc` with a deliberate allocation so silent bypasses are impossible.
 //! - Verifies exact `FrameRequirements` (zero manual headroom) with TWO simultaneously
@@ -7,31 +7,40 @@
 //! - Verifies strictly `0` heap allocations across 10,000 steady-state frames over all 5 DPI scales.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gridloom::SliceSource;
 use gridloom_core::{
-    CapacityError, CapacityKind, CellValue, ColId, Count, DataSource, DisplayKey, EffectQueue,
-    FieldId, FocusTarget, FrameBuffers, FrameRequirements, GridEngine, GridError, HitTarget,
-    OccurrenceId, PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities,
-    SourceId, SubPx, ViewRank, Viewport,
+    AnchorMode, CapacityError, CapacityKind, CellValue, ColId, Count, DataSource, DisplayKey,
+    EffectQueue, FieldId, FocusTarget, FrameBuffers, FrameRequirements, GridEngine, GridError,
+    HeightMutationStatus, HitTarget, LayoutDirection, MAX_RESIDENT_ROWS, MeasureTarget,
+    MeasurementKey, OccurrenceId, PinZone, PinnedRowSpec, Read, RecordVersion, RowId,
+    RowIdentityMode, SUBPX_PER_PX, ScaleQ16, SourceCapabilities, SourceId, SubPx, SummaryId,
+    VerticalBand, ViewRank, Viewport,
 };
 use gridloom_testkit::oracle::{DPI_SCALES, assert_watertight_snapshot};
 use gridloom_testkit::{sample_header_groups, standard_pinned_columns};
 
 struct CountingAlloc;
 
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOC_COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn count_allocation() {
+    let _ = ALLOC_COUNT.try_with(|counter| {
+        if let Some(count) = counter.get() {
+            counter.set(Some(count + 1));
+        }
+    });
+}
 
 #[allow(unsafe_code)]
 // SAFETY: Delegates directly to `std::alloc::System` while incrementing an atomic counter.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        count_allocation();
         unsafe { System.alloc(layout) }
     }
 
@@ -40,16 +49,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        count_allocation();
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        count_allocation();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -58,18 +63,18 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    assert!(ALLOC_COUNT.replace(Some(0)).is_none());
     let result = f();
-    TRACKING.store(false, Ordering::SeqCst);
-    let count = ALLOC_COUNT.load(Ordering::SeqCst);
-    (result, count)
+    (result, ALLOC_COUNT.take().unwrap())
 }
 
-/// Synthetic 1,000,000-row virtual source requiring 0 bytes of row storage.
-struct MillionRowSource;
+struct VirtualSource {
+    count: u64,
+    capabilities: SourceCapabilities,
+    ordinal_reads: Cell<usize>,
+}
 
-impl DataSource for MillionRowSource {
+impl DataSource for VirtualSource {
     fn source_id(&self) -> SourceId {
         SourceId(42)
     }
@@ -79,15 +84,21 @@ impl DataSource for MillionRowSource {
     }
 
     fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities::local_complete()
+        self.capabilities
     }
 
     fn count(&self) -> Count {
-        Count::Exact(1_000_000)
+        Count::Exact(self.count)
     }
 
     fn row_at(&self, ordinal: u64) -> Read<RowId> {
-        if ordinal < 1_000_000 {
+        let reads = self.ordinal_reads.get() + 1;
+        assert!(
+            reads < 1_024,
+            "virtual reads must never enumerate the source"
+        );
+        self.ordinal_reads.set(reads);
+        if ordinal < self.count {
             Read::Value(RowId(ordinal + 1))
         } else {
             Read::Missing
@@ -95,7 +106,7 @@ impl DataSource for MillionRowSource {
     }
 
     fn record_version(&self, row: RowId) -> Read<RecordVersion> {
-        if row.0 >= 1 && row.0 <= 1_000_000 {
+        if (1..=self.count).contains(&row.0) {
             Read::Value(RecordVersion(1))
         } else {
             Read::Missing
@@ -109,7 +120,7 @@ impl DataSource for MillionRowSource {
     }
 
     fn locate_row(&self, row: RowId) -> Option<u64> {
-        row.0.checked_sub(1).filter(|&ord| ord < 1_000_000)
+        row.0.checked_sub(1).filter(|&ord| ord < self.count)
     }
 }
 
@@ -139,7 +150,12 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
         key: DisplayKey::Data(OccurrenceId(500)),
         col: ColId(2),
     });
-    engine.prepare(&MillionRowSource, &mut effects).unwrap();
+    let source = VirtualSource {
+        count: 1_000_000,
+        capabilities: SourceCapabilities::local_complete(),
+        ordinal_reads: Cell::new(0),
+    };
+    engine.prepare(&source, &mut effects).unwrap();
     assert_eq!(engine.row_axis().len(), 1_000_000);
     assert_eq!(engine.row_axis().logical_index_bytes(), 0);
 
@@ -153,8 +169,7 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
         width_subpx: 1280 * SUBPX_PER_PX,
         height_subpx: 720 * SUBPX_PER_PX,
         header_row_height_subpx: 26 * SUBPX_PER_PX,
-        pinned_top_height_subpx: 0,
-        pinned_bottom_height_subpx: 0,
+        direction: LayoutDirection::Ltr,
         scroll_x: SubPx::ZERO,
         scroll_y: SubPx::ZERO,
         scale: ScaleQ16::ONE,
@@ -189,83 +204,6 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
         sel_count >= 4,
         "two cross-pane visible ranges must emit >= 4 selection fragments, got {sel_count}"
     );
-
-    // Verify CapacityError reports exact kind/required/available AND preserves pre-filled buffer
-    // contents byte-for-byte when 1 slot short in rows/cols/headers/selections/handles (P2-J).
-    let sentinel_rows = verified_snap.rows.to_vec();
-    let sentinel_cols = verified_snap.cols.to_vec();
-    let sentinel_headers = verified_snap.headers.to_vec();
-    let sentinel_selections = verified_snap.selections.to_vec();
-    let sentinel_handles = verified_snap.handles.to_vec();
-    for shrink in 0..5 {
-        let mut short_req = exact_req;
-        let (expected_kind, expected_required, expected_available) = match shrink {
-            0 if short_req.rows > 0 => {
-                short_req.rows -= 1;
-                (CapacityKind::Rows, exact_req.rows, short_req.rows)
-            }
-            1 if short_req.cols > 0 => {
-                short_req.cols -= 1;
-                (CapacityKind::Cols, exact_req.cols, short_req.cols)
-            }
-            2 if short_req.headers > 0 => {
-                short_req.headers -= 1;
-                (CapacityKind::Headers, exact_req.headers, short_req.headers)
-            }
-            3 if short_req.selections > 0 => {
-                short_req.selections -= 1;
-                (
-                    CapacityKind::Selections,
-                    exact_req.selections,
-                    short_req.selections,
-                )
-            }
-            4 if short_req.handles > 0 => {
-                short_req.handles -= 1;
-                (
-                    CapacityKind::HitRegions,
-                    exact_req.handles,
-                    short_req.handles,
-                )
-            }
-            _ => continue,
-        };
-        let mut short_bufs = FrameBuffers::with_requirements(short_req);
-        // Pre-populate each buffer within its exact capacity with distinguishable sentinel items.
-        let r_n = short_req.rows.min(sentinel_rows.len());
-        let c_n = short_req.cols.min(sentinel_cols.len());
-        let h_n = short_req.headers.min(sentinel_headers.len());
-        let s_n = short_req.selections.min(sentinel_selections.len());
-        let k_n = short_req.handles.min(sentinel_handles.len());
-        short_bufs.rows.extend_from_slice(&sentinel_rows[..r_n]);
-        short_bufs.cols.extend_from_slice(&sentinel_cols[..c_n]);
-        short_bufs
-            .headers
-            .extend_from_slice(&sentinel_headers[..h_n]);
-        short_bufs
-            .selections
-            .extend_from_slice(&sentinel_selections[..s_n]);
-        short_bufs
-            .handles
-            .extend_from_slice(&sentinel_handles[..k_n]);
-
-        let err = engine.project_into(&mut short_bufs);
-        assert_eq!(
-            err.unwrap_err(),
-            GridError::Capacity(CapacityError {
-                kind: expected_kind,
-                required: expected_required,
-                available: expected_available,
-            }),
-            "shrink={shrink} must report exact CapacityError"
-        );
-        // Existing contents must be 100% preserved (never cleared or partially overwritten).
-        assert_eq!(short_bufs.rows, sentinel_rows[..r_n]);
-        assert_eq!(short_bufs.cols, sentinel_cols[..c_n]);
-        assert_eq!(short_bufs.headers, sentinel_headers[..h_n]);
-        assert_eq!(short_bufs.selections, sentinel_selections[..s_n]);
-        assert_eq!(short_bufs.handles, sentinel_handles[..k_n]);
-    }
 
     // 4. Compute exact steady-state high-water requirements across all 5 DPI scales
     // (sampling both origin and mid-scroll fractional offsets so two-sided overscan is included,
@@ -344,10 +282,10 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
     });
     assert!(final_sels >= 5);
     assert_eq!(extra_allocs, 0);
-    verify_grouped_sticky_projection();
 }
 
-fn verify_grouped_sticky_projection() {
+#[test]
+fn grouped_rtl_with_pins_stays_allocation_free_and_checks_every_buffer_atomically() {
     let rows: Vec<_> = (0_i64..512).collect();
     let source = SliceSource::new(SourceId(43), 1, &rows, |row, field| {
         CellValue::Int(if field == FieldId(0) {
@@ -356,33 +294,271 @@ fn verify_grouped_sticky_projection() {
             row / 8
         })
     });
-    let mut engine = GridEngine::new(standard_pinned_columns(3), 20 * SUBPX_PER_PX).unwrap();
+    let mut engine = GridEngine::new(standard_pinned_columns(3), 20 * SUBPX_PER_PX)
+        .unwrap()
+        .with_header_groups(sample_header_groups(3))
+        .unwrap();
+    engine.set_pinned_top_rows(vec![
+        PinnedRowSpec::Data(OccurrenceId(1)),
+        PinnedRowSpec::Summary(SummaryId(10)),
+    ]);
+    engine.set_pinned_bottom_rows(vec![
+        PinnedRowSpec::Summary(SummaryId(20)),
+        PinnedRowSpec::Data(OccurrenceId(512)),
+    ]);
+    let data_key = |id| DisplayKey::Data(OccurrenceId(id));
+    let residents = [400, 201, 400, 80, 8];
+    engine.set_resident_keys(residents.into_iter().map(data_key).collect());
     engine.set_group_by(vec![FieldId(0), FieldId(1)]).unwrap();
     engine.prepare(&source, &mut EffectQueue::new(4)).unwrap();
+    let measurement = measurement_key(source.source_id(), MeasureTarget::Data(OccurrenceId(6)));
+    assert!(engine.register_measurement_key(measurement));
+    assert_eq!(
+        engine
+            .record_row_measurement(measurement, 23 * SUBPX_PER_PX + 7, true)
+            .unwrap(),
+        Some(HeightMutationStatus::Applied)
+    );
+    assert!((1..128).contains(&engine.row_axis().logical_index_bytes()));
     engine
         .set_viewport(Viewport {
-            width_subpx: 640 * SUBPX_PER_PX,
+            width_subpx: 400 * SUBPX_PER_PX,
             height_subpx: 320 * SUBPX_PER_PX,
+            header_row_height_subpx: 15 * SUBPX_PER_PX + 3,
+            direction: LayoutDirection::Rtl,
+            scroll_x: SubPx::from_px(18),
             scroll_y: SubPx::from_px(120),
             max_sticky_depth: 2,
             scale: ScaleQ16::try_from_f32(1.25).unwrap(),
             ..Viewport::default()
         })
         .unwrap();
+    let last_row = engine.prepared().unwrap().row_count() - 1;
+    assert!(engine.begin_selection_range(0, 0, false));
+    assert!(engine.extend_selection_range(last_row, 4));
     let req = engine.frame_requirements().unwrap();
     assert_eq!(req.sticky, 2);
+    assert_eq!(req.selections, 9);
     let mut buffers = FrameBuffers::with_requirements(req);
+    let snapshot = engine.project_into(&mut buffers).unwrap();
+    assert_eq!(snapshot.pinned_top_rows.len(), 2);
+    assert_eq!(snapshot.pinned_bottom_rows.len(), 2);
+    assert_eq!(snapshot.selections.len(), 9);
+    assert_watertight_snapshot(&snapshot);
+    let resident_rows: Vec<_> = snapshot
+        .rows
+        .iter()
+        .filter(|row| row.pinned_resident)
+        .collect();
+    assert_eq!(
+        resident_rows
+            .iter()
+            .map(|row| row.key.unwrap())
+            .collect::<Vec<_>>(),
+        [8, 80, 201, 400].map(data_key)
+    );
+    assert!(resident_rows[0].visible);
+    assert!(resident_rows[1..].iter().all(|row| !row.visible));
+    assert!(
+        snapshot
+            .rows
+            .windows(2)
+            .all(|pair| pair[0].rank < pair[1].rank)
+    );
+    check_capacity_atomicity(&engine, req, &buffers);
     let ((), allocs) = measure_allocs(|| {
         for _ in 0..1_000 {
             let snapshot = engine.project_into(&mut buffers).unwrap();
             assert_eq!(snapshot.sticky.len(), 2);
             assert!(snapshot.rows.iter().all(|row| row.key.is_some()));
             assert!(matches!(
-                engine.hit_test(&snapshot, 40, 10),
+                engine.hit_test(&snapshot, 40, snapshot.body_clip_y.0),
                 HitTarget::StickyGroup { .. }
             ));
+            for (band, y) in [
+                (VerticalBand::PinnedTop, snapshot.pinned_top_clip_y.0),
+                (VerticalBand::PinnedBottom, snapshot.pinned_bottom_clip_y.0),
+            ] {
+                assert!(
+                    matches!(engine.hit_test(&snapshot, 40, y), HitTarget::BodyCell { band: actual, .. } if actual == band)
+                );
+            }
             black_box(snapshot);
         }
     });
     assert_eq!(allocs, 0);
+}
+
+fn check_capacity_atomicity(engine: &GridEngine, req: FrameRequirements, frame: &FrameBuffers) {
+    macro_rules! buffer_matrix {
+        ($($field:ident => $kind:ident),+ $(,)?) => {
+            let cases: [(CapacityKind, usize, fn(&mut FrameRequirements)); 8] = [
+                $((CapacityKind::$kind, req.$field, |short| short.$field -= 1)),+
+            ];
+            for (kind, required, shrink) in cases {
+                assert!(required > 1, "{kind:?} requires a nonempty sentinel");
+                let mut short = req;
+                shrink(&mut short);
+                let mut buffers = FrameBuffers::with_requirements(short);
+                $(buffers.$field.resize(short.$field, *frame.$field.last().unwrap());)+
+                let before = buffers.clone();
+                let (error, allocs) = measure_allocs(|| engine.project_into(&mut buffers).unwrap_err());
+                assert_eq!(error, GridError::Capacity(CapacityError { kind, required, available: required - 1 }));
+                assert_eq!(buffers, before, "{kind:?} capacity failure changed buffers");
+                assert_eq!(allocs, 0);
+            }
+        };
+    }
+    buffer_matrix! {
+        rows => Rows,
+        pinned_top_rows => PinnedTopRows,
+        pinned_bottom_rows => PinnedBottomRows,
+        cols => Cols,
+        headers => Headers,
+        sticky => Sticky,
+        selections => Selections,
+        handles => HitRegions,
+    }
+}
+
+fn measurement_key(source: SourceId, target: MeasureTarget) -> MeasurementKey {
+    MeasurementKey {
+        source,
+        target,
+        content_rev: 1,
+        width_sig: 10,
+        indent_level: 0,
+        font_rev: 1,
+        wrap_mode: 0,
+        scale_rev: 1,
+        request_gen: 1,
+    }
+}
+
+#[test]
+fn huge_virtual_source_keeps_sparse_body_and_summary_footer_allocation_free() {
+    const COUNT: u64 = 300_000_000;
+    const ROW_HEIGHT: u32 = 24 * SUBPX_PER_PX;
+    const TALL_ROW: u64 = COUNT - 2;
+    const TALL_HEIGHT: u32 = 200 * SUBPX_PER_PX + 17;
+    const FOOTER: SummaryId = SummaryId(900);
+    assert!(std::hint::black_box(COUNT) > MAX_RESIDENT_ROWS as u64);
+    let source = VirtualSource {
+        count: COUNT,
+        capabilities: SourceCapabilities {
+            ordinal_seek: true,
+            cursor_only: false,
+            locate_by_id: true,
+            ..SourceCapabilities::remote_paged()
+        },
+        ordinal_reads: Cell::new(0),
+    };
+    let mut engine = GridEngine::new(standard_pinned_columns(2), ROW_HEIGHT).unwrap();
+    engine
+        .set_viewport(Viewport {
+            width_subpx: 400 * SUBPX_PER_PX,
+            height_subpx: 200 * SUBPX_PER_PX,
+            header_row_height_subpx: 19 * SUBPX_PER_PX,
+            direction: LayoutDirection::Rtl,
+            scale: ScaleQ16::try_from_f32(1.75).unwrap(),
+            ..Viewport::default()
+        })
+        .unwrap();
+    engine.set_pinned_top_rows(vec![
+        PinnedRowSpec::Data(OccurrenceId(2)),
+        PinnedRowSpec::Data(OccurrenceId(COUNT - 1)),
+    ]);
+    engine.set_pinned_bottom_rows(vec![
+        PinnedRowSpec::Data(OccurrenceId(2)),
+        PinnedRowSpec::Summary(FOOTER),
+    ]);
+    engine.set_resident_keys(vec![
+        DisplayKey::Data(OccurrenceId(3)),
+        DisplayKey::Data(OccurrenceId(TALL_ROW)),
+    ]);
+    let view = engine.prepare(&source, &mut EffectQueue::new(8)).unwrap();
+    assert!(view.is_identity_flat());
+    assert_eq!(
+        (view.row_count(), view.body_count()),
+        (COUNT + 1, COUNT - 2)
+    );
+    assert_eq!(
+        view.pinned_rows(VerticalBand::PinnedBottom)[0].key,
+        DisplayKey::Summary(FOOTER)
+    );
+    let footer_height = 29 * SUBPX_PER_PX + 11;
+    for (target, height) in [
+        (MeasureTarget::Data(OccurrenceId(3)), ROW_HEIGHT + 41),
+        (MeasureTarget::Data(OccurrenceId(TALL_ROW)), TALL_HEIGHT),
+        (MeasureTarget::Summary(FOOTER), footer_height),
+    ] {
+        let key = measurement_key(source.source_id(), target);
+        assert!(engine.register_measurement_key(key));
+        assert_eq!(
+            engine
+                .record_row_measurement_with_source(&source, key, height, true)
+                .unwrap(),
+            Some(HeightMutationStatus::Applied)
+        );
+    }
+    let rank = TALL_ROW - 2;
+    let start = SubPx(rank * u64::from(ROW_HEIGHT) + 41);
+    assert_eq!(engine.row_axis().prefix(rank), Some(start));
+    assert_eq!(engine.row_axis().height_at(rank), Some(TALL_HEIGHT));
+    assert!((1..1_024).contains(&engine.row_axis().logical_index_bytes()));
+    engine.scroll_to(SubPx::ZERO, SubPx(start.0 + 13), AnchorMode::ExplicitJump);
+    let mut buffers = FrameBuffers::with_requirements(engine.frame_requirements().unwrap());
+    let before = source.ordinal_reads.get();
+    let ((data_hit, summary_hit), allocs) = measure_allocs(|| {
+        let snapshot = engine.project_into(&mut buffers).unwrap();
+        assert_eq!(snapshot.rows.len(), 2);
+        assert_eq!(snapshot.rows[0].source_ordinal, Some(2));
+        assert!(!snapshot.rows[0].visible && snapshot.rows[0].pinned_resident);
+        assert_eq!(snapshot.rows[1].source_ordinal, Some(TALL_ROW - 1));
+        assert!(snapshot.rows[1].visible && snapshot.rows[1].pinned_resident);
+        assert_eq!(
+            snapshot.pinned_bottom_rows[0].local_y1 - snapshot.pinned_bottom_rows[0].local_y0,
+            i64::from(footer_height)
+        );
+        let hits = (
+            engine.hit_test(&snapshot, 0, snapshot.body_clip_y.0),
+            engine.hit_test(&snapshot, 0, snapshot.pinned_bottom_clip_y.0),
+        );
+        for _ in 0..1_000 {
+            let snapshot = engine.project_into(&mut buffers).unwrap();
+            assert_eq!(
+                engine.hit_test(&snapshot, 0, snapshot.body_clip_y.0),
+                hits.0
+            );
+            assert_eq!(
+                engine.hit_test(&snapshot, 0, snapshot.pinned_bottom_clip_y.0),
+                hits.1
+            );
+        }
+        hits
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(source.ordinal_reads.get(), before);
+    assert!(matches!(
+        data_hit,
+        HitTarget::BodyCell {
+            band: VerticalBand::Body,
+            identity_mode: RowIdentityMode::IdentityFlat,
+            ..
+        }
+    ));
+    assert!(matches!(
+        summary_hit,
+        HitTarget::BodyCell {
+            band: VerticalBand::PinnedBottom,
+            key: Some(DisplayKey::Summary(FOOTER)),
+            ..
+        }
+    ));
+    let resolved = engine.resolve_hit(&source, data_hit).unwrap().unwrap();
+    assert_eq!(
+        (resolved.rank, resolved.row_id, resolved.band),
+        (ViewRank(TALL_ROW), RowId(TALL_ROW), VerticalBand::Body)
+    );
+    assert_eq!(engine.resolve_hit(&source, summary_hit), Ok(None));
 }

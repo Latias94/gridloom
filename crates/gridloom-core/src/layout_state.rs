@@ -20,9 +20,10 @@ use crate::column::{
 use crate::error::{GridError, OverflowError, PlanError};
 use crate::geometry::{HitTarget, RowIdentityMode};
 use crate::id::ColId;
-use crate::pipeline::PreparedView;
+use crate::pipeline::{PreparedView, validate_frame_lease};
 use crate::plan::{QuerySpec, SortKeySpec};
-use crate::units::{LayoutDirection, PinZone, SortDirection, SubPx};
+use crate::source::DataSource;
+use crate::units::{LayoutDirection, PinZone, SortDirection, SubPx, VerticalBand};
 
 pub(crate) const DEFAULT_MIN_CENTER_SUBPX: u64 = 120 * crate::units::SUBPX_PER_PX as u64;
 
@@ -43,30 +44,39 @@ pub(crate) fn next_view_instance_id() -> u64 {
 /// Cross-verifies a body-cell [`HitTarget`] against the active [`PreparedView`].
 pub(crate) fn validate_hit_against_prepared(
     prepared: Option<&PreparedView>,
-    hit: &HitTarget,
+    hit: HitTarget,
+    current: crate::id::FrameToken,
+    source: &dyn DataSource,
 ) -> Result<(), PlanError> {
+    if let Some(token) = hit.token() {
+        if token != current {
+            return Err(PlanError::StaleFrameToken);
+        }
+        validate_frame_lease(token, source)?;
+    }
     let HitTarget::BodyCell {
         identity_mode,
+        band,
         rank,
         key,
+        source_ordinal,
         ..
-    } = *hit
+    } = hit
     else {
         return Ok(());
     };
     let Some(view) = prepared else {
         return Err(PlanError::StaleFrameToken);
     };
-    let expected_mode = if view.is_identity_flat() {
+    let expected_mode = if view.is_identity_flat() && band == VerticalBand::Body {
         RowIdentityMode::IdentityFlat
     } else {
         RowIdentityMode::Materialized
     };
-    if identity_mode != expected_mode {
-        return Err(PlanError::StaleFrameToken);
-    }
-    if expected_mode == RowIdentityMode::Materialized
-        && view.materialized_display_key_at(rank) != key
+    if identity_mode != expected_mode
+        || view.row_band(rank) != Some(band)
+        || view.source_ordinal(rank) != source_ordinal
+        || view.materialized_display_key_at(rank) != key
     {
         return Err(PlanError::StaleFrameToken);
     }
@@ -245,6 +255,11 @@ impl ColumnLayoutState {
 
     pub(crate) fn bump_layout_epoch(&mut self) {
         self.layout_epoch = self.layout_epoch.saturating_add(1);
+    }
+
+    pub(crate) fn bump_col_order_epoch(&mut self) {
+        self.bump_layout_epoch();
+        self.col_order_epoch = self.col_order_epoch.saturating_add(1);
     }
 
     /// Computes horizontal bounds of the center scroll pane for `viewport_width_subpx`.
@@ -437,10 +452,18 @@ impl ColumnLayoutState {
     /// resize gesture IDs so delayed `ColumnResize*` effects from an old source cannot affect
     /// a newly started drag on the same `ColId` (anti-ABA).
     pub(crate) fn discard_preview_on_source_switch(&mut self, next_valid_gesture_id: u64) -> bool {
+        self.col_min_resize_gesture_id.clear();
+        self.invalidate_resize_gestures(next_valid_gesture_id)
+            .is_some()
+    }
+
+    pub(crate) fn invalidate_resize_gestures(
+        &mut self,
+        next_valid_gesture_id: u64,
+    ) -> Option<SubPx> {
         self.source_min_resize_gesture_id =
             self.source_min_resize_gesture_id.max(next_valid_gesture_id);
-        self.col_min_resize_gesture_id.clear();
-        self.preview.take().is_some()
+        self.cancel_preview()
     }
 
     /// Commits an interactive drag resize, rejecting stale cross-source or same-column gesture IDs,
@@ -773,5 +796,5 @@ fn display_order_changed(old: &SolvedColumns, new: &SolvedColumns) -> bool {
             .cols
             .iter()
             .zip(new.cols.iter())
-            .any(|(a, b)| a.col_id != b.col_id)
+            .any(|(a, b)| a.col_id != b.col_id || a.effective_pin != b.effective_pin)
 }

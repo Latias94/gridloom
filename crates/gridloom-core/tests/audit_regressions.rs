@@ -176,17 +176,19 @@ fn partial_commit_records_prefix_clears_stale_redo_serializes_writes_and_rejects
         center_x0_subpx: 100 * i64::from(SUBPX_PER_PX),
         center_x1_subpx: 500 * i64::from(SUBPX_PER_PX),
         can_write_history: true,
-        hit: HitHint::BodyCell {
+        hit: HitHint::Cell {
+            band: gridloom_core::VerticalBand::Body,
             token,
             rank: ViewRank(0),
             key: DisplayKey::Data(OccurrenceId(10)),
-            row: RowId(10),
-            version: RecordVersion(1),
-            display_col: 1,
+            row: Some(RowId(10)),
+            version: Some(RecordVersion(1)),
+            visual_col: 1,
             col_id: ColId(2),
             field: FieldId(3),
             editable: true,
         },
+        ..ReduceContext::default()
     };
     let mut state = InteractionState::new(HistoryOwner::Grid(HistoryBudget::default()), 4096);
     let mut effects = EffectQueue::new(16);
@@ -544,9 +546,9 @@ fn second_pass_audit_engine_invariants() {
     // hit_hint_for and plan_paste_patches read per-field version via field_version.
     let hint_col2 = eng_asc.hit_hint_for(&src, &asc_snap, 150, 35).unwrap();
     match hint_col2 {
-        HitHint::BodyCell { version, field, .. } => {
+        HitHint::Cell { version, field, .. } => {
             assert_eq!(field, FieldId(1));
-            assert_eq!(version, RecordVersion(101));
+            assert_eq!(version, Some(RecordVersion(101)));
         }
         other => panic!("expected BodyCell, got {other:?}"),
     }
@@ -554,10 +556,11 @@ fn second_pass_audit_engine_invariants() {
     let patches = eng_asc
         .plan_paste_patches(
             &src,
-            ViewRank(0),
-            1,
+            eng_asc.current_token(),
+            (ViewRank(0), 1),
             &paste_grid,
             DuplicateTargetPolicy::RejectConflict,
+            gridloom_core::SyntheticRowPastePolicy::Reject,
         )
         .unwrap();
     assert_eq!(patches[0].target.expected_version, RecordVersion(101));
@@ -932,13 +935,14 @@ fn final_convergence_invariants() {
     let req = div_eng.frame_requirements().unwrap();
     let mut bufs = FrameBuffers::with_requirements(req);
     let div_tok = div_eng.project_into(&mut bufs).unwrap().token;
-    let body_hit = HitHint::BodyCell {
+    let body_hit = HitHint::Cell {
+        band: gridloom_core::VerticalBand::Body,
         token: div_tok,
         rank: ViewRank(0),
         key: DisplayKey::Data(OccurrenceId::from_flat_row(RowId(1))),
-        row: RowId(1),
-        version: RecordVersion(1),
-        display_col: 0,
+        row: Some(RowId(1)),
+        version: Some(RecordVersion(1)),
+        visual_col: 0,
         col_id: ColId(2),
         field: FieldId(1),
         editable: true,
@@ -1004,6 +1008,7 @@ fn final_convergence_invariants() {
     let mut bufs_a = FrameBuffers::with_requirements(req_a);
     let tok_a = scroll_eng.project_into(&mut bufs_a).unwrap().token;
     let handle_a = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: tok_a,
         col_id: ColId(1),
         pin: PinZone::Left,
@@ -1053,6 +1058,7 @@ fn final_convergence_invariants() {
     let mut bufs_b = FrameBuffers::with_requirements(req_b);
     let tok_b = scroll_eng.project_into(&mut bufs_b).unwrap().token;
     let handle_b = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: tok_b,
         col_id: ColId(1),
         pin: PinZone::Left,
@@ -1181,13 +1187,14 @@ fn final_convergence_invariants() {
     let req_f = focus_eng.frame_requirements().unwrap();
     let mut bufs_f = FrameBuffers::with_requirements(req_f);
     let tok_f = focus_eng.project_into(&mut bufs_f).unwrap().token;
-    let hit_f = HitHint::BodyCell {
+    let hit_f = HitHint::Cell {
+        band: gridloom_core::VerticalBand::Body,
         token: tok_f,
         rank: ViewRank(0),
         key: DisplayKey::Data(OccurrenceId::from_flat_row(RowId(1))),
-        row: RowId(1),
-        version: RecordVersion(1),
-        display_col: 0,
+        row: Some(RowId(1)),
+        version: Some(RecordVersion(1)),
+        visual_col: 0,
         col_id: ColId(1),
         field: FieldId(0),
         editable: true,

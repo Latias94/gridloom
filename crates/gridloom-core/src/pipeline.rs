@@ -1,5 +1,6 @@
 //! Client-side sort/filter/tree view materialization and immutable `PreparedView`.
 
+mod body_map;
 mod grouping;
 mod remote_tree;
 
@@ -7,6 +8,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+use body_map::BodyMap;
+pub use body_map::PinnedRowSpec;
 use grouping::{GroupInput, GroupRoot, GroupedRows, group_rows};
 pub use remote_tree::{RemoteTreeBudgets, RemoteTreeSegment};
 use remote_tree::{RemoteTreeRows, prepare_remote_tree};
@@ -25,6 +28,7 @@ use crate::source::{
     CellValue, Count, DataCoverage, DataSource, GroupValue, Read, TreeTopologySource,
 };
 use crate::tree::{Keep, TreeExpansionState, TreeIndex, VisibleTreeNode, flatten_tree};
+use crate::units::VerticalBand;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ViewEpochs {
@@ -128,7 +132,8 @@ pub struct PreparedView {
     source_count: Count,
     membership_revision: Option<u64>,
     direct_matches: Option<Vec<DirectMatch>>,
-    row_count: u64,
+    raw_row_count: u64,
+    body: BodyMap,
     is_tree: bool,
     rows: PreparedRows,
 }
@@ -208,7 +213,11 @@ impl PreparedView {
         self.direct_matches.as_deref()
     }
 
+    /// Group intervals in scrolling body coordinates, excluding rows moved into pins.
     pub fn group_spans(&self) -> Option<&GroupSpanIndex> {
+        if let Some(spans) = &self.body.spans {
+            return Some(spans);
+        }
         match &self.rows {
             PreparedRows::Grouped(groups) => Some(&groups.spans),
             _ => None,
@@ -241,8 +250,72 @@ impl PreparedView {
         }
     }
 
-    pub const fn row_count(&self) -> u64 {
-        self.row_count
+    /// Number of rows in visual order: pinned top, scrolling body, pinned bottom.
+    pub fn row_count(&self) -> u64 {
+        self.body_count() + self.body.top.len() as u64 + self.body.bottom.len() as u64
+    }
+
+    pub fn body_count(&self) -> u64 {
+        self.raw_row_count - self.body.excluded_ordinals.len() as u64
+    }
+
+    pub fn pinned_rows(&self, band: VerticalBand) -> &[PreparedRowInfo] {
+        self.body.pins(band)
+    }
+
+    pub fn row_band(&self, rank: ViewRank) -> Option<VerticalBand> {
+        (rank.0 < self.row_count()).then(|| {
+            if rank.0 < self.body_start() {
+                VerticalBand::PinnedTop
+            } else if rank.0 < self.body_start() + self.body_count() {
+                VerticalBand::Body
+            } else {
+                VerticalBand::PinnedBottom
+            }
+        })
+    }
+
+    pub(crate) fn body_start(&self) -> u64 {
+        self.body.top.len() as u64
+    }
+
+    /// Maps a visual rank to the scrolling body axis, returning `None` for pinned rows.
+    pub fn visual_to_body(&self, visual: ViewRank) -> Option<ViewRank> {
+        let rank = visual.0.checked_sub(self.body_start())?;
+        (rank < self.body_count()).then_some(ViewRank(rank))
+    }
+
+    /// Maps a scrolling body rank to the full visual row order.
+    pub fn body_to_visual(&self, body: ViewRank) -> Option<ViewRank> {
+        (body.0 < self.body_count()).then(|| ViewRank(self.body_start() + body.0))
+    }
+
+    pub(crate) fn source_ordinal(&self, visual: ViewRank) -> Option<u64> {
+        self.is_identity_flat()
+            .then(|| {
+                self.visual_to_body(visual)
+                    .map(|rank| self.body.body_to_raw(rank.0))
+            })
+            .flatten()
+    }
+
+    pub(crate) fn install_pins(
+        &mut self,
+        source: &dyn DataSource,
+        top: &[PinnedRowSpec],
+        bottom: &[PinnedRowSpec],
+    ) -> Result<(), GridError> {
+        self.body = BodyMap::build(self, source, top, bottom)?;
+        Ok(())
+    }
+
+    pub(crate) fn pin_order_changed(&self, previous: &Self) -> bool {
+        fn keys(rows: &[PreparedRowInfo]) -> impl Iterator<Item = DisplayKey> + '_ {
+            rows.iter().map(|row| row.key)
+        }
+        self.body.excluded_ordinals != previous.body.excluded_ordinals
+            || !keys(&self.body.top).eq(keys(&previous.body.top))
+            || !keys(&self.body.bottom).eq(keys(&previous.body.bottom))
     }
 
     pub const fn is_tree(&self) -> bool {
@@ -266,7 +339,28 @@ impl PreparedView {
         rank: ViewRank,
         source: Option<&dyn DataSource>,
     ) -> Option<PreparedRowInfo> {
-        if rank.0 >= self.row_count {
+        match self.row_band(rank)? {
+            VerticalBand::PinnedTop => self.body.top.get(rank.0 as usize).copied(),
+            VerticalBand::PinnedBottom => self
+                .body
+                .bottom
+                .get((rank.0 - self.body_start() - self.body_count()) as usize)
+                .copied(),
+            VerticalBand::Body => {
+                let raw = self.body.body_to_raw(rank.0 - self.body_start());
+                self.raw_row_info(ViewRank(raw), source)
+                    .map(|info| PreparedRowInfo { rank, ..info })
+            }
+            VerticalBand::Header => None,
+        }
+    }
+
+    fn raw_row_info(
+        &self,
+        rank: ViewRank,
+        source: Option<&dyn DataSource>,
+    ) -> Option<PreparedRowInfo> {
+        if rank.0 >= self.raw_row_count {
             return None;
         }
         match &self.rows {
@@ -342,13 +436,35 @@ impl PreparedView {
     /// or `None` for zero-copy identity-flat views (where [`crate::geometry::resolve_hit`]
     /// resolves the row directly via `source.row_at(rank)`).
     pub fn materialized_display_key_at(&self, rank: ViewRank) -> Option<DisplayKey> {
-        (!self.is_identity_flat())
+        (self.source_ordinal(rank).is_none())
             .then(|| self.display_key_at(rank))
             .flatten()
     }
 
     pub fn locate_display_key(&self, key: DisplayKey) -> Option<ViewRank> {
+        self.locate_key_with_source(key, None)
+    }
+
+    pub(crate) fn locate_key_with_source(
+        &self,
+        key: DisplayKey,
+        source: Option<&dyn DataSource>,
+    ) -> Option<ViewRank> {
+        self.body
+            .visual_rank(key, || self.locate_raw_key(key, source))
+    }
+
+    fn locate_raw_key(&self, key: DisplayKey, lease: Option<&dyn DataSource>) -> Option<ViewRank> {
         match (&self.rows, key) {
+            (PreparedRows::IdentityFlat { count, .. }, DisplayKey::Data(occurrence)) => {
+                let lease = lease?;
+                self.validate_lease(lease).ok()?;
+                let row = RowId(occurrence.0);
+                let ordinal = lease.locate_row(row).or_else(|| {
+                    (row.0 < *count && lease.row_at(row.0).value() == Some(row)).then_some(row.0)
+                })?;
+                (ordinal < *count).then_some(ViewRank(ordinal))
+            }
             (
                 PreparedRows::IdentityFlat { source, count },
                 DisplayKey::Gap {
@@ -546,7 +662,8 @@ pub(crate) fn prepare_view_candidate(
         source_count: count,
         membership_revision: source.membership_revision(),
         direct_matches,
-        row_count,
+        raw_row_count: row_count,
+        body: BodyMap::default(),
         is_tree: topology.is_some(),
         rows,
     })

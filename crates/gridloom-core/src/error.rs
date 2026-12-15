@@ -12,6 +12,8 @@ use crate::id::{
 #[non_exhaustive]
 pub enum CapacityKind {
     Rows,
+    PinnedTopRows,
+    PinnedBottomRows,
     Cols,
     Headers,
     Sticky,

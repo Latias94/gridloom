@@ -247,8 +247,7 @@ proptest! {
             width_subpx: vp_w_px * SUBPX_PER_PX,
             height_subpx: vp_h_px * SUBPX_PER_PX,
             header_row_height_subpx: 16 * SUBPX_PER_PX,
-            pinned_top_height_subpx: 0,
-            pinned_bottom_height_subpx: 0,
+            direction: gridloom_core::LayoutDirection::Ltr,
             scroll_x: SubPx::from_px(scroll_x_px),
             scroll_y: SubPx::from_px(scroll_y_px),
             scale: ScaleQ16::try_from_f32(DPI_SCALES[scale_idx]).unwrap(),
@@ -272,6 +271,11 @@ proptest! {
             columns: &solved,
             headers: Some(&headers),
             viewport,
+            vertical_layout: gridloom_core::VerticalLayout::new(viewport.height_subpx,
+                u64::from(headers.depth) * u64::from(viewport.header_row_height_subpx), 0, 0),
+            pinned_top_axis: None,
+            pinned_bottom_axis: None,
+            interaction_residents: &[],
             pinned_resident_ranks: &[ViewRank(0), ViewRank(axis.len() - 1)],
             group_spans: Some(&group_spans),
             resize_handle_half_width_subpx: 3 * SUBPX_PER_PX,
@@ -486,17 +490,19 @@ proptest! {
             center_x0_subpx: 50 * i64::from(SUBPX_PER_PX),
             center_x1_subpx: 400 * i64::from(SUBPX_PER_PX),
             can_write_history: true,
-            hit: HitHint::BodyCell {
+            hit: HitHint::Cell {
+                band: gridloom_core::VerticalBand::Body,
                 token,
                 rank: ViewRank(1),
                 key: DisplayKey::Data(OccurrenceId(2)),
-                row: RowId(2),
-                version: RecordVersion(1),
-                display_col: 1,
+                row: Some(RowId(2)),
+                version: Some(RecordVersion(1)),
+                visual_col: 1,
                 col_id: ColId(2),
                 field: FieldId(1),
                 editable: true,
             },
+            ..ReduceContext::default()
         };
         let mut zero_queue = EffectQueue::new(0);
         let res = state.reduce(

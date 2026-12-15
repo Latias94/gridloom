@@ -194,6 +194,7 @@ fn cross_source_edit_draft_box_select_and_host_history_are_isolated() {
         center_x1_subpx: i64::from(400 * SUBPX_PER_PX),
         can_write_history: true,
         hit: other_hit,
+        ..ReduceContext::default()
     };
 
     // P1-1: Open edit on A, test AwaitingOriginal, Draft, and Validating against cross-source TextInput/IME.
@@ -672,12 +673,14 @@ fn resize_reverse_cancel_cross_column_commit_and_direct_commit_id_sync() {
     let mut bufs = FrameBuffers::with_requirements(eng_a.frame_requirements().unwrap());
     let snap = eng_a.project_into(&mut bufs).unwrap();
     let h1 = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: snap.token,
         col_id: ColId(1),
         pin: PinZone::Center,
         current_width_subpx: 100 * SUBPX_PER_PX,
     };
     let h2 = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: snap.token,
         col_id: ColId(2),
         pin: PinZone::Center,
@@ -785,12 +788,14 @@ fn resize_reverse_cancel_cross_column_commit_and_direct_commit_id_sync() {
     bufs.ensure_capacity(eng_b.frame_requirements().unwrap());
     let snap_b = eng_b.project_into(&mut bufs).unwrap();
     let hb1 = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: snap_b.token,
         col_id: ColId(1),
         pin: PinZone::Center,
         current_width_subpx: 100 * SUBPX_PER_PX,
     };
     let hb2 = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: snap_b.token,
         col_id: ColId(2),
         pin: PinZone::Center,
@@ -900,6 +905,7 @@ fn resize_reverse_cancel_cross_column_commit_and_direct_commit_id_sync() {
     bufs.ensure_capacity(eng_b.frame_requirements().unwrap());
     let snap_after = eng_b.project_into(&mut bufs).unwrap();
     let h_real = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: snap_after.token,
         col_id: ColId(1),
         pin: PinZone::Center,

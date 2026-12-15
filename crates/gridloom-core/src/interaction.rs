@@ -16,7 +16,7 @@ use crate::id::{
 };
 use crate::selection::{FocusTarget, SelectionModel};
 use crate::source::OwnedValue;
-use crate::units::SUBPX_PER_PX;
+use crate::units::{LayoutDirection, SUBPX_PER_PX};
 
 pub use crate::gesture::GestureFsm;
 pub use crate::protocol::{
@@ -500,6 +500,7 @@ impl InteractionState {
         match ctx.hit {
             HitHint::ResizeHandle {
                 col_id,
+                edge,
                 current_width_subpx,
                 ..
             } => {
@@ -521,6 +522,7 @@ impl InteractionState {
                     gesture_id,
                     pointer,
                     col: col_id,
+                    edge,
                     layout_epoch: ctx.token.layout_epoch,
                     start_x_subpx: x_subpx,
                     initial_width_subpx: current_width_subpx,
@@ -564,7 +566,24 @@ impl InteractionState {
                 self.pending_nav_focus = false;
                 Ok(dirty)
             }
-            HitHint::BodyCell {
+            HitHint::GroupHeader { group_id, .. } => {
+                if !self.allows_source(ctx.token.source) {
+                    return Ok(DirtyFlags::NONE);
+                }
+                let dirty = step.commit(
+                    &mut self.selection,
+                    DirtyFlags::VIEW | DirtyFlags::FOCUS,
+                    [Effect::SetGroupExpanded {
+                        group_id,
+                        expanded: !ctx.group_expanded,
+                    }]
+                    .into(),
+                )?;
+                self.selection.focus = FocusTarget::Row(DisplayKey::Group(group_id));
+                self.pending_nav_focus = false;
+                Ok(dirty)
+            }
+            HitHint::Cell {
                 key,
                 col_id,
                 editable,
@@ -596,6 +615,7 @@ impl InteractionState {
                     pointer,
                     view_epoch: ctx.token.view_epoch,
                     col_order_epoch: ctx.col_order_epoch,
+                    direction: ctx.direction,
                     last_x_subpx: x_subpx,
                     auto_scroll_x_per_sec: 0,
                 };
@@ -697,6 +717,12 @@ impl InteractionState {
             KeyCode::Space if !preview_order_diverged && self.edit.is_none() => {
                 self.activate_focus(step)
             }
+            KeyCode::Enter
+                if !preview_order_diverged
+                    && matches!(step.ctx.hit, HitHint::GroupHeader { .. }) =>
+            {
+                self.activate_group(step)
+            }
             KeyCode::Enter | KeyCode::F2
                 if !preview_order_diverged && self.keyboard_hit_matches_focus(step.ctx) =>
             {
@@ -730,7 +756,7 @@ impl InteractionState {
 
     fn keyboard_hit_matches_focus(&self, ctx: &ReduceContext) -> bool {
         match ctx.hit {
-            HitHint::BodyCell { key, col_id, .. } => match self.selection.focus {
+            HitHint::Cell { key, col_id, .. } => match self.selection.focus {
                 FocusTarget::None => {
                     self.pending_nav_focus
                         && self.lead_cell(ctx).is_some()
@@ -742,7 +768,42 @@ impl InteractionState {
         }
     }
 
+    fn activate_group(&mut self, step: &mut ReduceStep<'_>) -> Result<DirtyFlags, CapacityError> {
+        let HitHint::GroupHeader { group_id, rank, .. } = step.ctx.hit else {
+            return Ok(DirtyFlags::NONE);
+        };
+        let key = DisplayKey::Group(group_id);
+        let focused = match self.selection.focus {
+            FocusTarget::Row(focused) | FocusTarget::Cell { key: focused, .. } => focused == key,
+            FocusTarget::None => {
+                self.pending_nav_focus
+                    && self
+                        .lead_cell(step.ctx)
+                        .is_some_and(|(row, _)| row == rank.0)
+            }
+            _ => false,
+        };
+        if !focused || !self.allows_source(step.ctx.token.source) {
+            return Ok(DirtyFlags::NONE);
+        }
+        let dirty = step.commit(
+            &mut self.selection,
+            DirtyFlags::VIEW | DirtyFlags::FOCUS,
+            [Effect::SetGroupExpanded {
+                group_id,
+                expanded: !step.ctx.group_expanded,
+            }]
+            .into(),
+        )?;
+        self.selection.focus = FocusTarget::Row(key);
+        self.pending_nav_focus = false;
+        Ok(dirty)
+    }
+
     fn activate_focus(&mut self, step: &mut ReduceStep<'_>) -> Result<DirtyFlags, CapacityError> {
+        if matches!(step.ctx.hit, HitHint::GroupHeader { .. }) {
+            return self.activate_group(step);
+        }
         match self.selection.focus {
             FocusTarget::Header(col) => step.commit(
                 &mut self.selection,
@@ -762,8 +823,10 @@ impl InteractionState {
                 if !self.allows_source(step.ctx.token.source) {
                     return Ok(DirtyFlags::NONE);
                 }
-                let HitHint::BodyCell {
-                    key: hit_key, row, ..
+                let HitHint::Cell {
+                    key: hit_key,
+                    row: Some(row),
+                    ..
                 } = step.ctx.hit
                 else {
                     return Ok(DirtyFlags::NONE);
@@ -783,8 +846,11 @@ impl InteractionState {
                 if !self.allows_source(step.ctx.token.source) {
                     return Ok(DirtyFlags::NONE);
                 }
-                let HitHint::BodyCell {
-                    key, row, col_id, ..
+                let HitHint::Cell {
+                    key,
+                    row: Some(row),
+                    col_id,
+                    ..
                 } = step.ctx.hit
                 else {
                     return Ok(DirtyFlags::NONE);
@@ -815,29 +881,20 @@ impl InteractionState {
 
     fn select_cell(&mut self, row: u64, col: u32, modifiers: Modifiers, ctx: &ReduceContext) {
         let ranges = &mut self.selection.ranges;
-        if !modifiers.contains(Modifiers::SHIFT)
-            || !ranges.extend(ctx.token.view_epoch, ctx.col_order_epoch, row, col)
-        {
-            ranges.begin(
-                ctx.token.view_epoch,
-                ctx.col_order_epoch,
-                row,
-                col,
-                modifiers.primary(),
-            );
+        if !modifiers.contains(Modifiers::SHIFT) || !ranges.extend(ctx.visual_order(), row, col) {
+            ranges.begin(ctx.visual_order(), row, col, modifiers.primary());
         }
     }
 
     pub(crate) fn visual_lead_cell(
         &self,
-        view_epoch: u64,
-        col_order_epoch: u64,
+        order: (u64, u64, LayoutDirection),
         row_count: u64,
         col_count: u32,
     ) -> Option<(u64, u32)> {
         let ranges = &self.selection.ranges;
         let ((anchor_row, anchor_col), current) = ranges.anchor.zip(ranges.current)?;
-        if (ranges.view_epoch, ranges.col_order_epoch) != (view_epoch, col_order_epoch)
+        if (ranges.view_epoch, ranges.col_order_epoch, ranges.direction) != order
             || current.is_empty()
         {
             return None;
@@ -856,12 +913,7 @@ impl InteractionState {
     }
 
     fn lead_cell(&self, ctx: &ReduceContext) -> Option<(u64, u32)> {
-        self.visual_lead_cell(
-            ctx.token.view_epoch,
-            ctx.col_order_epoch,
-            ctx.row_count,
-            ctx.col_count,
-        )
+        self.visual_lead_cell(ctx.visual_order(), ctx.row_count, ctx.col_count)
     }
 
     fn navigate(
@@ -874,7 +926,20 @@ impl InteractionState {
         if !self.allows_source(ctx.token.source) {
             return Ok(DirtyFlags::NONE);
         }
-        let Some((row, col)) = self.lead_cell(ctx).or_else(|| ctx.cell_position()) else {
+        let Some((row, col)) = ctx
+            .cell_position()
+            .filter(|_| !self.pending_nav_focus && !modifiers.contains(Modifiers::SHIFT))
+            .or_else(|| self.lead_cell(ctx))
+            .or_else(|| ctx.cell_position())
+            .or(match ctx.hit {
+                HitHint::GroupHeader { rank, .. }
+                    if rank.0 < ctx.row_count && ctx.col_count > 0 =>
+                {
+                    Some((rank.0, 0))
+                }
+                _ => None,
+            })
+        else {
             return Ok(DirtyFlags::NONE);
         };
         let last_row = ctx.row_count - 1;
@@ -893,7 +958,7 @@ impl InteractionState {
             _ => return Ok(DirtyFlags::NONE),
         };
         let focus = match ctx.hit {
-            HitHint::BodyCell { key, col_id, .. } if ctx.cell_position() == Some((row, col)) => {
+            HitHint::Cell { key, col_id, .. } if ctx.cell_position() == Some((row, col)) => {
                 FocusTarget::Cell { key, col: col_id }
             }
             _ => FocusTarget::None,
@@ -924,11 +989,11 @@ impl InteractionState {
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let ctx = step.ctx;
-        let HitHint::BodyCell {
+        let HitHint::Cell {
             key: DisplayKey::Data(occurrence),
-            row,
+            row: Some(row),
             field,
-            version,
+            version: Some(version),
             col_id,
             editable: true,
             ..
@@ -1427,17 +1492,19 @@ mod tests {
             center_x1_subpx: 500 * i64::from(SUBPX_PER_PX),
             can_write_history: true,
             hit,
+            ..ReduceContext::default()
         }
     }
 
     fn cell_hit(rank: u64, row: u64, version: u64) -> HitHint {
-        HitHint::BodyCell {
+        HitHint::Cell {
+            band: crate::VerticalBand::Body,
             token: base_token(),
             rank: ViewRank(rank),
             key: DisplayKey::Data(OccurrenceId(row)),
-            row: RowId(row),
-            version: RecordVersion(version),
-            display_col: 1,
+            row: Some(RowId(row)),
+            version: Some(RecordVersion(version)),
+            visual_col: 1,
             col_id: ColId(2),
             field: FieldId(3),
             editable: true,
@@ -1448,6 +1515,7 @@ mod tests {
     fn reduce_is_strongly_atomic_on_effect_capacity_error() {
         let mut state = InteractionState::default();
         let ctx = base_ctx(HitHint::ResizeHandle {
+            edge: crate::ResizeEdge::Right,
             token: base_token(),
             col_id: ColId(4),
             pin: PinZone::Center,
@@ -1799,6 +1867,7 @@ mod tests {
         let mut state = InteractionState::default();
         let initial_width = 120 * SUBPX_PER_PX;
         let ctx = base_ctx(HitHint::ResizeHandle {
+            edge: crate::ResizeEdge::Right,
             token: base_token(),
             col_id: ColId(7),
             pin: PinZone::Center,
@@ -1891,16 +1960,17 @@ mod tests {
     #[test]
     fn stale_cross_source_hit_hint_is_rejected_and_uninitialized_edit_cannot_commit() {
         let mut state = InteractionState::new(HistoryOwner::Grid(HistoryBudget::default()), 4096);
-        let stale_hit = HitHint::BodyCell {
+        let stale_hit = HitHint::Cell {
+            band: crate::VerticalBand::Body,
             token: FrameToken {
                 source: SourceId(99),
                 ..base_token()
             },
             rank: ViewRank(0),
             key: DisplayKey::Data(OccurrenceId(10)),
-            row: RowId(10),
-            version: RecordVersion(1),
-            display_col: 1,
+            row: Some(RowId(10)),
+            version: Some(RecordVersion(1)),
+            visual_col: 1,
             col_id: ColId(2),
             field: FieldId(3),
             editable: true,

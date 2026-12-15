@@ -197,6 +197,7 @@ fn main() -> Result<(), GridError> {
     let mut tsv = BoundedStringSink::new(4096);
     engine.export_range_tsv(
         &table,
+        engine.current_token(),
         CellRange::from_corners(0, 0, 1, 1),
         TsvDialect::Quoted,
         &mut tsv,
@@ -206,10 +207,11 @@ fn main() -> Result<(), GridError> {
     let parsed = parse_tsv("gamma\t300\ndelta\t400", TsvDialect::Quoted, 64)?;
     let patches = engine.plan_paste_patches(
         &table,
-        ViewRank(0),
-        0,
+        engine.current_token(),
+        (ViewRank(0), 0),
         &parsed,
         DuplicateTargetPolicy::RejectConflict,
+        SyntheticRowPastePolicy::Reject,
     )?;
     effects.clear();
     engine.submit_paste_write(patches, true, &mut effects)?;

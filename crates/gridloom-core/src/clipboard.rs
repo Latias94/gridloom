@@ -11,7 +11,7 @@ use core::fmt::Write as _;
 use crate::column::{ColumnDef, ColumnFlags, SolvedColumns};
 use crate::edit::{CellPatch, DuplicateTargetPolicy, dedup_batch_patches};
 use crate::error::{CapacityError, CapacityKind, GridError, PlanError};
-use crate::id::{ViewRank, WriteTarget};
+use crate::id::{DisplayKey, FrameToken, ViewRank, WriteTarget};
 use crate::pipeline::PreparedView;
 use crate::selection::CellRange;
 use crate::source::{CellValue, DataSource, OwnedValue, Read};
@@ -482,6 +482,7 @@ fn push_cell(
 pub(crate) fn export_view_range<F>(
     prepared: &PreparedView,
     solved: &SolvedColumns,
+    direction: crate::units::LayoutDirection,
     source: &dyn DataSource,
     range: CellRange,
     sink: &mut dyn ClipboardSink,
@@ -503,65 +504,106 @@ where
     let mut scratch: Vec<CellValue<'_>> = Vec::with_capacity(col_end - col_start);
     for rank in row_start..row_end {
         scratch.clear();
-        let Some(row_id) = prepared
+        let info = prepared
             .row_info(ViewRank(rank), Some(source))
-            .and_then(|info| info.row)
-        else {
-            return Err(GridError::IncompleteRead);
-        };
-        for col in &solved.cols[col_start..col_end] {
-            let Read::Value(cell) = source.cell(row_id, col.field) else {
-                return Err(GridError::IncompleteRead);
-            };
-            scratch.push(cell);
+            .ok_or(GridError::IncompleteRead)?;
+        match info.key {
+            DisplayKey::Gap { .. } => return Err(GridError::IncompleteRead),
+            DisplayKey::Group(_) | DisplayKey::Summary(_) => {
+                scratch.resize(col_end - col_start, CellValue::Null);
+            }
+            DisplayKey::Data(_) => {
+                let row = info.row.ok_or(GridError::IncompleteRead)?;
+                for visual in col_start..col_end {
+                    let display = solved
+                        .visual_to_display(visual, direction)
+                        .expect("visual column in range");
+                    let Read::Value(cell) = source.cell(row, solved.cols[display].field) else {
+                        return Err(GridError::IncompleteRead);
+                    };
+                    scratch.push(cell);
+                }
+            }
         }
         write_row(&scratch, sink, rank + 1 == row_end)?;
     }
     Ok(())
 }
 
+/// How a paste advances when its visual destination is a group header or an external summary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyntheticRowPastePolicy {
+    #[default]
+    Reject,
+    SkipRowKeepInput,
+    SkipRowConsumeInput,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PasteView<'a> {
+    pub(crate) prepared: &'a PreparedView,
+    pub(crate) solved: &'a SolvedColumns,
+    pub(crate) columns: &'a [ColumnDef],
+    pub(crate) direction: crate::units::LayoutDirection,
+    pub(crate) token: FrameToken,
+}
+
 pub(crate) fn plan_view_paste_patches(
-    prepared: &PreparedView,
-    solved: &SolvedColumns,
-    columns: &[ColumnDef],
+    view: PasteView<'_>,
+    origin: FrameToken,
     source: &dyn DataSource,
     anchor: (ViewRank, u32),
     grid_cells: &[Vec<Box<str>>],
     policy: DuplicateTargetPolicy,
+    synthetic: SyntheticRowPastePolicy,
 ) -> Result<Vec<CellPatch>, GridError> {
-    let (anchor_rank, anchor_display_col) = anchor;
+    if origin != view.token {
+        return Err(PlanError::StaleFrameToken.into());
+    }
+    view.prepared.validate_lease(source)?;
+    let (anchor_rank, anchor_visual_col) = anchor;
     let caps = source.capabilities();
     if !caps.revisioned_write {
         return Err(PlanError::UnsupportedAtomicBatchWrite.into());
     }
     let mut patches = Vec::new();
-    for (dr, row_vals) in grid_cells.iter().enumerate() {
-        let Some(rank) = anchor_rank.0.checked_add(dr as u64) else {
-            break;
-        };
-        if rank >= prepared.row_count() {
+    let mut input = grid_cells.iter().peekable();
+    for rank in anchor_rank.0..view.prepared.row_count() {
+        if input.peek().is_none() {
             break;
         }
-        let Some(info) = prepared.row_info(ViewRank(rank), Some(source)) else {
+        let Some(info) = view.prepared.row_info(ViewRank(rank), Some(source)) else {
             return Err(GridError::IncompleteRead);
         };
-        if !info.key.is_writable() {
-            continue;
+        match info.key {
+            DisplayKey::Gap { .. } => return Err(GridError::IncompleteRead),
+            DisplayKey::Group(_) | DisplayKey::Summary(_) => {
+                match synthetic {
+                    SyntheticRowPastePolicy::Reject => return Err(GridError::InvalidInput),
+                    SyntheticRowPastePolicy::SkipRowKeepInput => {}
+                    SyntheticRowPastePolicy::SkipRowConsumeInput => {
+                        input.next();
+                    }
+                }
+                continue;
+            }
+            DisplayKey::Data(_) => {}
         }
         let Some(row_id) = info.row else {
             return Err(GridError::IncompleteRead);
         };
-        for (dc, text) in row_vals.iter().enumerate() {
-            let Some(col_idx) = (anchor_display_col as usize).checked_add(dc) else {
+        let row_vals = input.next().expect("nonempty input");
+        for (offset, text) in row_vals.iter().enumerate() {
+            let Some(col_idx) = (anchor_visual_col as usize)
+                .checked_add(offset)
+                .and_then(|visual| view.solved.visual_to_display(visual, view.direction))
+            else {
                 break;
             };
-            let Some(solved_col) = solved.cols.get(col_idx) else {
-                break;
-            };
-            let editable = columns
-                .iter()
-                .find(|c| c.id == solved_col.col_id)
-                .is_some_and(|c| c.flags.contains(ColumnFlags::EDITABLE));
+            let solved_col = view.solved.cols[col_idx];
+            let editable = view.columns[solved_col.schema_index]
+                .flags
+                .contains(ColumnFlags::EDITABLE);
             if !editable {
                 continue;
             }

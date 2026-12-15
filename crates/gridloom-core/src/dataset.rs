@@ -15,15 +15,18 @@ use anchor::{CapturedAnchor, resolve_for_height, resolve_in_previous};
 
 use crate::axis::{AnchorMode, HeightMutationStatus, RowAxis, RowMeasurementStore};
 use crate::error::{GridError, OverflowError, PlanError};
+use crate::geometry::VerticalLayout;
 use crate::id::{
-    DisplayKey, EditSessionId, FrameToken, MeasureTarget, MeasurementKey, OccurrenceId, RowId,
-    SourceId, ViewRank,
+    DisplayKey, EditSessionId, FrameToken, MeasureTarget, MeasurementKey, OccurrenceId, SourceId,
+    ViewRank,
 };
-use crate::pipeline::{CandidateExpansion, PreparedView, ViewEpochs, prepare_view_candidate};
+use crate::pipeline::{
+    CandidateExpansion, PinnedRowSpec, PreparedView, ViewEpochs, prepare_view_candidate,
+};
 use crate::plan::{PageRequestTracker, QuerySpec};
 use crate::selection::FocusTarget;
 use crate::source::{DataSource, SourceCapabilities, TreeTopologySource};
-use crate::units::SubPx;
+use crate::units::{SubPx, VerticalBand};
 
 pub(crate) const DEFAULT_PAGE_IN_FLIGHT: usize = 16;
 
@@ -118,16 +121,7 @@ fn locate_height_rank(
     source: Option<&dyn DataSource>,
     target: MeasureTarget,
 ) -> Option<ViewRank> {
-    prepared.locate_display_key(target.into()).or_else(|| {
-        let MeasureTarget::Data(occurrence) = target else {
-            return None;
-        };
-        if !prepared.is_identity_flat() {
-            return None;
-        }
-        let ordinal = source?.locate_row(RowId(occurrence.0))?;
-        (ordinal < prepared.row_count()).then_some(ViewRank(ordinal))
-    })
+    prepared.locate_key_with_source(target.into(), source)
 }
 
 /// Cohesive dataset-scoped state owned as one atomic unit once bound to a [`DataSource`].
@@ -139,6 +133,7 @@ pub(crate) struct BoundViewState {
     capabilities: SourceCapabilities,
     order_rev: OrderRevState,
     row_axis: RowAxis,
+    pinned_axes: [RowAxis; 2],
     measurements: RowMeasurementStore,
     scroll_anchor: Option<CapturedAnchor>,
     cached_focus_rank: Option<(FocusTarget, ViewRank)>,
@@ -220,6 +215,7 @@ pub(crate) struct PrepareContext<'a> {
     pub(crate) next_frame_id: u64,
     pub(crate) scroll_y: SubPx,
     pub(crate) viewport: AnchorViewport,
+    pub(crate) pinned_rows: [&'a [PinnedRowSpec]; 2],
 }
 
 /// Bundled reconciliation context for committing a [`PreparedCandidate`] atomically.
@@ -241,8 +237,18 @@ pub(crate) struct PreparedCandidate {
     capabilities: SourceCapabilities,
     prepared: PreparedView,
     row_axis: RowAxis,
+    pinned_axes: [RowAxis; 2],
     view_epoch: u64,
     anchor: Option<(ViewRank, CapturedAnchor)>,
+}
+
+impl PreparedCandidate {
+    pub(crate) fn vertical_layout(&self, layout: VerticalLayout) -> VerticalLayout {
+        layout.with_pinned_extents(
+            self.pinned_axes[0].total_extent().0,
+            self.pinned_axes[1].total_extent().0,
+        )
+    }
 }
 
 /// Single-authority dataset binding state machine (`Unbound` vs `Bound`).
@@ -305,6 +311,18 @@ impl BoundDataset {
             Self::Unbound(u) => &u.empty_axis,
             Self::Bound(b) => &b.row_axis,
         }
+    }
+
+    pub(crate) fn pinned_axes(&self) -> [Option<&RowAxis>; 2] {
+        match self {
+            Self::Unbound(_) => [None, None],
+            Self::Bound(bound) => [Some(&bound.pinned_axes[0]), Some(&bound.pinned_axes[1])],
+        }
+    }
+
+    pub(crate) fn pinned_extents(&self) -> [u64; 2] {
+        self.pinned_axes()
+            .map(|axis| axis.map_or(0, |axis| axis.total_extent().0))
     }
 
     pub(crate) fn page_tracker(&self) -> &PageRequestTracker {
@@ -370,17 +388,6 @@ impl BoundDataset {
         }
     }
 
-    pub(crate) fn locate_occurrence_rank(
-        &self,
-        source: Option<&dyn DataSource>,
-        occurrence: OccurrenceId,
-    ) -> Option<ViewRank> {
-        match self {
-            Self::Unbound(_) => None,
-            Self::Bound(b) => b.locate_occurrence_rank(source, occurrence),
-        }
-    }
-
     pub(crate) fn register_measurement_key(&mut self, key: MeasurementKey) -> bool {
         match self {
             Self::Unbound(u) => {
@@ -409,7 +416,8 @@ impl BoundDataset {
         source: Option<&dyn DataSource>,
         op: RowHeightOp,
         anchor_mode: AnchorMode,
-        viewport: AnchorViewport,
+        layout: &mut VerticalLayout,
+        max_sticky_depth: u8,
         scroll_y: &mut SubPx,
     ) -> Result<Option<HeightMutationStatus>, GridError> {
         if let (Self::Bound(b), Some(src)) = (&*self, source) {
@@ -522,10 +530,35 @@ impl BoundDataset {
                     }
                 };
                 let status = if let Some(rank) = locate_height_rank(&b.prepared, source, target) {
+                    let mut viewport = AnchorViewport {
+                        body_height: layout.body_height(),
+                        max_sticky_depth,
+                    };
                     let anchor = b
                         .compute_scroll_anchor(viewport, *scroll_y, source)
                         .map(|anchor| resolve_for_height(&b.prepared, source, anchor));
-                    b.row_axis.set_height(rank.0, target_height)?;
+                    match b.prepared.row_band(rank).expect("located row") {
+                        VerticalBand::Body => {
+                            b.row_axis
+                                .set_height(rank.0 - b.prepared.body_start(), target_height)?;
+                        }
+                        band => {
+                            let (axis, index) = if band == VerticalBand::PinnedTop {
+                                (&mut b.pinned_axes[0], rank.0)
+                            } else {
+                                (
+                                    &mut b.pinned_axes[1],
+                                    rank.0 - b.prepared.body_start() - b.prepared.body_count(),
+                                )
+                            };
+                            axis.set_height(index, target_height)?;
+                            *layout = layout.with_pinned_extents(
+                                b.pinned_axes[0].total_extent().0,
+                                b.pinned_axes[1].total_extent().0,
+                            );
+                            viewport.body_height = layout.body_height();
+                        }
+                    }
                     *scroll_y =
                         viewport.restore(&b.prepared, &b.row_axis, *scroll_y, anchor_mode, anchor);
                     b.capture_scroll_anchor(viewport, *scroll_y, source);
@@ -606,6 +639,7 @@ impl BoundDataset {
                 && (!ctx.query.sort.is_empty()
                     || ctx.query.filter.is_some()
                     || !ctx.query.group_by.is_empty()
+                    || ctx.pinned_rows.iter().any(|pins| !pins.is_empty())
                     || source.topology().is_some()));
 
         let next_view_epoch = if order_may_change || prev_view_epoch == 0 {
@@ -627,26 +661,39 @@ impl BoundDataset {
             &mut ctx.expansion,
         )?;
         prepared.reconcile_query_epoch(self.prepared(), data_changed);
+        prepared.install_pins(source, ctx.pinned_rows[0], ctx.pinned_rows[1])?;
         let row_count = prepared.row_count();
         let row_count_changed = prev_row_count.is_some_and(|prev| prev != row_count);
-        let final_view_epoch = if row_count_changed && next_view_epoch == prev_view_epoch {
-            prev_view_epoch.saturating_add(1)
-        } else {
-            next_view_epoch
-        };
+        let pins_changed = self
+            .prepared()
+            .is_some_and(|old| prepared.pin_order_changed(old));
+        let final_view_epoch =
+            if (row_count_changed || pins_changed) && next_view_epoch == prev_view_epoch {
+                prev_view_epoch.saturating_add(1)
+            } else {
+                next_view_epoch
+            };
         prepared.set_view_epoch(final_view_epoch);
 
         let default_h = self.default_row_height_subpx();
-        let mut overrides = Vec::new();
+        let mut overrides = [Vec::new(), Vec::new(), Vec::new()];
         if !source_changed {
             let add_height = |(target, height)| {
                 if height != default_h
                     && let Some(rank) = locate_height_rank(&prepared, Some(source), target)
                 {
-                    overrides
+                    let (band, index) = match prepared.row_band(rank).expect("located row") {
+                        VerticalBand::PinnedTop => (0, rank.0),
+                        VerticalBand::Body => (1, rank.0 - prepared.body_start()),
+                        VerticalBand::PinnedBottom => {
+                            (2, rank.0 - prepared.body_start() - prepared.body_count())
+                        }
+                        VerticalBand::Header => unreachable!(),
+                    };
+                    overrides[band]
                         .try_reserve(1)
                         .map_err(|_| OverflowError::RowCountLimit)?;
-                    overrides.push((rank.0, height));
+                    overrides[band].push((index, height));
                 }
                 Ok::<(), OverflowError>(())
             };
@@ -660,7 +707,15 @@ impl BoundDataset {
                     .try_for_each(add_height)?,
             }
         }
-        let row_axis = RowAxis::from_overrides(row_count, default_h, &overrides)?;
+        let row_axis = RowAxis::from_overrides(prepared.body_count(), default_h, &overrides[1])?;
+        let pinned_axes = [
+            RowAxis::from_overrides(prepared.body_start(), default_h, &overrides[0])?,
+            RowAxis::from_overrides(
+                row_count - prepared.body_start() - prepared.body_count(),
+                default_h,
+                &overrides[2],
+            )?,
+        ];
         let anchor = match self {
             Self::Bound(bound) if !source_changed => {
                 let old = &bound.prepared;
@@ -680,6 +735,7 @@ impl BoundDataset {
             capabilities: source.capabilities(),
             prepared,
             row_axis,
+            pinned_axes,
             view_epoch: final_view_epoch,
             anchor,
         })
@@ -705,6 +761,7 @@ impl BoundDataset {
                 capabilities: candidate.capabilities,
                 order_rev: candidate.incoming_order_rev,
                 row_axis: candidate.row_axis,
+                pinned_axes: candidate.pinned_axes,
                 measurements: fresh_measurements,
                 scroll_anchor: None,
                 cached_focus_rank: None,
@@ -737,6 +794,7 @@ impl BoundDataset {
                     b.capabilities = candidate.capabilities;
                     b.order_rev = candidate.incoming_order_rev;
                     b.row_axis = candidate.row_axis;
+                    b.pinned_axes = candidate.pinned_axes;
                     b.view_epoch = candidate.view_epoch;
                     b
                 }
@@ -770,6 +828,7 @@ impl BoundDataset {
                         capabilities: candidate.capabilities,
                         order_rev: candidate.incoming_order_rev,
                         row_axis: candidate.row_axis,
+                        pinned_axes: candidate.pinned_axes,
                         measurements,
                         scroll_anchor: None,
                         cached_focus_rank: None,
@@ -823,7 +882,7 @@ impl BoundDataset {
                     (cached_target == focus && rank.0 < b.prepared.row_count()).then_some(rank)
                 })
             });
-        if let Some(rank) = focus_rank {
+        if let Some(rank) = focus_rank.and_then(|rank| b.prepared.visual_to_body(rank)) {
             buf[len] = rank;
             len += 1;
         }
@@ -836,13 +895,14 @@ impl BoundDataset {
                         (sid == session_id && rank.0 < b.prepared.row_count()).then_some(rank)
                     })
                 });
-            if let Some(rank) = edit_rank
+            if let Some(rank) = edit_rank.and_then(|rank| b.prepared.visual_to_body(rank))
                 && (len == 0 || buf[0] != rank)
             {
                 buf[len] = rank;
                 len += 1;
             }
         }
+        buf[..len].sort_unstable();
         (buf, len)
     }
 

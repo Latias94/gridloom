@@ -164,7 +164,7 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
         hasher.write_i32(handle.phys_rect.x1);
     }
     for sticky in snapshot.sticky {
-        hasher.write_display_key(Some(sticky.key));
+        hasher.write_u64(sticky.group_id.0);
         hasher.write_i32(sticky.phys_y0);
         hasher.write_i32(sticky.phys_y1);
     }

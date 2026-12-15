@@ -109,8 +109,9 @@ pub mod sources;
 #[cfg(feature = "serde")]
 pub use layout_config::{
     ColumnLayoutEntry, LAYOUT_SNAPSHOT_VERSION, LayoutSnapshot, SerializedGroupSortPolicy,
-    SerializedMissingOrder, SerializedNullOrder, SerializedPinZone, SerializedSortDirection,
-    SerializedTextCollation, SortLayoutEntry, apply_layout, capture_layout,
+    SerializedLayoutDirection, SerializedMissingOrder, SerializedNullOrder, SerializedPinZone,
+    SerializedSortDirection, SerializedTextCollation, SortLayoutEntry, apply_layout,
+    capture_layout,
 };
 pub use sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
 
@@ -124,10 +125,11 @@ pub mod prelude {
         FilterOp, FrameBuffers, GridEngine, GridError, GridViewSnapshot, GroupId, GroupSortPolicy,
         GroupValue, HeaderId, HeightMutationStatus, HistoryBudget, HistoryOwner, HitHint,
         HitTarget, Input, KeyCode, LayoutDirection, Modifiers, NumericBound, OccurrenceId,
-        OwnedValue, ParentMatchPolicy, PinZone, PointerButton, PointerId, QuerySpec, Read,
-        RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection, SortKeySpec, SortSpec,
-        SourceId, SubPx, TableView, TreeTopologySource, TsvDialect, TxId, TypedValueKey,
-        VersionScope, ViewRank, Viewport, WidthPolicy, WriteOutcome,
+        OwnedValue, ParentMatchPolicy, PinZone, PinnedRowSpec, PointerButton, PointerId, QuerySpec,
+        Read, RecordVersion, ResizeEdge, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection, SortKeySpec,
+        SortSpec, SourceId, SubPx, SummaryId, SyntheticRowPastePolicy, TableView,
+        TreeTopologySource, TsvDialect, TxId, TypedValueKey, VersionScope, VerticalBand,
+        VerticalLayout, ViewRank, Viewport, WidthPolicy, WriteOutcome,
     };
 }
 
@@ -318,6 +320,7 @@ mod tests {
         }));
         engine.set_group_by(vec![FieldId(1), FieldId(0)]).unwrap();
         engine.set_group_sort_policy(GroupSortPolicy::ByGroupValue(SortDirection::Descending));
+        engine.set_direction(LayoutDirection::Rtl);
 
         let snap = capture_layout(&engine);
         let encoded = serde_json::to_string(&snap).unwrap();
@@ -339,6 +342,7 @@ mod tests {
         assert_eq!(k.collation, TextCollation::UnicodeLowercaseInsensitive);
         assert_eq!(k.compare_id, 7);
         assert_eq!(restored.query().group_by, [FieldId(1), FieldId(0)]);
+        assert_eq!(restored.viewport().direction, LayoutDirection::Rtl);
         assert_eq!(
             restored.query().group_sort,
             GroupSortPolicy::ByGroupValue(SortDirection::Descending)

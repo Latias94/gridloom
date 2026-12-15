@@ -241,6 +241,7 @@ pub struct SolvedColumn {
     pub effective_pin: PinZone,
     pub width_subpx: u32,
     pub display_index: u32,
+    pub schema_index: usize,
     pub resizable: bool,
 }
 
@@ -293,6 +294,7 @@ impl SolvedColumns {
 #[derive(Clone, Copy)]
 struct WidthCandidate<'a> {
     def: &'a ColumnDef,
+    schema_index: usize,
     width: u32,
     pin: PinZone,
     weight: u16,
@@ -310,7 +312,7 @@ pub fn solve_column_widths(
     let mut overrides = BTreeMap::new();
     overrides.extend(manual_overrides.iter().copied());
     let mut candidates = Vec::new();
-    for def in cols {
+    for (schema_index, def) in cols.iter().enumerate() {
         if !ids.insert(def.id) {
             return Err(TopologyError::DuplicateColumn(def.id).into());
         }
@@ -331,6 +333,7 @@ pub fn solve_column_widths(
         };
         candidates.push(WidthCandidate {
             def,
+            schema_index,
             width: width.clamp(def.min_subpx, def.max_subpx),
             pin: def.pin,
             weight,
@@ -366,6 +369,7 @@ pub fn solve_column_widths(
             effective_pin: candidate.pin,
             width_subpx: candidate.width,
             display_index: display_index as u32,
+            schema_index: candidate.schema_index,
             resizable: candidate.def.flags.contains(ColumnFlags::RESIZABLE),
         });
     }
@@ -645,19 +649,20 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        grid.move_column_relative(ColId(0), ColId(5), true, LayoutDirection::Rtl)
-            .unwrap();
+        grid.set_direction(LayoutDirection::Rtl);
+        grid.move_column_relative(ColId(0), ColId(5), true).unwrap();
         assert_eq!(order(&grid, LayoutDirection::Rtl), [1, 4, 0, 5, 3]);
-        grid.move_column_relative(ColId(0), ColId(5), true, LayoutDirection::Ltr)
-            .unwrap();
+        grid.set_direction(LayoutDirection::Ltr);
+        grid.move_column_relative(ColId(0), ColId(5), true).unwrap();
         assert_eq!(order(&grid, LayoutDirection::Ltr), [1, 4, 0, 5, 3]);
-        grid.move_column_relative(ColId(1), ColId(4), false, LayoutDirection::Rtl)
+        grid.set_direction(LayoutDirection::Rtl);
+        grid.move_column_relative(ColId(1), ColId(4), false)
             .unwrap();
         assert_eq!(order(&grid, LayoutDirection::Rtl), [4, 1, 5, 0, 3]);
         let before = grid.epochs();
         for target in [ColId(2), ColId(3), ColId(99)] {
             assert_eq!(
-                grid.move_column_relative(ColId(0), target, true, LayoutDirection::Rtl),
+                grid.move_column_relative(ColId(0), target, true),
                 Err(GridError::InvalidInput)
             );
         }

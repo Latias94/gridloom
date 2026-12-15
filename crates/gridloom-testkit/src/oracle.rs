@@ -1,6 +1,6 @@
 //! Slow brute-force reference oracles for verifying `RowAxis` and pixel-exact geometry/hit testing.
 
-use gridloom_core::{GridViewSnapshot, HitTarget, RowAxis, SubPx};
+use gridloom_core::{GridViewSnapshot, HitTarget, RowAxis, RowIdentityMode, SubPx, VerticalBand};
 
 /// Standard DPI scale matrix required across all visual and geometry gates.
 pub const DPI_SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
@@ -95,7 +95,7 @@ impl LinearAxisOracle {
 
 /// Independent linear scan oracle for pixel-exact hit testing.
 ///
-/// Mirrors strict priority: `ResizeHandle > Header > StickyGroup > BodyCell > Empty`.
+/// Scans already projected rectangles (see `geometry_reference` for independent layout).
 pub fn pixel_hit_oracle(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i32) -> HitTarget {
     let token = snapshot.token;
     let Some((pane_idx, _)) = snapshot
@@ -114,6 +114,7 @@ pub fn pixel_hit_oracle(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i3
                     token,
                     col_id: handle.col_id,
                     pin: handle.pin,
+                    edge: handle.edge,
                 };
             }
         }
@@ -130,15 +131,34 @@ pub fn pixel_hit_oracle(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i3
         return HitTarget::Empty;
     }
 
-    if phys_y < snapshot.body_clip_y.0 || phys_y >= snapshot.body_clip_y.1 {
+    let Some((band, _, rows)) = [
+        (
+            VerticalBand::PinnedTop,
+            snapshot.pinned_top_clip_y,
+            snapshot.pinned_top_rows,
+        ),
+        (
+            VerticalBand::PinnedBottom,
+            snapshot.pinned_bottom_clip_y,
+            snapshot.pinned_bottom_rows,
+        ),
+        (VerticalBand::Body, snapshot.body_clip_y, snapshot.rows),
+    ]
+    .into_iter()
+    .find(|(_, (start, end), _)| (*start..*end).contains(&phys_y)) else {
         return HitTarget::Empty;
-    }
+    };
 
-    for sticky in snapshot.sticky {
+    for sticky in snapshot
+        .sticky
+        .iter()
+        .filter(|_| band == VerticalBand::Body)
+    {
         if phys_y >= sticky.phys_y0 && phys_y < sticky.phys_y1 {
             return HitTarget::StickyGroup {
                 token,
-                key: sticky.key,
+                group_id: sticky.group_id,
+                rank: sticky.rank,
                 depth: sticky.depth,
             };
         }
@@ -146,7 +166,7 @@ pub fn pixel_hit_oracle(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i3
 
     let pane_cols =
         &snapshot.cols[snapshot.col_splits[pane_idx]..snapshot.col_splits[pane_idx + 1]];
-    for row in snapshot.rows {
+    for row in rows {
         if !row.visible || phys_y < row.phys_y0 || phys_y >= row.phys_y1 {
             continue;
         }
@@ -156,11 +176,20 @@ pub fn pixel_hit_oracle(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i3
             }
             return HitTarget::BodyCell {
                 token,
-                identity_mode: snapshot.identity_mode,
+                identity_mode: match (band, snapshot.identity_mode) {
+                    (
+                        VerticalBand::PinnedTop | VerticalBand::PinnedBottom,
+                        RowIdentityMode::IdentityFlat,
+                    ) => RowIdentityMode::Materialized,
+                    (_, mode) => mode,
+                },
                 pin: col.pin,
+                band,
                 rank: row.rank,
                 key: row.key,
+                source_ordinal: row.source_ordinal,
                 display_col: col.display_col,
+                visual_col: col.visual_col,
                 col_id: col.col_id,
             };
         }
@@ -201,7 +230,8 @@ pub fn assert_watertight_snapshot(snapshot: &GridViewSnapshot<'_>) {
         let clip = snapshot.pane_clips[pane_idx];
         let pane_cols =
             &snapshot.cols[snapshot.col_splits[pane_idx]..snapshot.col_splits[pane_idx + 1]];
-        let visible_cols: Vec<_> = pane_cols.iter().filter(|c| c.visible).collect();
+        let mut visible_cols: Vec<_> = pane_cols.iter().filter(|c| c.visible).collect();
+        visible_cols.sort_unstable_by_key(|col| col.visual_col);
         for c in &visible_cols {
             assert!(
                 c.phys_x0 < c.phys_x1,
@@ -215,7 +245,7 @@ pub fn assert_watertight_snapshot(snapshot: &GridViewSnapshot<'_>) {
                 pair[0].phys_x1 <= pair[1].phys_x0,
                 "overlapping visible cols in pane {pane_idx}"
             );
-            if pair[0].display_col + 1 == pair[1].display_col {
+            if pair[0].visual_col + 1 == pair[1].visual_col {
                 assert_eq!(
                     pair[0].phys_x1, pair[1].phys_x0,
                     "watertight col seam broken in pane {pane_idx} between col {} and {}",

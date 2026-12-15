@@ -8,11 +8,12 @@ use core::ops::{BitOr, BitOrAssign};
 
 use crate::edit::{HistoryConflict, WriteOutcome};
 use crate::error::{CapacityError, CapacityKind};
+use crate::geometry::VerticalLayout;
 use crate::id::{
-    ColId, DisplayKey, EditSessionId, FieldId, FrameToken, OccurrenceId, PointerId, RecordVersion,
-    RequestId, RowId, TxId, ViewRank, VisualOrigin, WriteTarget,
+    ColId, DisplayKey, EditSessionId, FieldId, FrameToken, GroupId, OccurrenceId, PointerId,
+    RecordVersion, RequestId, RowId, TxId, ViewRank, VisualOrigin, WriteTarget,
 };
-use crate::units::PinZone;
+use crate::units::{LayoutDirection, PinZone, ResizeEdge, VerticalBand};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Modifiers(pub u8);
@@ -99,6 +100,7 @@ pub enum HitHint {
         token: FrameToken,
         col_id: ColId,
         pin: PinZone,
+        edge: ResizeEdge,
         current_width_subpx: u32,
     },
     Header {
@@ -111,13 +113,21 @@ pub enum HitHint {
         token: FrameToken,
         occurrence: OccurrenceId,
     },
-    BodyCell {
+    GroupHeader {
         token: FrameToken,
+        group_id: GroupId,
+        rank: ViewRank,
+        depth: u16,
+        sticky: bool,
+    },
+    Cell {
+        token: FrameToken,
+        band: VerticalBand,
         rank: ViewRank,
         key: DisplayKey,
-        row: RowId,
-        version: RecordVersion,
-        display_col: u32,
+        row: Option<RowId>,
+        version: Option<RecordVersion>,
+        visual_col: u32,
         col_id: ColId,
         field: FieldId,
         editable: bool,
@@ -132,7 +142,8 @@ impl HitHint {
             Self::ResizeHandle { token, .. }
             | Self::Header { token, .. }
             | Self::TreeChevron { token, .. }
-            | Self::BodyCell { token, .. } => Some(token),
+            | Self::GroupHeader { token, .. }
+            | Self::Cell { token, .. } => Some(token),
         }
     }
 }
@@ -141,6 +152,10 @@ impl HitHint {
 pub struct ReduceContext {
     pub token: FrameToken,
     pub col_order_epoch: u64,
+    pub direction: LayoutDirection,
+    pub vertical_layout: VerticalLayout,
+    pub band: VerticalBand,
+    pub group_expanded: bool,
     pub row_count: u64,
     pub col_count: u32,
     pub center_x0_subpx: i64,
@@ -155,6 +170,10 @@ impl Default for ReduceContext {
         Self {
             token: FrameToken::default(),
             col_order_epoch: 0,
+            direction: LayoutDirection::Ltr,
+            vertical_layout: VerticalLayout::default(),
+            band: VerticalBand::Body,
+            group_expanded: true,
             row_count: 0,
             col_count: 0,
             center_x0_subpx: 0,
@@ -166,12 +185,23 @@ impl Default for ReduceContext {
 }
 
 impl ReduceContext {
+    pub(crate) fn visual_order(&self) -> (u64, u64, LayoutDirection) {
+        (self.token.view_epoch, self.col_order_epoch, self.direction)
+    }
+
     pub(crate) fn cell_position(&self) -> Option<(u64, u32)> {
         match self.hit {
-            HitHint::BodyCell {
-                rank, display_col, ..
-            } if rank.0 < self.row_count && display_col < self.col_count => {
-                Some((rank.0, display_col))
+            HitHint::Cell {
+                rank,
+                visual_col,
+                band,
+                ..
+            } if band == self.band
+                && band != VerticalBand::Header
+                && rank.0 < self.row_count
+                && visual_col < self.col_count =>
+            {
+                Some((rank.0, visual_col))
             }
             _ => None,
         }
@@ -341,6 +371,10 @@ pub enum Effect {
     ToggleExpand {
         occurrence: OccurrenceId,
     },
+    SetGroupExpanded {
+        group_id: GroupId,
+        expanded: bool,
+    },
     HostUndoRequest,
     HostRedoRequest,
     HistoryConflict(HistoryConflict),
@@ -377,6 +411,10 @@ impl EffectQueue {
 
     pub fn clear(&mut self) {
         self.items.clear();
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
     }
 
     pub fn try_push_slice(&mut self, batch: &[Effect]) -> Result<(), CapacityError> {

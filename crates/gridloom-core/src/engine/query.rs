@@ -288,12 +288,12 @@ impl GridEngine {
         source: Option<&dyn DataSource>,
         op: RowHeightOp,
     ) -> Result<Option<HeightMutationStatus>, GridError> {
-        let viewport = self.anchor_viewport();
         let status = self.dataset.mutate_row_height(
             source,
             op,
             self.anchor_mode,
-            viewport,
+            &mut self.vertical_layout,
+            self.viewport.sticky_depth(),
             &mut self.viewport.scroll_y,
         )?;
         if status.is_some() {
@@ -302,7 +302,7 @@ impl GridEngine {
         Ok(status)
     }
 
-    /// Synchronizes source identity, materializes [`PreparedView`], updates [`RowAxis`], and
+    /// Synchronizes source identity, materializes [`PreparedView`], updates [`RowAxis`](crate::RowAxis), and
     /// reconciles scroll anchoring **transactionally**: if preparation fails for any reason,
     /// the prior source's view, selection, history, and in-flight writes remain 100% intact.
     pub fn prepare(
@@ -362,6 +362,7 @@ impl GridEngine {
                 next_frame_id,
                 scroll_y: self.viewport.scroll_y,
                 viewport: self.anchor_viewport(),
+                pinned_rows: [&self.pinned_rows[0], &self.pinned_rows[1]],
             },
         )?;
 
@@ -382,6 +383,7 @@ impl GridEngine {
         self.expansion_policy_dirty = false;
         self.frame_id = next_frame_id;
         self.view_dirty = false;
+        self.vertical_layout = candidate.vertical_layout(self.vertical_layout);
 
         let viewport = self.anchor_viewport();
         let focus = self.interaction.selection.focus;
@@ -402,6 +404,7 @@ impl GridEngine {
             &mut self.viewport.scroll_y,
         );
         self.clamp_scroll();
+        self.refresh_resident_ranks(Some(source));
         let query_epoch = self.dataset.query_epoch();
         if self
             .interaction
@@ -412,9 +415,11 @@ impl GridEngine {
         {
             self.interaction.selection.all_matching = None;
         }
-        self.interaction
-            .selection
-            .on_view_or_columns_changed(self.dataset.view_epoch(), self.layout.col_order_epoch());
+        self.interaction.selection.on_view_or_columns_changed(
+            self.dataset.view_epoch(),
+            self.layout.col_order_epoch(),
+            self.viewport.direction,
+        );
         Ok(self.dataset.prepared().expect("just committed"))
     }
 }

@@ -18,13 +18,11 @@ use crate::edit::{HistoryOwner, VersionScope};
 use crate::error::{CapacityError, GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
-    Viewport, compute_frame_requirements, hit_test as raw_hit_test,
+    VerticalLayout, Viewport, compute_frame_requirements, hit_test as raw_hit_test,
     project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
 };
 use crate::group::{DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner};
-use crate::id::{
-    ColId, DisplayKey, EditSessionId, FrameToken, OccurrenceId, RowId, ViewRank, WriteTarget,
-};
+use crate::id::{ColId, DisplayKey, EditSessionId, FrameToken, RowId, ViewRank, WriteTarget};
 use crate::interaction::{
     DirtyFlags, Effect, EffectQueue, HitHint, Input, InteractionState, ReduceContext,
 };
@@ -32,12 +30,12 @@ use crate::layout_state::{
     ColumnLayoutState, DEFAULT_MIN_CENTER_SUBPX, LayoutMutation, next_view_instance_id,
     validate_hit_against_prepared,
 };
-use crate::pipeline::{PreparedView, RemoteTreeBudgets, ViewEpochs};
+use crate::pipeline::{PinnedRowSpec, PreparedView, RemoteTreeBudgets, ViewEpochs};
 use crate::plan::{PageRequestTracker, QuerySpec};
 use crate::selection::{CellRange, FocusTarget};
-use crate::source::{DataSource, OwnedValue, Read};
+use crate::source::{DataSource, OwnedValue};
 use crate::tree::{ExpandDepth, TreeExpansionState};
-use crate::units::{LayoutDirection, PinZone, SUBPX_PER_PX, SubPx};
+use crate::units::{LayoutDirection, PinZone, SUBPX_PER_PX, SubPx, VerticalBand};
 
 const DEFAULT_HANDLE_HALF_WIDTH_SUBPX: u32 = 4 * SUBPX_PER_PX;
 const DEFAULT_CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -62,6 +60,11 @@ pub struct GridEngine {
     dataset: BoundDataset,
     anchor_mode: AnchorMode,
     viewport: Viewport,
+    vertical_layout: VerticalLayout,
+    pinned_rows: [Vec<PinnedRowSpec>; 2],
+    resident_keys: Vec<DisplayKey>,
+    resident_ranks: Vec<ViewRank>,
+    cancelled_gesture: crate::gesture::GestureFsm,
     resize_handle_half_width_subpx: u32,
     interaction: InteractionState,
     view_dirty: bool,
@@ -80,6 +83,13 @@ impl GridEngine {
         let layout =
             ColumnLayoutState::new(columns, viewport.width_subpx, DEFAULT_MIN_CENTER_SUBPX)?;
         let dataset = BoundDataset::new(default_row_height_subpx)?;
+        let vertical_layout = VerticalLayout::new(
+            viewport.height_subpx,
+            u64::from(layout.compiled_headers().depth)
+                * u64::from(viewport.header_row_height_subpx),
+            0,
+            0,
+        );
         Ok(Self {
             instance_id: next_view_instance_id(),
             layout,
@@ -94,6 +104,11 @@ impl GridEngine {
             dataset,
             anchor_mode: AnchorMode::Anchor,
             viewport,
+            vertical_layout,
+            pinned_rows: [Vec::new(), Vec::new()],
+            resident_keys: Vec::new(),
+            resident_ranks: Vec::new(),
+            cancelled_gesture: crate::gesture::GestureFsm::Idle,
             resize_handle_half_width_subpx: DEFAULT_HANDLE_HALF_WIDTH_SUBPX,
             interaction: InteractionState::new_for_engine(
                 HistoryOwner::Host,
@@ -131,8 +146,9 @@ impl GridEngine {
     pub fn with_header_groups(mut self, groups: Vec<ColumnGroup>) -> Result<Self, GridError> {
         if let Some(saved_scroll_x) = self.layout.set_header_groups(groups)? {
             self.viewport.scroll_x = saved_scroll_x;
-            self.clamp_scroll();
         }
+        self.refresh_vertical_layout();
+        self.clamp_scroll();
         self.frame_id = self.frame_id.saturating_add(1);
         Ok(self)
     }
@@ -202,6 +218,82 @@ impl GridEngine {
 
     pub fn viewport(&self) -> Viewport {
         self.viewport
+    }
+
+    pub fn vertical_layout(&self) -> VerticalLayout {
+        self.vertical_layout
+    }
+
+    #[must_use]
+    pub fn with_direction(mut self, direction: LayoutDirection) -> Self {
+        self.set_direction(direction);
+        self
+    }
+
+    pub fn set_direction(&mut self, direction: LayoutDirection) {
+        if self.viewport.direction != direction {
+            self.viewport.direction = direction;
+            self.layout.bump_col_order_epoch();
+            self.finish_layout_mutation(LayoutMutation {
+                order_changed: true,
+                ..LayoutMutation::default()
+            });
+        }
+    }
+
+    /// Stages the top band for the next successful [`Self::prepare`]. Top wins over bottom.
+    /// Pinning data in a flat identity view requires `DataSource::locate_row`, or a row ID
+    /// equal to the source ordinal. A pin outside the prepared row order is omitted.
+    pub fn set_pinned_top_rows(&mut self, rows: Vec<PinnedRowSpec>) {
+        self.set_pinned_rows(0, rows);
+    }
+
+    /// Stages the bottom band for the next successful [`Self::prepare`].
+    pub fn set_pinned_bottom_rows(&mut self, rows: Vec<PinnedRowSpec>) {
+        self.set_pinned_rows(1, rows);
+    }
+
+    fn set_pinned_rows(&mut self, band: usize, rows: Vec<PinnedRowSpec>) {
+        if self.pinned_rows[band] != rows {
+            self.pinned_rows[band] = rows;
+            self.view_dirty = true;
+        }
+    }
+
+    /// Keeps additional body rows in projected buffers without changing their position or clip.
+    /// Identity-flat data keys that need a read lease resolve at the next [`Self::prepare`].
+    pub fn set_resident_keys(&mut self, keys: Vec<DisplayKey>) {
+        self.resident_keys = keys;
+        self.refresh_resident_ranks(None);
+        self.frame_id = self.frame_id.saturating_add(1);
+    }
+
+    /// Resolves host residents immediately, including identity-flat data keys.
+    pub fn set_resident_keys_with_source(
+        &mut self,
+        source: &dyn DataSource,
+        keys: Vec<DisplayKey>,
+    ) -> Result<(), PlanError> {
+        self.prepared()
+            .ok_or(PlanError::DirtyView)?
+            .validate_lease(source)?;
+        self.resident_keys = keys;
+        self.refresh_resident_ranks(Some(source));
+        self.frame_id = self.frame_id.saturating_add(1);
+        Ok(())
+    }
+
+    fn refresh_resident_ranks(&mut self, source: Option<&dyn DataSource>) {
+        self.resident_ranks.clear();
+        if let Some(view) = self.dataset.prepared() {
+            self.resident_ranks.extend(
+                self.resident_keys.iter().filter_map(|&key| {
+                    view.visual_to_body(view.locate_key_with_source(key, source)?)
+                }),
+            );
+            self.resident_ranks.sort_unstable();
+            self.resident_ranks.dedup();
+        }
     }
 
     pub fn interaction(&self) -> &InteractionState {
@@ -290,8 +382,11 @@ impl GridEngine {
             return false;
         }
         self.interaction.selection.ranges.begin(
-            self.dataset.view_epoch(),
-            self.layout.col_order_epoch(),
+            (
+                self.dataset.view_epoch(),
+                self.layout.col_order_epoch(),
+                self.viewport.direction,
+            ),
             row,
             col,
             additive,
@@ -334,8 +429,11 @@ impl GridEngine {
             return false;
         }
         self.interaction.selection.ranges.extend(
-            self.dataset.view_epoch(),
-            self.layout.col_order_epoch(),
+            (
+                self.dataset.view_epoch(),
+                self.layout.col_order_epoch(),
+                self.viewport.direction,
+            ),
             row,
             col,
         )
@@ -392,21 +490,20 @@ impl GridEngine {
         self.layout.col_order_epoch()
     }
 
-    fn viewport_body_height_subpx(&self) -> u64 {
-        let height = u64::from(self.viewport.height_subpx);
-        let depth = u64::from(self.layout.compiled_headers().depth);
-        let header_end = (depth * u64::from(self.viewport.header_row_height_subpx)).min(height);
-        let body_start =
-            (header_end + u64::from(self.viewport.pinned_top_height_subpx)).min(height);
-        let body_end = height
-            .saturating_sub(u64::from(self.viewport.pinned_bottom_height_subpx))
-            .max(body_start);
-        body_end - body_start
+    fn refresh_vertical_layout(&mut self) {
+        let [top, bottom] = self.dataset.pinned_extents();
+        self.vertical_layout = VerticalLayout::new(
+            self.viewport.height_subpx,
+            u64::from(self.layout.compiled_headers().depth)
+                * u64::from(self.viewport.header_row_height_subpx),
+            top,
+            bottom,
+        );
     }
 
     fn anchor_viewport(&self) -> AnchorViewport {
         AnchorViewport {
-            body_height: self.viewport_body_height_subpx(),
+            body_height: self.vertical_layout.body_height(),
             max_sticky_depth: self.viewport.sticky_depth(),
         }
     }
@@ -424,7 +521,7 @@ impl GridEngine {
             .saturating_sub(center_window);
         self.viewport.scroll_x = SubPx(self.viewport.scroll_x.0.min(max_x));
 
-        let body_h = self.viewport_body_height_subpx();
+        let body_h = self.vertical_layout.body_height();
         let max_y = self
             .dataset
             .row_axis()
@@ -436,16 +533,43 @@ impl GridEngine {
 
     fn finish_layout_mutation(&mut self, mutation: LayoutMutation) {
         self.frame_id = self.frame_id.saturating_add(1);
+        let mut restored_scroll_x = mutation.restored_scroll_x;
         if mutation.order_changed {
+            self.cancel_layout_gesture();
+            let preview_scroll = self
+                .layout
+                .invalidate_resize_gestures(self.interaction.next_resize_id());
+            restored_scroll_x = restored_scroll_x.or(preview_scroll);
             self.interaction.selection.on_view_or_columns_changed(
                 self.dataset.view_epoch(),
                 self.layout.col_order_epoch(),
+                self.viewport.direction,
             );
         }
-        if let Some(saved_scroll_x) = mutation.restored_scroll_x {
+        if let Some(saved_scroll_x) = restored_scroll_x {
             self.viewport.scroll_x = saved_scroll_x;
         }
+        self.refresh_vertical_layout();
         self.clamp_scroll();
+    }
+
+    fn cancel_layout_gesture(&mut self) {
+        if self.interaction.gesture != crate::gesture::GestureFsm::Idle {
+            self.cancelled_gesture = core::mem::take(&mut self.interaction.gesture);
+        }
+        self.interaction.clear_pending_nav_focus();
+    }
+
+    /// Delivers pointer release and tick cancellation after a direction or pin-layout change.
+    /// The next [`Self::reduce`] also delivers them if the host has not flushed them yet.
+    pub fn flush_layout_effects(&mut self, effects: &mut EffectQueue) -> Result<(), CapacityError> {
+        if self.cancelled_gesture != crate::gesture::GestureFsm::Idle {
+            let mut staged = crate::gesture::StagedEffects::from([Effect::NeedsRedraw]);
+            self.cancelled_gesture.stage_release(&mut staged);
+            effects.try_push_slice(staged.as_slice())?;
+            self.cancelled_gesture = crate::gesture::GestureFsm::Idle;
+        }
+        Ok(())
     }
 
     /// Updates viewport parameters, re-solving column widths if the width changed.
@@ -454,28 +578,28 @@ impl GridEngine {
             return Ok(());
         }
         let width_changed = viewport.width_subpx != self.viewport.width_subpx;
+        let direction_changed = viewport.direction != self.viewport.direction;
         let explicit_scroll_x = viewport.scroll_x != self.viewport.scroll_x;
         let layout_changed = width_changed
             || viewport.height_subpx != self.viewport.height_subpx
             || viewport.scale != self.viewport.scale
-            || viewport.header_row_height_subpx != self.viewport.header_row_height_subpx
-            || viewport.pinned_top_height_subpx != self.viewport.pinned_top_height_subpx
-            || viewport.pinned_bottom_height_subpx != self.viewport.pinned_bottom_height_subpx;
-        if width_changed {
-            let mut mutation = self
-                .layout
-                .on_viewport_width_changed(viewport.width_subpx)?;
-            self.viewport = viewport;
-            if explicit_scroll_x {
-                mutation.restored_scroll_x = None;
-            }
-            self.finish_layout_mutation(mutation);
+            || viewport.header_row_height_subpx != self.viewport.header_row_height_subpx;
+        let mut mutation = if width_changed {
+            self.layout
+                .on_viewport_width_changed(viewport.width_subpx)?
         } else {
-            self.viewport = viewport;
-            if layout_changed {
-                self.layout.bump_layout_epoch();
-            }
-            self.frame_id = self.frame_id.saturating_add(1);
+            LayoutMutation::default()
+        };
+        if direction_changed && !mutation.order_changed {
+            self.layout.bump_col_order_epoch();
+            mutation.order_changed = true;
+        } else if layout_changed && !mutation.layout_changed {
+            self.layout.bump_layout_epoch();
+        }
+        self.viewport = viewport;
+        self.finish_layout_mutation(mutation);
+        if explicit_scroll_x {
+            self.viewport.scroll_x = viewport.scroll_x;
             self.clamp_scroll();
         }
         self.dataset
@@ -529,10 +653,28 @@ impl GridEngine {
             self.viewport.scroll_x,
             None,
         )? {
+            self.finish_width_preview();
+        }
+        Ok(())
+    }
+
+    fn finish_width_preview(&mut self) {
+        if self.layout.preview_order_diverged()
+            && matches!(
+                self.interaction.gesture,
+                crate::gesture::GestureFsm::ResizingCol { .. }
+                    | crate::gesture::GestureFsm::BoxSelecting { .. }
+            )
+        {
+            self.layout.bump_col_order_epoch();
+            self.finish_layout_mutation(LayoutMutation {
+                order_changed: true,
+                ..LayoutMutation::default()
+            });
+        } else {
             self.frame_id = self.frame_id.saturating_add(1);
             self.clamp_scroll();
         }
-        Ok(())
     }
 
     /// Cancels any active live column resize preview, losslessly restoring `Flex`, `Auto`,
@@ -612,13 +754,12 @@ impl GridEngine {
         source: ColId,
         target: ColId,
         before_visual: bool,
-        direction: LayoutDirection,
     ) -> Result<(), GridError> {
         let mutation = self.layout.move_column_relative(
             source,
             target,
             before_visual,
-            direction,
+            self.viewport.direction,
             self.viewport.width_subpx,
         )?;
         if mutation.layout_changed {
@@ -627,7 +768,7 @@ impl GridEngine {
         Ok(())
     }
 
-    fn current_token(&self) -> FrameToken {
+    pub fn current_token(&self) -> FrameToken {
         self.dataset
             .current_token(self.instance_id, self.layout.layout_epoch(), self.frame_id)
     }
@@ -639,6 +780,7 @@ impl GridEngine {
         let ranges = &self.interaction.selection.ranges;
         if ranges.view_epoch == self.dataset.view_epoch()
             && ranges.col_order_epoch == self.layout.col_order_epoch()
+            && ranges.direction == self.viewport.direction
         {
             (&ranges.stack, ranges.current)
         } else {
@@ -656,24 +798,37 @@ impl GridEngine {
             .collect_pinned_residents(self.interaction.selection.focus, edit_info)
     }
 
-    /// Computes exact zero-allocation buffer requirements for the current frame.
+    fn projection_input<'a>(
+        &'a self,
+        interaction_residents: &'a [ViewRank],
+    ) -> ProjectionInput<'a> {
+        let headers = self.layout.compiled_headers();
+        let [pinned_top_axis, pinned_bottom_axis] = self.dataset.pinned_axes();
+        ProjectionInput {
+            token: self.current_token(),
+            rows: self.dataset.row_axis(),
+            columns: self.layout.solved_columns(),
+            headers: (headers.depth > 0).then_some(headers),
+            viewport: self.viewport,
+            vertical_layout: self.vertical_layout,
+            pinned_top_axis,
+            pinned_bottom_axis,
+            pinned_resident_ranks: &self.resident_ranks,
+            interaction_residents,
+            group_spans: self.prepared().and_then(PreparedView::group_spans),
+            resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
+        }
+    }
+
+    /// Computes the current buffer requirements without allocating, reserving up to nine
+    /// fragments per logical selection.
     pub fn frame_requirements(&self) -> Result<FrameRequirements, OverflowError> {
         let (pinned_buf, pinned_len) = self.pinned_residents();
         let (sel_stack, sel_current) = self.active_selection_ranges();
         let selection_count = sel_stack
             .len()
             .saturating_add(usize::from(sel_current.is_some()));
-        let headers = self.layout.compiled_headers();
-        let input = ProjectionInput {
-            token: self.current_token(),
-            rows: self.dataset.row_axis(),
-            columns: self.layout.solved_columns(),
-            headers: (headers.depth > 0).then_some(headers),
-            viewport: self.viewport,
-            pinned_resident_ranks: &pinned_buf[..pinned_len],
-            group_spans: self.prepared().and_then(PreparedView::group_spans),
-            resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
-        };
+        let input = self.projection_input(&pinned_buf[..pinned_len]);
         compute_frame_requirements(&input, selection_count)
     }
 
@@ -686,17 +841,7 @@ impl GridEngine {
     ) -> Result<GridViewSnapshot<'b>, GridError> {
         let (pinned_buf, pinned_len) = self.pinned_residents();
         let (sel_stack, sel_current) = self.active_selection_ranges();
-        let headers = self.layout.compiled_headers();
-        let input = ProjectionInput {
-            token: self.current_token(),
-            rows: self.dataset.row_axis(),
-            columns: self.layout.solved_columns(),
-            headers: (headers.depth > 0).then_some(headers),
-            viewport: self.viewport,
-            pinned_resident_ranks: &pinned_buf[..pinned_len],
-            group_spans: self.prepared().and_then(PreparedView::group_spans),
-            resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
-        };
+        let input = self.projection_input(&pinned_buf[..pinned_len]);
         project_into_with_view_and_selections(
             &input,
             self.dataset.prepared(),
@@ -718,12 +863,7 @@ impl GridEngine {
         hit: HitTarget,
     ) -> Result<Option<ResolvedHit>, PlanError> {
         let current = self.current_token();
-        if let HitTarget::BodyCell { token, .. } = hit
-            && token != current
-        {
-            return Err(PlanError::StaleFrameToken);
-        }
-        validate_hit_against_prepared(self.dataset.prepared(), &hit)?;
+        validate_hit_against_prepared(self.dataset.prepared(), hit, current, source)?;
         raw_resolve_hit(source, hit, current)
     }
 
@@ -744,9 +884,24 @@ impl GridEngine {
         }
         let target = raw_hit_test(snapshot, phys_x, phys_y);
         match target {
-            HitTarget::Empty | HitTarget::StickyGroup { .. } => Ok(HitHint::Empty),
+            HitTarget::Empty => Ok(HitHint::Empty),
+            HitTarget::StickyGroup {
+                token,
+                group_id,
+                rank,
+                depth,
+            } => Ok(HitHint::GroupHeader {
+                token,
+                group_id,
+                rank,
+                depth,
+                sticky: true,
+            }),
             HitTarget::ResizeHandle {
-                token, col_id, pin, ..
+                token,
+                col_id,
+                pin,
+                edge,
             } => {
                 let solved = self.layout.solved_columns();
                 let Some(idx) = solved.col_index_by_id(col_id) else {
@@ -760,13 +915,14 @@ impl GridEngine {
                     token,
                     col_id,
                     pin,
+                    edge,
                     current_width_subpx: solved_col.width_subpx,
                 })
             }
             HitTarget::Header {
                 token, kind, pin, ..
             } => match kind {
-                HeaderKind::Leaf(col_id) | HeaderKind::Placeholder(col_id) => {
+                HeaderKind::Leaf(col_id) => {
                     let solved = self.layout.solved_columns();
                     let display_col = solved
                         .col_index_by_id(col_id)
@@ -778,49 +934,62 @@ impl GridEngine {
                         display_col,
                     })
                 }
-                HeaderKind::Group(_) => Ok(HitHint::Empty),
+                HeaderKind::Group(_) | HeaderKind::Placeholder(_) => Ok(HitHint::Empty),
             },
             HitTarget::BodyCell {
-                token,
-                rank,
-                key,
-                display_col,
-                col_id,
-                ..
+                rank, display_col, ..
             } => {
-                validate_hit_against_prepared(self.dataset.prepared(), &target)?;
-                let Some(resolved) = raw_resolve_hit(source, target, current)? else {
-                    return Ok(HitHint::Empty);
-                };
-                let Some(col_def) = self.layout.columns().iter().find(|c| c.id == col_id) else {
-                    return Ok(HitHint::Empty);
-                };
-                let Read::Value(version) = source.field_version(resolved.row_id, col_def.field)
-                else {
-                    return Ok(HitHint::Empty);
-                };
-                let resolved_key = key.unwrap_or(DisplayKey::Data(OccurrenceId::from_flat_row(
-                    resolved.row_id,
-                )));
-                let can_edit = col_def.flags.contains(ColumnFlags::EDITABLE)
-                    && source.capabilities().revisioned_write;
-                Ok(HitHint::BodyCell {
-                    token,
-                    rank,
-                    key: resolved_key,
-                    row: resolved.row_id,
-                    version,
-                    display_col,
-                    col_id,
-                    field: col_def.field,
-                    editable: can_edit,
-                })
+                validate_hit_against_prepared(self.prepared(), target, current, source)?;
+                Ok(self.row_hit_hint(source, rank, display_col as usize))
             }
         }
     }
 
+    fn row_hit_hint(&self, source: &dyn DataSource, rank: ViewRank, display_col: usize) -> HitHint {
+        let Some(view) = self.prepared() else {
+            return HitHint::Empty;
+        };
+        let Some(info) = view.row_info(rank, Some(source)) else {
+            return HitHint::Empty;
+        };
+        let token = self.current_token();
+        if let DisplayKey::Group(group_id) = info.key {
+            return HitHint::GroupHeader {
+                token,
+                group_id,
+                rank,
+                depth: info.group_depth,
+                sticky: false,
+            };
+        }
+        let solved = self.solved_columns();
+        let Some(visual_col) = solved.display_to_visual(display_col, self.viewport.direction)
+        else {
+            return HitHint::Empty;
+        };
+        let col = solved.cols[display_col];
+        let col_def = &self.columns()[col.schema_index];
+        let version = info
+            .row
+            .and_then(|row| source.field_version(row, col.field).value());
+        HitHint::Cell {
+            token,
+            band: view.row_band(rank).expect("rank in view"),
+            rank,
+            key: info.key,
+            row: info.row,
+            version,
+            visual_col: visual_col as u32,
+            col_id: col.col_id,
+            field: col.field,
+            editable: version.is_some()
+                && col_def.flags.contains(ColumnFlags::EDITABLE)
+                && source.capabilities().revisioned_write,
+        }
+    }
+
     /// Resolves the currently focused row/cell (or the active visual lead cell after keyboard
-    /// navigation) into a token-stamped [`HitHint::BodyCell`] under a validated read lease so
+    /// navigation) into a token-stamped [`HitHint`] under a validated read lease so
     /// keyboard inputs (`F2`, type-to-edit, `Space` select) preserve full anti-ABA guarantees.
     pub fn focus_hit_hint(&self, source: &dyn DataSource) -> Result<HitHint, PlanError> {
         let Some(prepared) = self.dataset.prepared() else {
@@ -828,79 +997,38 @@ impl GridEngine {
         };
         prepared.validate_lease(source)?;
         let solved = self.layout.solved_columns();
-        let (rank, occ, row, col_id, display_col) = match self.interaction.selection.focus {
-            FocusTarget::Cell {
-                key: DisplayKey::Data(occ),
-                col,
-            } => {
-                let Some(rank) = self.dataset.locate_occurrence_rank(Some(source), occ) else {
-                    return Ok(HitHint::Empty);
-                };
-                let Some(row) = prepared.row_info(rank, Some(source)).and_then(|i| i.row) else {
-                    return Ok(HitHint::Empty);
-                };
-                let Some(col_idx) = solved.col_index_by_id(col) else {
-                    return Ok(HitHint::Empty);
-                };
-                (rank, occ, row, col, solved.cols[col_idx].display_index)
-            }
-            FocusTarget::Row(DisplayKey::Data(occ)) => {
-                let Some(first) = solved.cols.first() else {
-                    return Ok(HitHint::Empty);
-                };
-                let Some(rank) = self.dataset.locate_occurrence_rank(Some(source), occ) else {
-                    return Ok(HitHint::Empty);
-                };
-                let Some(row) = prepared.row_info(rank, Some(source)).and_then(|i| i.row) else {
-                    return Ok(HitHint::Empty);
-                };
-                (rank, occ, row, first.col_id, first.display_index)
-            }
+        let direction = self.viewport.direction;
+        let position = match self.interaction.selection.focus {
+            FocusTarget::Cell { key, col } => prepared
+                .locate_key_with_source(key, Some(source))
+                .zip(solved.col_index_by_id(col)),
+            FocusTarget::Row(key) => prepared
+                .locate_key_with_source(key, Some(source))
+                .map(|rank| (rank, solved.visual_to_display(0, direction).unwrap_or(0))),
             FocusTarget::None
                 if self.interaction.has_pending_nav_focus()
                     && !self.layout.preview_order_diverged() =>
             {
                 let Some((lead_row, lead_col)) = self.interaction.visual_lead_cell(
-                    self.dataset.view_epoch(),
-                    self.layout.col_order_epoch(),
+                    (
+                        self.dataset.view_epoch(),
+                        self.layout.col_order_epoch(),
+                        direction,
+                    ),
                     prepared.row_count(),
                     solved.cols.len() as u32,
                 ) else {
                     return Ok(HitHint::Empty);
                 };
-                let rank = ViewRank(lead_row);
-                let Some(info) = prepared.row_info(rank, Some(source)) else {
-                    return Ok(HitHint::Empty);
-                };
-                let (DisplayKey::Data(occ), Some(row)) = (info.key, info.row) else {
-                    return Ok(HitHint::Empty);
-                };
-                let Some(solved_col) = solved.cols.get(lead_col as usize) else {
-                    return Ok(HitHint::Empty);
-                };
-                (rank, occ, row, solved_col.col_id, solved_col.display_index)
+                solved
+                    .visual_to_display(lead_col as usize, direction)
+                    .map(|display| (ViewRank(lead_row), display))
             }
-            _ => return Ok(HitHint::Empty),
+            _ => None,
         };
-        let Some(col_def) = self.layout.columns().iter().find(|c| c.id == col_id) else {
-            return Ok(HitHint::Empty);
-        };
-        let Read::Value(version) = source.field_version(row, col_def.field) else {
-            return Ok(HitHint::Empty);
-        };
-        let editable =
-            col_def.flags.contains(ColumnFlags::EDITABLE) && source.capabilities().revisioned_write;
-        Ok(HitHint::BodyCell {
-            token: self.current_token(),
-            rank,
-            key: DisplayKey::Data(occ),
-            row,
-            version,
-            display_col,
-            col_id,
-            field: col_def.field,
-            editable,
-        })
+        Ok(position.map_or(HitHint::Empty, |(rank, display)| {
+            self.row_hit_hint(source, rank, display)
+        }))
     }
 
     /// Reduces one normalized input atomically into bounded `effects`.
@@ -912,6 +1040,9 @@ impl GridEngine {
         hit: HitHint,
         effects: &mut EffectQueue,
     ) -> Result<DirtyFlags, CapacityError> {
+        let effect_checkpoint = effects.as_slice().len();
+        let cancelled = self.cancelled_gesture;
+        self.flush_layout_effects(effects)?;
         let (center_x0_subpx, center_x1_subpx) = self
             .layout
             .center_pane_bounds_subpx(self.viewport.width_subpx);
@@ -923,21 +1054,39 @@ impl GridEngine {
         let ctx = ReduceContext {
             token: current_token,
             col_order_epoch: self.layout.col_order_epoch(),
-            row_count: self.dataset.row_axis().len(),
+            direction: self.viewport.direction,
+            vertical_layout: self.vertical_layout,
+            band: match hit {
+                HitHint::Cell { band, .. } => band,
+                HitHint::ResizeHandle { .. } | HitHint::Header { .. } => VerticalBand::Header,
+                _ => VerticalBand::Body,
+            },
+            group_expanded: match hit {
+                HitHint::GroupHeader { group_id, .. } => self.group_expansion.is_expanded(group_id),
+                _ => true,
+            },
+            row_count: self.prepared().map_or(0, PreparedView::row_count),
             col_count: self.layout.solved_columns().cols.len() as u32,
             center_x0_subpx,
             center_x1_subpx,
             can_write_history,
             hit,
         };
-        let dirty = self.interaction.reduce_with_layout_guard(
+        let dirty = match self.interaction.reduce_with_layout_guard(
             input,
             &ctx,
             effects,
             self.layout.preview_order_diverged(),
-        )?;
+        ) {
+            Ok(dirty) => dirty,
+            Err(err) => {
+                effects.truncate(effect_checkpoint);
+                self.cancelled_gesture = cancelled;
+                return Err(err);
+            }
+        };
         let valid_hit = match hit {
-            HitHint::BodyCell {
+            HitHint::Cell {
                 token,
                 rank,
                 key,
@@ -991,6 +1140,10 @@ impl GridEngine {
                 self.toggle_expand(occurrence);
                 Ok(true)
             }
+            Effect::SetGroupExpanded { group_id, expanded } => {
+                self.set_group_expanded(group_id, expanded);
+                Ok(true)
+            }
             Effect::ColumnResizePreview {
                 gesture_id,
                 col,
@@ -1004,8 +1157,7 @@ impl GridEngine {
                     Some(gesture_id),
                 )? {
                     self.interaction.advance_resize_id_past(gesture_id);
-                    self.frame_id = self.frame_id.saturating_add(1);
-                    self.clamp_scroll();
+                    self.finish_width_preview();
                 }
                 Ok(true)
             }

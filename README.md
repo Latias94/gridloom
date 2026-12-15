@@ -120,7 +120,8 @@ Run any example from the repository root:
 | `flat_table` | `cargo run -p gridloom --example flat_table` | `TableView` + `SliceSource`, 3-pane pinning, sorting, filtering, 0-alloc projection, hit-testing |
 | `tree_grid` | `cargo run -p gridloom --example tree_grid` | `GridEngine` + `OwnedTreeSource`, multi-occurrence DAG, independent expansion, reversible filtering |
 | `edit_undo_clipboard` | `cargo run -p gridloom --example edit_undo_clipboard` | Keyboard navigation, `F2` edit lifecycle, OCC `Ctrl+Z` / `Ctrl+Y`, TSV export & atomic batch paste |
-| `layout_snapshot` | `cargo run -p gridloom --features serde --example layout_snapshot` | `LayoutSnapshot` JSON round-trip preserving responsive `Flex` policies and sort specs |
+| `layout_snapshot` | `cargo run -p gridloom --features serde --example layout_snapshot` | JSON round-trip preserving responsive widths, direction, grouping, and sort specs |
+| `grouped_rtl_pinned` | `cargo run -p gridloom --example grouped_rtl_pinned` | RTL group headers with sticky push-off, facets, and a pinned aggregate footer |
 
 ## Benchmarks
 

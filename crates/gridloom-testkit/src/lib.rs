@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Reference oracles, deterministic dual-host replay harness, and fixture builders for `gridloom`.
 
+pub mod geometry_reference;
 pub mod oracle;
 pub mod replay;
 

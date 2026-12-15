@@ -186,7 +186,7 @@ fn sealed_binding_blocks_scope_bypass_and_unbound_or_cross_source_writes() {
     let mut bufs = FrameBuffers::with_requirements(engine.frame_requirements().unwrap());
     let snap = engine.project_into(&mut bufs).unwrap();
     let hit_a = engine.hit_hint_for(&field_src, &snap, 20, 40).unwrap();
-    assert!(matches!(hit_a, HitHint::BodyCell { editable: true, .. }));
+    assert!(matches!(hit_a, HitHint::Cell { editable: true, .. }));
     let ctx_a = ReduceContext {
         token: snap.token,
         col_order_epoch: engine.col_order_epoch(),
@@ -196,6 +196,7 @@ fn sealed_binding_blocks_scope_bypass_and_unbound_or_cross_source_writes() {
         center_x1_subpx: i64::from(400 * SUBPX_PER_PX),
         can_write_history: true,
         hit: hit_a,
+        ..ReduceContext::default()
     };
 
     // P1-2: Unbound engine (and cloned unbound InteractionState) rejects double-click edit,
@@ -364,7 +365,7 @@ fn diverged_preview_blocks_all_selection_navigation_and_focus_hint_paths() {
         .unwrap();
     assert!(matches!(
         engine.focus_hit_hint(&src).unwrap(),
-        HitHint::BodyCell {
+        HitHint::Cell {
             col_id: ColId(2),
             ..
         }
@@ -386,9 +387,9 @@ fn diverged_preview_blocks_all_selection_navigation_and_focus_hint_paths() {
     let hit_div = engine.hit_hint_for(&src, &snap_div, 20, 40).unwrap();
     assert!(matches!(
         hit_div,
-        HitHint::BodyCell {
+        HitHint::Cell {
             col_id: ColId(2),
-            display_col: 0,
+            visual_col: 0,
             ..
         }
     ));
@@ -435,7 +436,7 @@ fn diverged_preview_blocks_all_selection_navigation_and_focus_hint_paths() {
     assert!(!engine.extend_selection_range_with_token(stale_preview_token, 0, 1));
     assert!(matches!(
         engine.focus_hit_hint(&src).unwrap(),
-        HitHint::BodyCell {
+        HitHint::Cell {
             col_id: ColId(2),
             ..
         }
@@ -781,6 +782,7 @@ fn same_source_out_of_order_resize_and_unrelated_commit_scroll_preservation() {
     let mut bufs = FrameBuffers::with_requirements(eng.frame_requirements().unwrap());
     let snap = eng.project_into(&mut bufs).unwrap();
     let handle_hit = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: snap.token,
         col_id: ColId(1),
         pin: PinZone::Center,
@@ -844,6 +846,7 @@ fn same_source_out_of_order_resize_and_unrelated_commit_scroll_preservation() {
     bufs.ensure_capacity(eng.frame_requirements().unwrap());
     let snap2 = eng.project_into(&mut bufs).unwrap();
     let handle_hit2 = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: snap2.token,
         col_id: ColId(1),
         pin: PinZone::Center,
@@ -1026,7 +1029,7 @@ fn resize_handle_noop_click_preserves_pending_nav_focus_for_space_and_f2() {
     assert_eq!(eng.interaction().selection.focus, FocusTarget::None);
     assert!(matches!(
         eng.focus_hit_hint(&src).unwrap(),
-        HitHint::BodyCell {
+        HitHint::Cell {
             rank: ViewRank(0),
             col_id: ColId(2),
             ..
@@ -1035,6 +1038,7 @@ fn resize_handle_noop_click_preserves_pending_nav_focus_for_space_and_f2() {
 
     // Press and release ResizeHandle in place (no width change), plus a cancelled resize gesture.
     let handle_hit = HitHint::ResizeHandle {
+        edge: gridloom_core::ResizeEdge::Right,
         token: snap.token,
         col_id: ColId(1),
         pin: PinZone::Center,
@@ -1071,7 +1075,7 @@ fn resize_handle_noop_click_preserves_pending_nav_focus_for_space_and_f2() {
     let nav_hint = eng.focus_hit_hint(&src).unwrap();
     assert!(matches!(
         nav_hint,
-        HitHint::BodyCell {
+        HitHint::Cell {
             rank: ViewRank(0),
             col_id: ColId(2),
             ..
@@ -1141,7 +1145,7 @@ fn resize_handle_noop_click_preserves_pending_nav_focus_for_space_and_f2() {
     let nav_hint2 = eng.focus_hit_hint(&src).unwrap();
     assert!(matches!(
         nav_hint2,
-        HitHint::BodyCell {
+        HitHint::Cell {
             rank: ViewRank(1),
             col_id: ColId(2),
             ..

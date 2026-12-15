@@ -162,6 +162,7 @@ impl CellRange {
 pub struct VisualRangeSelection {
     pub view_epoch: u64,
     pub col_order_epoch: u64,
+    pub direction: crate::units::LayoutDirection,
     pub anchor: Option<(u64, u32)>,
     pub current: Option<CellRange>,
     pub stack: Vec<CellRange>,
@@ -170,13 +171,12 @@ pub struct VisualRangeSelection {
 impl VisualRangeSelection {
     pub fn begin(
         &mut self,
-        view_epoch: u64,
-        col_order_epoch: u64,
+        order: (u64, u64, crate::units::LayoutDirection),
         row: u64,
         col: u32,
         additive: bool,
     ) {
-        self.on_epochs_changed(view_epoch, col_order_epoch);
+        self.on_epochs_changed(order.0, order.1, order.2);
         if additive {
             if let Some(previous) = self.current.take() {
                 self.stack.push(previous);
@@ -188,8 +188,13 @@ impl VisualRangeSelection {
         self.current = Some(CellRange::from_corners(row, col, row, col));
     }
 
-    pub fn extend(&mut self, view_epoch: u64, col_order_epoch: u64, row: u64, col: u32) -> bool {
-        self.on_epochs_changed(view_epoch, col_order_epoch);
+    pub fn extend(
+        &mut self,
+        order: (u64, u64, crate::units::LayoutDirection),
+        row: u64,
+        col: u32,
+    ) -> bool {
+        self.on_epochs_changed(order.0, order.1, order.2);
         if let Some((anchor_row, anchor_col)) = self.anchor {
             self.current = Some(CellRange::from_corners(anchor_row, anchor_col, row, col));
             true
@@ -198,10 +203,18 @@ impl VisualRangeSelection {
         }
     }
 
-    pub fn on_epochs_changed(&mut self, view_epoch: u64, col_order_epoch: u64) {
-        if (self.view_epoch, self.col_order_epoch) != (view_epoch, col_order_epoch) {
+    pub fn on_epochs_changed(
+        &mut self,
+        view_epoch: u64,
+        col_order_epoch: u64,
+        direction: crate::units::LayoutDirection,
+    ) {
+        if (self.view_epoch, self.col_order_epoch, self.direction)
+            != (view_epoch, col_order_epoch, direction)
+        {
             self.view_epoch = view_epoch;
             self.col_order_epoch = col_order_epoch;
+            self.direction = direction;
             self.anchor = None;
             self.current = None;
             self.stack.clear();
@@ -254,14 +267,20 @@ impl SelectionModel {
         *self = Self::default();
     }
 
-    pub fn on_view_or_columns_changed(&mut self, view_epoch: u64, col_order_epoch: u64) {
+    pub fn on_view_or_columns_changed(
+        &mut self,
+        view_epoch: u64,
+        col_order_epoch: u64,
+        direction: crate::units::LayoutDirection,
+    ) {
         if self.ranges.view_epoch != view_epoch {
             self.visual_rows.clear();
         }
-        if self.ranges.col_order_epoch != col_order_epoch {
+        if self.ranges.col_order_epoch != col_order_epoch || self.ranges.direction != direction {
             self.visual_cols.clear();
         }
-        self.ranges.on_epochs_changed(view_epoch, col_order_epoch);
+        self.ranges
+            .on_epochs_changed(view_epoch, col_order_epoch, direction);
     }
 
     pub fn select_all_matching(&mut self, source: SourceId, query_epoch: u64) {
@@ -397,23 +416,24 @@ mod tests {
         model.selected_rows.insert(row);
         model.selected_occurrences.insert(occurrence);
         model.focus = FocusTarget::Row(DisplayKey::Data(occurrence));
-        model.on_view_or_columns_changed(3, 6);
+        let direction = crate::LayoutDirection::Ltr;
+        model.on_view_or_columns_changed(3, 6, direction);
         model.visual_rows.toggle(1);
         model.visual_cols.toggle(2);
-        model.ranges.begin(3, 6, 2, 1, false);
-        assert!(model.ranges.extend(3, 6, 1, 0));
-        model.ranges.begin(3, 6, 1, 3, true);
+        model.ranges.begin((3, 6, direction), 2, 1, false);
+        assert!(model.ranges.extend((3, 6, direction), 1, 0));
+        model.ranges.begin((3, 6, direction), 1, 3, true);
         assert_eq!(model.ranges.stack, [CellRange::from_corners(1, 0, 2, 1)]);
-        model.on_view_or_columns_changed(3, 7);
+        model.on_view_or_columns_changed(3, 7, direction);
         assert!(model.visual_rows.contains(1));
         assert!(model.visual_cols.is_empty());
-        assert!(!model.ranges.extend(3, 7, 2, 0));
+        assert!(!model.ranges.extend((3, 7, direction), 2, 0));
         assert!(model.ranges.current.is_none() && model.ranges.stack.is_empty());
         assert_eq!(model.focus, FocusTarget::Row(DisplayKey::Data(occurrence)));
         assert!(model.selected_rows.contains(&row));
         assert!(model.selected_occurrences.contains(&occurrence));
-        model.ranges.begin(3, 7, 1, 0, false);
-        assert!(!model.ranges.extend(4, 7, 2, 0));
+        model.ranges.begin((3, 7, direction), 1, 0, false);
+        assert!(!model.ranges.extend((4, 7, direction), 2, 0));
         assert!(model.ranges.anchor.is_none() && model.ranges.current.is_none());
     }
 
