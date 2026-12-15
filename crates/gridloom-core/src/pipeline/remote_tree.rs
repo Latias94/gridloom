@@ -67,6 +67,7 @@ pub(super) struct RemoteTreeRows {
     pub(super) segments: Vec<RemoteTreeSegment>,
     pub(super) tree_nodes: Vec<VisibleTreeNode>,
     pub(super) direct_match_rows: Vec<RowId>,
+    pub(super) resident_rows: Vec<RowId>,
     ends: Vec<u64>,
     data_ranks: BTreeMap<OccurrenceId, ViewRank>,
     page_ranks: BTreeMap<(PageRoute, u64), (ViewRank, u64)>,
@@ -291,6 +292,14 @@ pub(super) fn prepare_remote_tree(
         }));
     rows.direct_match_rows.sort_unstable();
     rows.direct_match_rows.dedup();
+    rows.resident_rows.extend(
+        index
+            .branches
+            .values()
+            .flat_map(|branch| branch.values().map(|&(_, node, _)| node.row)),
+    );
+    rows.resident_rows.sort_unstable();
+    rows.resident_rows.dedup();
     let mut walk = vec![BranchWalk::new(topology, &index, PageRoute::TreeRoots, 0)];
     while let Some(branch) = walk.last_mut() {
         let Some((&ordinal, &(slot, node, direct_match))) =

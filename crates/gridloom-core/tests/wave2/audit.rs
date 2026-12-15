@@ -325,6 +325,83 @@ fn remote_tree_non_resident_row_toggle_refuses_unknown_membership_under_select_a
     assert!(grid.toggle_row_selection(RowId(1)));
     assert!(!grid.is_row_selected(RowId(1)));
     assert!(grid.interaction().selection.selected_rows.is_empty());
+
+    // Filtered remote tree: a resident non-matching ancestor is NotMatched (explicitly
+    // toggleable consistently across public APIs and Space), while a non-resident row stays Unknown.
+    let mut filtered_topo = Topology::new(
+        false,
+        Count::Exact(2),
+        vec![node(0, 10, 1, None), node(0, 11, 2, Some(10))],
+    );
+    filtered_topo.direct_matches.push(OccurrenceId(11));
+    let mut filtered_source =
+        FixtureSource::local((1..=4).map(|value| vec![CellValue::Int(value)]));
+    filtered_source.caps = SourceCapabilities::remote_paged();
+    filtered_source.caps.ancestor_closure = true;
+    filtered_source.topology = Some(&filtered_topo);
+    let mut filtered_grid = GridEngine::new(
+        vec![ColumnDef {
+            id: ColId(1),
+            field: GROUP,
+            width: WidthPolicy::Fixed(100 * SUBPX_PER_PX),
+            min_subpx: 1,
+            max_subpx: 200 * SUBPX_PER_PX,
+            pin: PinZone::Center,
+            visible: true,
+            pin_priority: 0,
+            flags: ColumnFlags::NONE,
+            format_id: 0,
+            compare_id: 0,
+            editor_id: None,
+        }],
+        20 * SUBPX_PER_PX,
+    )
+    .unwrap()
+    .with_tree_expand_depth(ExpandDepth::All);
+    filtered_grid.set_filter(Some((
+        FilterId(1),
+        FilterExpr::Predicate {
+            field: GROUP,
+            op: gridloom_core::FilterOp::Equals(gridloom_core::TypedValueKey::Int(2)),
+        },
+    )));
+    let fview = filtered_grid
+        .prepare(&filtered_source, &mut effects)
+        .unwrap();
+    assert_eq!(
+        fview.row_membership(RowId(1)),
+        gridloom_core::MatchMembership::NotMatched
+    );
+    assert_eq!(
+        fview.row_membership(RowId(2)),
+        gridloom_core::MatchMembership::Matched
+    );
+    assert_eq!(
+        fview.row_membership(RowId(3)),
+        gridloom_core::MatchMembership::Unknown
+    );
+    let _ = filtered_grid
+        .reduce(
+            Input::KeyDown {
+                key: KeyCode::SelectAll,
+                modifiers: Modifiers::default(),
+                ime_composing: false,
+            },
+            HitHint::Empty,
+            &mut effects,
+        )
+        .unwrap();
+    assert!(!filtered_grid.is_row_selected(RowId(1)));
+    assert!(filtered_grid.is_row_selected(RowId(2)));
+    assert!(filtered_grid.toggle_row_selection(RowId(1)));
+    assert!(filtered_grid.is_row_selected(RowId(1)));
+    assert!(
+        filtered_grid
+            .toggle_row_selection_at(&filtered_source, ViewRank(0))
+            .unwrap()
+    );
+    assert!(!filtered_grid.is_row_selected(RowId(1)));
+    assert!(!filtered_grid.toggle_row_selection(RowId(3)));
 }
 
 #[test]

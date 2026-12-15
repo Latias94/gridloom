@@ -250,7 +250,7 @@ impl PreparedView {
     /// [`MatchMembership::Unknown`] rather than [`MatchMembership::NotMatched`].
     pub fn row_membership(&self, row: RowId) -> MatchMembership {
         if let PreparedRows::RemoteTree(tree) = &self.rows {
-            return if tree.direct_match_rows.binary_search(&row).is_ok()
+            if tree.direct_match_rows.binary_search(&row).is_ok()
                 || self
                     .body
                     .top
@@ -258,7 +258,17 @@ impl PreparedView {
                     .chain(&self.body.bottom)
                     .any(|info| info.direct_match && info.row == Some(row))
             {
-                MatchMembership::Matched
+                return MatchMembership::Matched;
+            }
+            return if tree.resident_rows.binary_search(&row).is_ok()
+                || self
+                    .body
+                    .top
+                    .iter()
+                    .chain(&self.body.bottom)
+                    .any(|info| info.row == Some(row))
+            {
+                MatchMembership::NotMatched
             } else {
                 MatchMembership::Unknown
             };
