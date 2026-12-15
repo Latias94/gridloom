@@ -463,6 +463,22 @@ pub trait TreeTopologySource {
     fn occurrence_count(&self) -> Count;
     /// Dense 0-based slot access (valid when `occurrence_count` is bounded and resident).
     fn occurrence_at(&self, slot: u32) -> Read<TreeNodeMeta>;
+    /// Enumerates *only* resident occurrences in an incomplete lease, in dense slots
+    /// starting at 0 and ending at the first `None`. Includes cached children even if
+    /// their branches are folded. The returned ordinal is in the root or child page
+    /// identified by `node.parent`, not the dense resident slot.
+    ///
+    /// The default uses a dense readable prefix of `occurrence_at` and the node's
+    /// `sibling_rank`. Override for ordinals above `u32::MAX` or a separate resident index.
+    fn resident_occurrence_at(&self, slot: u32) -> Option<(u64, TreeNodeMeta)> {
+        self.occurrence_at(slot)
+            .value()
+            .map(|node| (u64::from(node.sibling_rank), node))
+    }
+    /// Marks a direct hit (as opposed to path/scaffolding) in a remotely filtered lease.
+    fn remote_direct_match(&self, _occurrence: OccurrenceId) -> bool {
+        false
+    }
     fn root_count(&self) -> Count;
     fn root_at(&self, index: u64) -> Read<TreeNodeMeta>;
     fn child_count(&self, parent: OccurrenceId) -> Count;
@@ -586,6 +602,13 @@ pub trait DataSource {
     /// selections while structural order changes invalidate them. Returning `None`
     /// conservatively treats any [`Self::revision`] change as potentially reordering rows.
     fn order_revision(&self) -> Option<u64> {
+        None
+    }
+
+    /// Optional revision of raw membership, independent of row order and page residency.
+    /// Identity-flat and remote views cannot enumerate their membership; without
+    /// this stamp, they conservatively invalidate implicit selections on lease drift.
+    fn membership_revision(&self) -> Option<u64> {
         None
     }
 

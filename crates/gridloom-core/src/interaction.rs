@@ -691,7 +691,7 @@ impl InteractionState {
             {
                 let dirty = step.commit(&mut self.selection, DirtyFlags::SELECTION, [].into())?;
                 self.selection
-                    .select_all_matching(step.ctx.token.source, step.ctx.token.view_epoch);
+                    .select_all_matching(step.ctx.token.source, step.ctx.token.query_epoch);
                 Ok(dirty)
             }
             KeyCode::Space if !preview_order_diverged && self.edit.is_none() => {
@@ -775,7 +775,7 @@ impl InteractionState {
                 self.selection.toggle_row_selection(
                     row,
                     step.ctx.token.source,
-                    step.ctx.token.view_epoch,
+                    step.ctx.token.query_epoch,
                 );
                 Ok(dirty)
             }
@@ -805,7 +805,7 @@ impl InteractionState {
                 self.selection.toggle_row_selection(
                     row,
                     step.ctx.token.source,
-                    step.ctx.token.view_epoch,
+                    step.ctx.token.query_epoch,
                 );
                 Ok(dirty)
             }
@@ -1410,6 +1410,7 @@ mod tests {
             data_rev: 1,
             topology_rev: 0,
             semantic_rev: 0,
+            query_epoch: 1,
             view_epoch: 1,
             layout_epoch: 1,
             frame_id: 1,

@@ -1,6 +1,5 @@
 //! DAG-safe CSR `TreeIndex`, explicit boolean expansion overrides, and ancestor-preserving visibility.
 
-use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -56,7 +55,7 @@ pub struct TreeIndex {
     occurrences: Vec<OccurrenceId>,
     rows: Vec<RowId>,
     parent_slot: Vec<Option<u32>>,
-    depths: Vec<u16>,
+    depths: Vec<u32>,
     subtree_end: Vec<u32>,
     child_offsets: Vec<u32>,
     children: Vec<u32>,
@@ -172,7 +171,7 @@ impl TreeIndex {
         self.occurrences.push(node.occurrence);
         self.rows.push(node.row);
         self.parent_slot.push(parent);
-        self.depths.push(u16::try_from(depth).unwrap_or(u16::MAX));
+        self.depths.push(depth as u32);
         self.subtree_end.push(0);
         self.child_offsets
             .push(self.child_offsets[slot as usize] + child_count as u32);
@@ -214,6 +213,11 @@ impl TreeIndex {
     /// Display depth, saturated at `u16::MAX`. Traversal and level expansion
     /// still use the full structural depth.
     pub fn depth(&self, slot: Slot) -> Option<u16> {
+        self.structural_depth(slot)
+            .map(|depth| u16::try_from(depth).unwrap_or(u16::MAX))
+    }
+
+    pub fn structural_depth(&self, slot: Slot) -> Option<u32> {
         self.depths.get(slot.0 as usize).copied()
     }
 
@@ -396,7 +400,7 @@ impl TreeExpansionState {
         self.expanded_at_depth(occ, u32::from(depth), has_kept_child, filtering)
     }
 
-    fn expanded_at_depth(
+    pub(crate) fn expanded_at_depth(
         &self,
         occ: OccurrenceId,
         depth: u32,
@@ -449,10 +453,6 @@ impl TreeExpansionState {
         }
     }
 
-    pub(crate) fn has_pending_toggles(&self) -> bool {
-        !self.pending_base_toggles.is_empty() || !self.pending_filter_toggles.is_empty()
-    }
-
     pub(crate) fn has_pending_toggle_in_active_scope(&self, occ: OccurrenceId) -> bool {
         if self.active_filter.is_some() {
             self.pending_filter_toggles.contains(&occ)
@@ -478,18 +478,11 @@ impl TreeExpansionState {
         } else {
             Vec::new()
         };
-        let mut exact_depths = vec![0_u32; index.len()];
         let mut include_subtrees = vec![false; index.len()];
-        for slot in 0..index.len() {
-            let parent_info = index.parent_slot[slot].map(|p| {
-                (
-                    exact_depths[p as usize].saturating_add(1),
-                    include_subtrees[p as usize],
-                )
-            });
-            exact_depths[slot] = parent_info.map_or(0, |(d, _)| d);
-            if need_filter {
-                let inherited = parent_info.is_some_and(|(_, inc)| inc);
+        if need_filter {
+            for slot in 0..index.len() {
+                let inherited =
+                    index.parent_slot[slot].is_some_and(|parent| include_subtrees[parent as usize]);
                 include_subtrees[slot] = inherited
                     || (policy == ParentMatchPolicy::IncludeSubtree
                         && matched.is_some_and(|m| own_match(m, slot) == TriMatch::True));
@@ -500,7 +493,7 @@ impl TreeExpansionState {
             let Some(&slot_u32) = index.occ_to_slot.get(&occ) else {
                 continue;
             };
-            let cur = self.base_expanded_at_depth(occ, exact_depths[slot_u32 as usize]);
+            let cur = self.base_expanded_at_depth(occ, index.depths[slot_u32 as usize]);
             self.base_overrides.insert(occ, !cur);
         }
         let pending_filter = core::mem::take(&mut self.pending_filter_toggles);
@@ -517,10 +510,29 @@ impl TreeExpansionState {
                 let has_child_slots = !index.child_range_unchecked(Slot(slot_u32)).is_empty();
                 let has_kept_child =
                     state.has_kept_child || (include_subtrees[idx] && has_child_slots);
-                let cur = self.expanded_at_depth(occ, exact_depths[idx], has_kept_child, true);
+                let cur = self.expanded_at_depth(occ, index.depths[idx], has_kept_child, true);
                 self.filter_overrides.insert(occ, !cur);
             }
         }
+    }
+
+    pub(crate) fn remote_expanded(
+        &mut self,
+        occ: OccurrenceId,
+        depth: u32,
+        has_kept_child: bool,
+        filtering: bool,
+    ) -> bool {
+        if self.pending_base_toggles.remove(&occ) {
+            let current = self.base_expanded_at_depth(occ, depth);
+            self.base_overrides.insert(occ, !current);
+        }
+        let expanded = self.expanded_at_depth(occ, depth, has_kept_child, filtering);
+        if filtering && self.pending_filter_toggles.remove(&occ) {
+            self.filter_overrides.insert(occ, !expanded);
+            return !expanded;
+        }
+        expanded
     }
 
     /// While filtering, reopens auto-expanded paths without changing the base.
@@ -576,28 +588,6 @@ impl TreeExpansionState {
         self.pending_filter_toggles.clear();
         self.visible_override_fresh.clear();
     }
-
-    pub(crate) fn for_filter(&self, filter_id: Option<FilterId>) -> Cow<'_, Self> {
-        if filter_id.is_none()
-            || self.active_filter == filter_id
-            || (self.filter_overrides.is_empty()
-                && !self.filter_collapse_all
-                && self.pending_filter_toggles.is_empty())
-        {
-            Cow::Borrowed(self)
-        } else {
-            Cow::Owned(Self {
-                default_depth: self.default_depth,
-                base_overrides: self.base_overrides.clone(),
-                active_filter: filter_id,
-                filter_overrides: BTreeMap::new(),
-                filter_collapse_all: false,
-                pending_base_toggles: self.pending_base_toggles.clone(),
-                pending_filter_toggles: BTreeSet::new(),
-                visible_override_fresh: BTreeSet::new(),
-            })
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -607,6 +597,9 @@ pub struct VisibleTreeNode {
     pub row: RowId,
     pub parent: Option<OccurrenceId>,
     pub depth: u16,
+    pub structural_depth: u32,
+    pub group_depth: u16,
+    pub direct_match: bool,
     pub has_children: bool,
     pub expanded: bool,
     pub keep: Keep,
@@ -676,19 +669,15 @@ pub fn flatten_tree(
 
     let mut visible = Vec::new();
     let mut walk = vec![(roots.iter(), false)];
-    loop {
-        let depth = walk.len().saturating_sub(1) as u32;
-        let Some((siblings, inherited)) = walk.last_mut() else {
-            break;
-        };
+    while let Some((siblings, inherited)) = walk.last_mut() {
         let Some(&slot) = siblings.next() else {
             walk.pop();
             continue;
         };
-        let include_subtree = *inherited
-            || (policy == ParentMatchPolicy::IncludeSubtree
-                && matched
-                    .is_some_and(|matched| own_match(matched, slot as usize) == TriMatch::True));
+        let direct_match =
+            matched.is_none_or(|matched| own_match(matched, slot as usize) == TriMatch::True);
+        let include_subtree =
+            *inherited || (policy == ParentMatchPolicy::IncludeSubtree && direct_match);
         let state = closure.get(slot as usize).copied().unwrap_or(Closure {
             keep: Keep::Yes,
             has_kept_child: false,
@@ -707,14 +696,23 @@ pub fn flatten_tree(
         let has_children = index.has_children[idx];
         let child_slots = &children[index.child_range_unchecked(slot)];
         let has_kept_child = state.has_kept_child || (include_subtree && !child_slots.is_empty());
+        let structural_depth = index.depths[idx];
         let expanded = has_children
-            && expansion.expanded_at_depth(occurrence, depth, has_kept_child, matched.is_some());
+            && expansion.expanded_at_depth(
+                occurrence,
+                structural_depth,
+                has_kept_child,
+                matched.is_some(),
+            );
         visible.push(VisibleTreeNode {
             slot,
             occurrence,
             row: index.rows[idx],
             parent: index.parent_slot[idx].map(|parent| index.occurrences[parent as usize]),
-            depth: index.depths[idx],
+            depth: u16::try_from(structural_depth).unwrap_or(u16::MAX),
+            structural_depth,
+            group_depth: 0,
+            direct_match,
             has_children,
             expanded,
             keep,

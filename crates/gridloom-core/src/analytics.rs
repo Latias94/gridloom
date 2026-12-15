@@ -1,0 +1,304 @@
+//! Lease-validated aggregation and faceting over committed direct matches.
+
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
+use crate::error::PlanError;
+use crate::id::{FieldId, RowId};
+use crate::plan::{
+    CompiledFilter, FilterExpr, TextCollation, TriMatch, cmp_numeric, compare_values,
+};
+use crate::source::{CellValue, DataSource, NumericBound, OwnedValue, TypedValueKey};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Aggregation {
+    Sum,
+    Avg,
+    Min,
+    Max,
+    CountRows,
+    CountNonNull,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnFacets {
+    pub unique_counts: Vec<(TypedValueKey, OwnedValue, u64)>,
+    pub min_max: Option<(OwnedValue, OwnedValue)>,
+}
+
+pub(crate) fn aggregate_rows(
+    source: &dyn DataSource,
+    rows: impl Iterator<Item = Result<RowId, PlanError>>,
+    requests: &[(FieldId, Aggregation)],
+) -> Result<Vec<OwnedValue>, PlanError> {
+    let mut accumulators: Vec<_> = requests
+        .iter()
+        .map(|&(_, op)| Accumulator::new(op))
+        .collect();
+    for row in rows {
+        let row = row?;
+        for (&(field, op), accumulator) in requests.iter().zip(&mut accumulators) {
+            let value = if op == Aggregation::CountRows {
+                CellValue::Null
+            } else {
+                source
+                    .cell(row, field)
+                    .value()
+                    .ok_or(PlanError::IncompleteData)?
+            };
+            accumulator.push(value);
+        }
+    }
+    accumulators.into_iter().map(Accumulator::finish).collect()
+}
+
+enum Accumulator {
+    Sum(Option<i128>, Neumaier, bool, bool),
+    Avg { count: u64, mean: f64 },
+    Extremum(Extremum, Option<(NumericBound, OwnedValue)>),
+    Count { non_null_only: bool, count: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum Extremum {
+    Min,
+    Max,
+}
+
+impl Extremum {
+    fn update(
+        self,
+        current: &mut Option<(NumericBound, OwnedValue)>,
+        candidate: NumericBound,
+        value: CellValue<'_>,
+    ) {
+        let direction = match self {
+            Self::Min => Ordering::Less,
+            Self::Max => Ordering::Greater,
+        };
+        if current
+            .as_ref()
+            .is_none_or(|(prior, _)| cmp_numeric(candidate, *prior) == direction)
+        {
+            *current = Some((candidate, value.to_owned_value()));
+        }
+    }
+}
+
+impl Accumulator {
+    fn new(op: Aggregation) -> Self {
+        match op {
+            Aggregation::Sum => Self::Sum(Some(0), Neumaier::default(), false, false),
+            Aggregation::Avg => Self::Avg {
+                count: 0,
+                mean: 0.0,
+            },
+            Aggregation::Min => Self::Extremum(Extremum::Min, None),
+            Aggregation::Max => Self::Extremum(Extremum::Max, None),
+            Aggregation::CountRows | Aggregation::CountNonNull => Self::Count {
+                non_null_only: op == Aggregation::CountNonNull,
+                count: 0,
+            },
+        }
+    }
+
+    fn push(&mut self, value: CellValue<'_>) {
+        if let Self::Count {
+            non_null_only,
+            count,
+        } = self
+        {
+            *count += u64::from(!*non_null_only || !matches!(value, CellValue::Null));
+            return;
+        }
+        let Some(number) = finite_number(value) else {
+            return;
+        };
+        match self {
+            Self::Sum(integer, float, has_float, has_number) => {
+                *has_number = true;
+                match number {
+                    NumericBound::Int(value) => {
+                        *integer = integer.and_then(|sum| sum.checked_add(i128::from(value)));
+                    }
+                    NumericBound::UInt(value) => {
+                        *integer = integer.and_then(|sum| sum.checked_add(i128::from(value)));
+                    }
+                    NumericBound::Float(_) => *has_float = true,
+                }
+                float.add(as_float(number));
+            }
+            Self::Avg { count, mean } => {
+                let value = as_float(number);
+                let prev = *count;
+                *count += 1;
+                let total = *count as f64;
+                if prev == 0 {
+                    *mean = value;
+                } else if mean.is_sign_negative() == value.is_sign_negative() {
+                    *mean += (value - *mean) / total;
+                } else {
+                    *mean = *mean * (prev as f64 / total) + value / total;
+                }
+            }
+            Self::Extremum(kind, current) => kind.update(current, number, value),
+            Self::Count { .. } => {}
+        }
+    }
+
+    fn finish(self) -> Result<OwnedValue, PlanError> {
+        match self {
+            Self::Sum(_, _, _, false) | Self::Avg { count: 0, .. } => Ok(OwnedValue::Null),
+            Self::Sum(_, float, true, true) => Ok(OwnedValue::Float(float.total())),
+            Self::Sum(integer, _, false, true) => integer
+                .map(|sum| OwnedValue::Float(sum as f64))
+                .ok_or(PlanError::AggregateOverflow),
+            Self::Avg { mean, .. } => Ok(OwnedValue::Float(mean)),
+            Self::Extremum(_, value) => Ok(value.map_or(OwnedValue::Null, |(_, value)| value)),
+            Self::Count { count, .. } => Ok(OwnedValue::UInt(count)),
+        }
+    }
+}
+
+fn finite_number(value: CellValue<'_>) -> Option<NumericBound> {
+    match value {
+        CellValue::Float(value) if !value.is_finite() => None,
+        _ => NumericBound::from_cell(value),
+    }
+}
+
+fn as_float(number: NumericBound) -> f64 {
+    match number {
+        NumericBound::Int(value) => value as f64,
+        NumericBound::UInt(value) => value as f64,
+        NumericBound::Float(value) => value.as_f64(),
+    }
+}
+
+struct Neumaier {
+    sum: f64,
+    correction: f64,
+    scale: f64,
+}
+
+impl Default for Neumaier {
+    fn default() -> Self {
+        Self {
+            sum: 0.0,
+            correction: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+impl Neumaier {
+    fn add(&mut self, value: f64) {
+        let mut value = value * self.scale;
+        if !(self.sum + value).is_finite() {
+            self.sum *= 0.5;
+            self.correction *= 0.5;
+            self.scale *= 0.5;
+            value *= 0.5;
+        }
+        let next = self.sum + value;
+        self.correction += if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        self.sum = next;
+    }
+
+    fn total(&self) -> f64 {
+        (self.sum + self.correction) / self.scale
+    }
+}
+
+pub(crate) fn facets(
+    source: &dyn DataSource,
+    count: u64,
+    field: FieldId,
+    filter: Option<&FilterExpr>,
+) -> Result<ColumnFacets, PlanError> {
+    let mut filters = facet_filters(filter, field);
+    let mut counts = BTreeMap::<TypedValueKey, u64>::new();
+    let mut min = None;
+    let mut max = None;
+    for ordinal in 0..count {
+        let row = source
+            .row_at(ordinal)
+            .value()
+            .ok_or(PlanError::IncompleteData)?;
+        if !filters
+            .iter_mut()
+            .all(|filter| filter.evaluate(source, row) == TriMatch::True)
+        {
+            continue;
+        }
+        let value = source
+            .cell(row, field)
+            .value()
+            .ok_or(PlanError::IncompleteData)?;
+        *counts.entry(TypedValueKey::from_cell(value)).or_default() += 1;
+        if let Some(number) = finite_number(value) {
+            Extremum::Min.update(&mut min, number, value);
+            Extremum::Max.update(&mut max, number, value);
+        }
+    }
+    let mut unique_counts: Vec<_> = counts
+        .into_iter()
+        .map(|(key, count)| {
+            let value = key.as_cell_value().to_owned_value();
+            (key, value, count)
+        })
+        .collect();
+    unique_counts.sort_unstable_by(|(left, _, _), (right, _, _)| {
+        let null = |key: &TypedValueKey| matches!(key, TypedValueKey::Null);
+        null(left)
+            .cmp(&null(right))
+            .then_with(|| {
+                compare_values(
+                    left.as_cell_value(),
+                    right.as_cell_value(),
+                    TextCollation::Binary,
+                )
+            })
+            .then_with(|| left.cmp(right))
+    });
+    Ok(ColumnFacets {
+        unique_counts,
+        min_max: min.zip(max).map(|((_, min), (_, max))| (min, max)),
+    })
+}
+
+fn facet_filters(filter: Option<&FilterExpr>, field: FieldId) -> Vec<CompiledFilter<'_>> {
+    let mut stack: Vec<_> = filter.into_iter().collect();
+    let mut filters = Vec::new();
+    while let Some(conjunct) = stack.pop() {
+        if let FilterExpr::And(children) = conjunct {
+            stack.extend(children.iter().rev());
+        } else if !depends_only_on(conjunct, field) {
+            filters.push(CompiledFilter::new(conjunct));
+        }
+    }
+    filters
+}
+
+fn depends_only_on(expr: &FilterExpr, target: FieldId) -> bool {
+    let mut stack = vec![expr];
+    let mut has_target = false;
+    while let Some(expr) = stack.pop() {
+        match expr {
+            FilterExpr::And(children) | FilterExpr::Or(children) => stack.extend(children),
+            FilterExpr::Not(child) => stack.push(child),
+            FilterExpr::Predicate { field, .. }
+            | FilterExpr::Custom {
+                field: Some(field), ..
+            } if *field == target => has_target = true,
+            _ => return false,
+        }
+    }
+    has_target
+}

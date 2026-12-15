@@ -34,6 +34,7 @@ fn bench_projection_and_hit_1m_x_200(c: &mut Criterion) {
         data_rev: 1,
         topology_rev: 0,
         semantic_rev: 0,
+        query_epoch: 1,
         view_epoch: 1,
         layout_epoch: 1,
         frame_id: 1,
@@ -56,7 +57,7 @@ fn bench_projection_and_hit_1m_x_200(c: &mut Criterion) {
         headers: Some(&compiled_headers),
         viewport: vp,
         pinned_resident_ranks: &[],
-        sticky_groups: &[],
+        group_spans: None,
         resize_handle_half_width_subpx: 4 * SUBPX_PER_PX,
     };
     let mut req = compute_frame_requirements(&base_input, 0).unwrap();

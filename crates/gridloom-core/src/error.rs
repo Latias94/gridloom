@@ -3,8 +3,8 @@
 use core::fmt;
 
 use crate::id::{
-    ColId, CustomFilterId, FieldId, HeaderId, OccurrenceId, RecordVersion, RowId, SourceId,
-    WriteTarget,
+    ColId, CustomFilterId, FieldId, GroupId, HeaderId, OccurrenceId, PageRoute, RecordVersion,
+    RowId, SourceId, WriteTarget,
 };
 
 /// Identifies which bounded buffer or budget was exhausted.
@@ -102,6 +102,12 @@ pub enum TopologyError {
     RepeatedGroupLeaf(ColId),
     OccurrenceCountLimit,
     IncompleteTopology,
+    RemoteTreeSegmentLimit,
+    RemoteTreeDepthLimit,
+    InvalidPageOrdinal {
+        route: PageRoute,
+        ordinal: u64,
+    },
 }
 
 impl fmt::Display for TopologyError {
@@ -142,6 +148,14 @@ impl fmt::Display for TopologyError {
             Self::IncompleteTopology => {
                 f.write_str("tree topology requires an exact dense set of readable occurrences")
             }
+            Self::RemoteTreeSegmentLimit => f.write_str("remote tree exceeds its segment budget"),
+            Self::RemoteTreeDepthLimit => f.write_str("remote tree exceeds its depth budget"),
+            Self::InvalidPageOrdinal { route, ordinal } => {
+                write!(
+                    f,
+                    "duplicate or out-of-range ordinal {ordinal} for {route:?}"
+                )
+            }
         }
     }
 }
@@ -157,6 +171,11 @@ pub enum PlanError {
     UnsupportedExactSeek,
     UnsupportedTreeClosure,
     UnsupportedGrouping,
+    GroupDepthLimit,
+    GroupBudgetExceeded,
+    InvalidGroupSpans,
+    UnknownGroup(GroupId),
+    AggregateOverflow,
     UnsupportedComparator(u16),
     UnsupportedFilter(CustomFilterId),
     UnsupportedAtomicBatchWrite,
@@ -185,6 +204,13 @@ impl fmt::Display for PlanError {
                 "tree ancestor closure cannot be evaluated without complete or remote support",
             ),
             Self::UnsupportedGrouping => f.write_str("grouping is unavailable for this query"),
+            Self::GroupDepthLimit => f.write_str("grouping exceeds its depth limit"),
+            Self::GroupBudgetExceeded => f.write_str("required groups exceed the interner budget"),
+            Self::InvalidGroupSpans => {
+                f.write_str("group spans must be sorted and disjoint per depth")
+            }
+            Self::UnknownGroup(id) => write!(f, "group {} is not in the prepared view", id.0),
+            Self::AggregateOverflow => f.write_str("integer aggregate overflow"),
             Self::UnsupportedComparator(id) => write!(f, "unsupported host comparator {id}"),
             Self::UnsupportedFilter(id) => write!(f, "unsupported host filter {}", id.0),
             Self::UnsupportedAtomicBatchWrite => {

@@ -13,7 +13,7 @@ Gridloom is a pure-Rust (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`), rende
          ▼
   gridloom-core (#![no_std] + alloc, #![forbid(unsafe_code)], 0 runtime deps)
      ├── Identity & Contracts   (id, units, error, source)
-     ├── Table View Pipeline    (column, plan, tree, pipeline)
+     ├── Table View Pipeline    (column, plan, tree, group, pipeline, analytics)
      ├── Axis & Geometry        (axis, geometry)
      ├── Interaction & Edits    (selection, edit, protocol, gesture, interaction, clipboard)
      └── State Machines & API   (layout_state, dataset, table_view, engine)
@@ -33,7 +33,9 @@ Gridloom is a pure-Rust (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`), rende
 
 - **Implemented in v0.1**: Flat tables (`IdentityFlat` 0 B permutation + `MappedFlat` local sort/filter), DAG-safe complete `TreeGrid` (`TreeIndex`, explicit boolean overrides, reversible filter scope), `Fixed` & `Chunked256` `RowAxis`, scroll anchoring, 3-pane `Left`/`Center`/`Right` geometry, watertight Q16.16 DPI snapping, multi-level headers, midpoint-split `RESIZABLE` handles, Body `SelectionFragment`s, low-level `StickyGroupFragment` projection, atomic `InteractionState` + OCC `UndoStack` (`HistoryOwner::Host` default), streaming RFC-4180 CSV/TSV codecs, and `gridloom` ergonomic sources + optional `serde` `LayoutSnapshot`.
 - **v0.2 Wave 1** adds exact numeric ordering, Unicode lowercase filters, negotiated host comparators and predicates, and adaptive row heights for both resident and large remote views. Frame tokens stamp the host semantic revision. Identity-flat height overrides become effective when their row IDs can be located through the source lease.
-- **Remaining v0.2 work** includes local `group_by` materialization, analytics, segmented remote trees, RTL geometry, pinned row bands, and stamped paste.
+- **v0.2 Wave 2** adds multi-level local grouping of flat rows or tree roots. Group identities live in a bounded trie committed with the prepared view; folding changes `view_epoch` but preserves `query_epoch` and all-matching selection. Group and footer aggregates use direct matches rather than visible scaffolding; footers deduplicate DAG rows. Column facets scan the complete raw dataset with eligible self-column conjuncts removed.
+- The sticky stack shares its per-depth span lookup with scroll anchoring. Incomplete trees use bounded resident segments and tagged root/child gaps; pending pages never allocate one row per missing ordinal. Paged hosts enumerate resident slots through `TreeTopologySource::resident_occurrence_at`, independent of logical branch counts.
+- **Remaining v0.2 work** includes RTL geometry, pinned row bands, and stamped paste.
 
 ## Non-Goals
 

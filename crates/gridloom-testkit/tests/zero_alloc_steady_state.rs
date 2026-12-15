@@ -10,11 +10,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use gridloom::SliceSource;
 use gridloom_core::{
-    CapacityError, CapacityKind, ColId, Count, DataSource, DisplayKey, EffectQueue, FieldId,
-    FocusTarget, FrameBuffers, FrameRequirements, GridEngine, GridError, HitTarget, OccurrenceId,
-    PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities, SourceId,
-    SubPx, ViewRank, Viewport,
+    CapacityError, CapacityKind, CellValue, ColId, Count, DataSource, DisplayKey, EffectQueue,
+    FieldId, FocusTarget, FrameBuffers, FrameRequirements, GridEngine, GridError, HitTarget,
+    OccurrenceId, PinZone, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities,
+    SourceId, SubPx, ViewRank, Viewport,
 };
 use gridloom_testkit::oracle::{DPI_SCALES, assert_watertight_snapshot};
 use gridloom_testkit::{sample_header_groups, standard_pinned_columns};
@@ -343,4 +344,45 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
     });
     assert!(final_sels >= 5);
     assert_eq!(extra_allocs, 0);
+    verify_grouped_sticky_projection();
+}
+
+fn verify_grouped_sticky_projection() {
+    let rows: Vec<_> = (0_i64..512).collect();
+    let source = SliceSource::new(SourceId(43), 1, &rows, |row, field| {
+        CellValue::Int(if field == FieldId(0) {
+            row / 32
+        } else {
+            row / 8
+        })
+    });
+    let mut engine = GridEngine::new(standard_pinned_columns(3), 20 * SUBPX_PER_PX).unwrap();
+    engine.set_group_by(vec![FieldId(0), FieldId(1)]).unwrap();
+    engine.prepare(&source, &mut EffectQueue::new(4)).unwrap();
+    engine
+        .set_viewport(Viewport {
+            width_subpx: 640 * SUBPX_PER_PX,
+            height_subpx: 320 * SUBPX_PER_PX,
+            scroll_y: SubPx::from_px(120),
+            max_sticky_depth: 2,
+            scale: ScaleQ16::try_from_f32(1.25).unwrap(),
+            ..Viewport::default()
+        })
+        .unwrap();
+    let req = engine.frame_requirements().unwrap();
+    assert_eq!(req.sticky, 2);
+    let mut buffers = FrameBuffers::with_requirements(req);
+    let ((), allocs) = measure_allocs(|| {
+        for _ in 0..1_000 {
+            let snapshot = engine.project_into(&mut buffers).unwrap();
+            assert_eq!(snapshot.sticky.len(), 2);
+            assert!(snapshot.rows.iter().all(|row| row.key.is_some()));
+            assert!(matches!(
+                engine.hit_test(&snapshot, 40, 10),
+                HitTarget::StickyGroup { .. }
+            ));
+            black_box(snapshot);
+        }
+    });
+    assert_eq!(allocs, 0);
 }

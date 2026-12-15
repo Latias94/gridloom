@@ -13,14 +13,20 @@ use crate::geometry::{
     Viewport, compute_frame_requirements, hit_test as raw_hit_test,
     project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
 };
-use crate::id::{ColId, FilterId, FrameToken, SourceId};
+use crate::group::{
+    DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner, GroupSortPolicy, MAX_GROUP_DEPTH,
+};
+use crate::id::{ColId, FieldId, FilterId, FrameToken, SourceId};
 use crate::layout_state::{
     ColumnLayoutState, DEFAULT_MIN_CENTER_SUBPX, next_view_instance_id, toggle_sort_in_query,
     validate_hit_against_prepared,
 };
-use crate::pipeline::{PreparedView, ViewEpochs, prepare_view};
+use crate::pipeline::{
+    CandidateExpansion, PreparedView, RemoteTreeBudgets, ViewEpochs, prepare_view_candidate,
+};
 use crate::plan::{FilterExpr, QuerySpec, SortSpec};
 use crate::source::DataSource;
+use crate::tree::TreeExpansionState;
 use crate::units::SUBPX_PER_PX;
 
 pub use crate::engine::GridEngine;
@@ -33,6 +39,7 @@ pub struct TableView {
     instance_id: u64,
     layout: ColumnLayoutState,
     query: QuerySpec,
+    group_interner: GroupInterner,
     prepared: Option<PreparedView>,
     row_axis: RowAxis,
     row_height_subpx: u32,
@@ -58,6 +65,7 @@ impl TableView {
             instance_id: next_view_instance_id(),
             layout,
             query: QuerySpec::default(),
+            group_interner: GroupInterner::default(),
             prepared: None,
             row_axis,
             row_height_subpx,
@@ -114,18 +122,54 @@ impl TableView {
         self.query.filter = filter;
     }
 
+    pub fn set_group_by(&mut self, fields: Vec<FieldId>) -> Result<(), PlanError> {
+        if fields.len() > MAX_GROUP_DEPTH {
+            return Err(PlanError::GroupDepthLimit);
+        }
+        self.query.group_by = fields;
+        Ok(())
+    }
+
+    pub fn set_group_sort_policy(&mut self, policy: GroupSortPolicy) {
+        self.query.group_sort = policy;
+    }
+
     /// Materializes the display view transactionally against a short-lived `&dyn DataSource` lease.
     pub fn prepare(&mut self, source: &dyn DataSource) -> Result<&PreparedView, GridError> {
         let next_view_epoch = self.view_epoch.saturating_add(1);
         let next_frame_id = self.frame_id.saturating_add(1);
         let epochs = ViewEpochs {
             instance_id: self.instance_id,
+            query_epoch: 1,
             view_epoch: next_view_epoch,
             layout_epoch: self.layout.layout_epoch(),
             frame_id: next_frame_id,
         };
-        let prepared = prepare_view(source, &self.query, None, epochs)?;
+        let source_changed = self
+            .prepared
+            .as_ref()
+            .is_some_and(|view| view.token().source != source.source_id());
+        let mut interner = self
+            .group_interner
+            .stage(source_changed, DEFAULT_GROUP_BUDGET);
+        let mut prepared = prepare_view_candidate(
+            source,
+            &self.query,
+            epochs,
+            &mut CandidateExpansion {
+                tree: &mut TreeExpansionState::default(),
+                groups: &GroupExpansionState::default(),
+                interner: &mut interner,
+                remote_budgets: RemoteTreeBudgets::default(),
+            },
+        )?;
+        let changed = self
+            .prepared
+            .as_ref()
+            .is_some_and(|view| view.validate_lease(source).is_err());
+        prepared.reconcile_query_epoch(self.prepared.as_ref(), changed);
         let axis = RowAxis::fixed(prepared.row_count(), self.row_height_subpx)?;
+        self.group_interner = interner;
         self.view_epoch = next_view_epoch;
         self.frame_id = next_frame_id;
         self.row_axis = axis;
@@ -161,6 +205,7 @@ impl TableView {
                 data_rev: 0,
                 topology_rev: 0,
                 semantic_rev: 0,
+                query_epoch: 0,
                 view_epoch: self.view_epoch,
                 layout_epoch: self.layout.layout_epoch(),
                 frame_id: self.frame_id,
@@ -183,7 +228,7 @@ impl TableView {
             headers: (headers.depth > 0).then_some(headers),
             viewport: self.viewport,
             pinned_resident_ranks: &[],
-            sticky_groups: &[],
+            group_spans: self.prepared().and_then(PreparedView::group_spans),
             resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
         }
     }

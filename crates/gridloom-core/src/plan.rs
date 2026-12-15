@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::error::{CapacityError, CapacityKind, PlanError};
+use crate::group::{GroupSortPolicy, MAX_GROUP_DEPTH};
 use crate::id::{CustomFilterId, FieldId, FilterId, PageRoute, RequestId, SourceId};
 use crate::source::{
     CellValue, Count, DataCoverage, DataSource, NumericBound, Read, SourceCapabilities,
@@ -404,6 +405,7 @@ pub struct QuerySpec {
     pub filter: Option<(FilterId, FilterExpr)>,
     pub parent_match_policy: ParentMatchPolicy,
     pub group_by: Vec<FieldId>,
+    pub group_sort: GroupSortPolicy,
     pub seek_ordinal: Option<u64>,
 }
 
@@ -477,19 +479,39 @@ impl ExecutionPlan {
     ) -> Result<Self, PlanError> {
         use StageExecutor::{Bypass, Local, Remote};
 
-        if !query.group_by.is_empty() {
-            return Err(PlanError::UnsupportedGrouping);
-        }
         let complete_exact = caps.coverage == DataCoverage::Complete && count.exact().is_some();
+        if query.group_by.len() > MAX_GROUP_DEPTH {
+            return Err(PlanError::GroupDepthLimit);
+        }
+        let grouping = if query.group_by.is_empty() {
+            Bypass
+        } else if complete_exact && topology_complete != Some(false) {
+            Local
+        } else {
+            return Err(PlanError::UnsupportedGrouping);
+        };
+        let tree = match topology_complete {
+            None => Bypass,
+            Some(true) if complete_exact => Local,
+            Some(false)
+                if caps.child_pages
+                    && (query.filter.is_none()
+                        || (caps.remote_filter && caps.ancestor_closure)) =>
+            {
+                Remote
+            }
+            Some(_) => return Err(PlanError::UnsupportedTreeClosure),
+        };
+        let local = complete_exact && tree != Remote;
         let sort = negotiate_stage(
             !query.sort.is_empty(),
-            complete_exact,
+            local,
             caps.remote_sort,
             PlanError::UnsupportedGlobalSort,
         )?;
         let filter = negotiate_stage(
             query.filter.is_some(),
-            complete_exact,
+            local,
             caps.remote_filter,
             PlanError::UnsupportedGlobalFilter,
         )?;
@@ -497,23 +519,18 @@ impl ExecutionPlan {
             Bypass
         } else if caps.cursor_only || !caps.ordinal_seek || count.exact().is_none() {
             return Err(PlanError::UnsupportedExactSeek);
-        } else if complete_exact {
+        } else if local {
             Local
         } else {
             Remote
-        };
-        let tree = match topology_complete {
-            None => Bypass,
-            Some(true) if complete_exact => Local,
-            Some(_) => return Err(PlanError::UnsupportedTreeClosure),
         };
         Ok(Self {
             filter,
             sort,
             tree,
-            grouping: Bypass,
+            grouping,
             seek,
-            export_complete: complete_exact,
+            export_complete: local,
         })
     }
 }

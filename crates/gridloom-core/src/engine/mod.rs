@@ -3,38 +3,37 @@
 //! Orchestrates `ColumnLayoutState`, `BoundDataset`, and [`InteractionState`]
 //! under strict transactional boundaries without retaining host data borrows.
 
-use alloc::boxed::Box;
+mod analytics;
+mod clipboard;
+mod query;
+
 use alloc::vec::Vec;
 
-use crate::axis::{AnchorMode, HeightMutationStatus, RowAxis};
-use crate::clipboard::{
-    ClipboardSink, TsvDialect, encode_csv_row, encode_tsv_row, export_view_range,
-    plan_view_paste_patches,
-};
+use crate::axis::{AnchorMode, RowAxis};
 use crate::column::{
     ColumnDef, ColumnFlags, ColumnGroup, CompiledHeaders, HeaderKind, SolvedColumns,
 };
-use crate::dataset::{BoundDataset, CommitContext, PrepareContext, RowHeightOp};
-use crate::edit::{CellPatch, DuplicateTargetPolicy, HistoryOwner, VersionScope};
-use crate::error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError};
+use crate::dataset::{AnchorViewport, BoundDataset};
+use crate::edit::{HistoryOwner, VersionScope};
+use crate::error::{CapacityError, GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
     Viewport, compute_frame_requirements, hit_test as raw_hit_test,
     project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
 };
+use crate::group::{DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner};
 use crate::id::{
-    ColId, DisplayKey, EditSessionId, FilterId, FrameToken, MeasureTarget, MeasurementKey,
-    OccurrenceId, RowId, TxId, ViewRank, WriteTarget,
+    ColId, DisplayKey, EditSessionId, FrameToken, OccurrenceId, RowId, ViewRank, WriteTarget,
 };
 use crate::interaction::{
     DirtyFlags, Effect, EffectQueue, HitHint, Input, InteractionState, ReduceContext,
 };
 use crate::layout_state::{
     ColumnLayoutState, DEFAULT_MIN_CENTER_SUBPX, LayoutMutation, next_view_instance_id,
-    toggle_sort_in_query, validate_hit_against_prepared,
+    validate_hit_against_prepared,
 };
-use crate::pipeline::{PreparedView, ViewEpochs};
-use crate::plan::{FilterExpr, PageRequestTracker, ParentMatchPolicy, QuerySpec, SortSpec};
+use crate::pipeline::{PreparedView, RemoteTreeBudgets, ViewEpochs};
+use crate::plan::{PageRequestTracker, QuerySpec};
 use crate::selection::{CellRange, FocusTarget};
 use crate::source::{DataSource, OwnedValue, Read};
 use crate::tree::{ExpandDepth, TreeExpansionState};
@@ -55,6 +54,10 @@ pub struct GridEngine {
     query: QuerySpec,
     configured_expand_depth: ExpandDepth,
     tree_expansion: TreeExpansionState,
+    group_expansion: GroupExpansionState,
+    group_interner: GroupInterner,
+    group_budget: usize,
+    remote_tree_budgets: RemoteTreeBudgets,
     expansion_policy_dirty: bool,
     dataset: BoundDataset,
     anchor_mode: AnchorMode,
@@ -83,6 +86,10 @@ impl GridEngine {
             query: QuerySpec::default(),
             configured_expand_depth: ExpandDepth::None,
             tree_expansion: TreeExpansionState::default(),
+            group_expansion: GroupExpansionState::default(),
+            group_interner: GroupInterner::default(),
+            group_budget: DEFAULT_GROUP_BUDGET,
+            remote_tree_budgets: RemoteTreeBudgets::default(),
             expansion_policy_dirty: false,
             dataset,
             anchor_mode: AnchorMode::Anchor,
@@ -259,7 +266,7 @@ impl GridEngine {
         };
         self.interaction
             .selection
-            .toggle_row_selection(row, source, self.dataset.view_epoch());
+            .toggle_row_selection(row, source, self.dataset.query_epoch());
         true
     }
 
@@ -374,6 +381,7 @@ impl GridEngine {
     pub fn epochs(&self) -> ViewEpochs {
         ViewEpochs {
             instance_id: self.instance_id,
+            query_epoch: self.dataset.query_epoch(),
             view_epoch: self.dataset.view_epoch(),
             layout_epoch: self.layout.layout_epoch(),
             frame_id: self.frame_id,
@@ -394,6 +402,13 @@ impl GridEngine {
             .saturating_sub(u64::from(self.viewport.pinned_bottom_height_subpx))
             .max(body_start);
         body_end - body_start
+    }
+
+    fn anchor_viewport(&self) -> AnchorViewport {
+        AnchorViewport {
+            body_height: self.viewport_body_height_subpx(),
+            max_sticky_depth: self.viewport.sticky_depth(),
+        }
     }
 
     fn clamp_scroll(&mut self) {
@@ -464,7 +479,7 @@ impl GridEngine {
             self.clamp_scroll();
         }
         self.dataset
-            .capture_scroll_anchor(self.viewport.scroll_y, None);
+            .capture_scroll_anchor(self.anchor_viewport(), self.viewport.scroll_y, None);
         Ok(())
     }
 
@@ -477,8 +492,11 @@ impl GridEngine {
         self.clamp_scroll();
         if self.viewport.scroll_x != prev_x || self.viewport.scroll_y != prev_y {
             self.frame_id = self.frame_id.saturating_add(1);
-            self.dataset
-                .capture_scroll_anchor(self.viewport.scroll_y, None);
+            self.dataset.capture_scroll_anchor(
+                self.anchor_viewport(),
+                self.viewport.scroll_y,
+                None,
+            );
         }
     }
 
@@ -494,7 +512,7 @@ impl GridEngine {
             self.frame_id = self.frame_id.saturating_add(1);
         }
         self.dataset
-            .capture_scroll_anchor(self.viewport.scroll_y, None);
+            .capture_scroll_anchor(self.anchor_viewport(), self.viewport.scroll_y, None);
     }
 
     /// Sets a live column resize preview without mutating committed `manual_widths`,
@@ -609,323 +627,6 @@ impl GridEngine {
         Ok(())
     }
 
-    /// Replaces the active [`SortSpec`]. Call [`Self::prepare`] to materialize.
-    pub fn set_sort(&mut self, sort: SortSpec) {
-        if self.query.sort != sort {
-            self.query.sort = sort;
-            self.view_dirty = true;
-        }
-    }
-
-    /// Toggles sorting on `col_id`, preserving custom sort options. Call [`Self::prepare`] to materialize.
-    pub fn toggle_sort(&mut self, col_id: ColId, additive: bool) {
-        if toggle_sort_in_query(self.layout.columns(), &mut self.query, col_id, additive) {
-            self.view_dirty = true;
-        }
-    }
-
-    /// Replaces or clears the active filter expression and syncs reversible tree filter scope.
-    pub fn set_filter(&mut self, filter: Option<(FilterId, FilterExpr)>) {
-        if self.query.filter == filter {
-            return;
-        }
-        let filter_id = filter.as_ref().map(|(id, _)| *id);
-        self.query.filter = filter;
-        self.tree_expansion.sync_filter(filter_id);
-        self.expansion_policy_dirty = true;
-        self.view_dirty = true;
-    }
-
-    /// Sets how matching parent nodes behave during tree filtering.
-    pub fn set_parent_match_policy(&mut self, policy: ParentMatchPolicy) {
-        if self.query.parent_match_policy != policy {
-            self.query.parent_match_policy = policy;
-            self.expansion_policy_dirty = true;
-            self.view_dirty = true;
-        }
-    }
-
-    /// Toggles explicit expansion state for one occurrence in the active scope.
-    ///
-    /// For currently visible nodes under the materialized policy, records `!node.expanded`
-    /// immediately as an explicit boolean (immune to node remounts before the next `prepare`,
-    /// per ADR-0004). When expansion policy or filtering changed since the last `prepare`,
-    /// queues resolution against authoritative `u32` structural depth and live filter closure.
-    pub fn toggle_expand(&mut self, occ: OccurrenceId) {
-        if !self.expansion_policy_dirty
-            && !self.tree_expansion.has_pending_toggle_in_active_scope(occ)
-            && let Some(node) = self
-                .dataset
-                .prepared()
-                .and_then(|p| p.tree_nodes().iter().find(|n| n.occurrence == occ))
-        {
-            let cur = self
-                .tree_expansion
-                .fresh_visible_override(occ)
-                .unwrap_or(node.expanded);
-            self.tree_expansion.set_expanded(occ, !cur);
-            self.view_dirty = true;
-            return;
-        }
-        self.tree_expansion.queue_toggle(occ);
-        self.view_dirty = true;
-    }
-
-    /// Sets explicit expansion state for one occurrence in the active scope.
-    pub fn set_expanded(&mut self, occ: OccurrenceId, expanded: bool) {
-        self.tree_expansion.set_expanded(occ, expanded);
-        self.view_dirty = true;
-    }
-
-    /// Expands all nodes in the active scope without clobbering base intent while filtering.
-    pub fn expand_all(&mut self) {
-        self.tree_expansion.expand_all();
-        self.expansion_policy_dirty = true;
-        self.view_dirty = true;
-    }
-
-    /// Collapses all nodes in the active scope (closing visible ancestors when filtering).
-    pub fn collapse_all(&mut self) {
-        let ancestors: Vec<OccurrenceId> = self
-            .dataset
-            .prepared()
-            .map(|p| {
-                p.tree_nodes()
-                    .iter()
-                    .filter(|n| n.has_children)
-                    .map(|n| n.occurrence)
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.tree_expansion.collapse_all(&ancestors);
-        self.expansion_policy_dirty = true;
-        self.view_dirty = true;
-    }
-
-    /// Sets an explicit height override. An unlocated row receives it during preparation.
-    pub fn set_row_height_override(
-        &mut self,
-        occurrence: OccurrenceId,
-        height_subpx: u32,
-    ) -> Result<HeightMutationStatus, GridError> {
-        self.override_row_height(
-            None,
-            RowHeightOp::SetOverride {
-                target: MeasureTarget::Data(occurrence),
-                height_subpx,
-            },
-        )
-    }
-
-    /// Sets an explicit user height override using a live read lease so `IdentityFlat` rows update immediately too.
-    pub fn set_row_height_override_with_source(
-        &mut self,
-        source: &dyn DataSource,
-        occurrence: OccurrenceId,
-        height_subpx: u32,
-    ) -> Result<HeightMutationStatus, GridError> {
-        self.override_row_height(
-            Some(source),
-            RowHeightOp::SetOverride {
-                target: MeasureTarget::Data(occurrence),
-                height_subpx,
-            },
-        )
-    }
-
-    /// Clears an explicit user height override transactionally.
-    pub fn clear_row_height_override(
-        &mut self,
-        occurrence: OccurrenceId,
-    ) -> Result<HeightMutationStatus, GridError> {
-        self.override_row_height(
-            None,
-            RowHeightOp::ClearOverride {
-                target: MeasureTarget::Data(occurrence),
-            },
-        )
-    }
-
-    /// Clears an explicit user height override using a live read lease so `IdentityFlat` rows and
-    /// scroll anchors reconcile symmetrically.
-    pub fn clear_row_height_override_with_source(
-        &mut self,
-        source: &dyn DataSource,
-        occurrence: OccurrenceId,
-    ) -> Result<HeightMutationStatus, GridError> {
-        self.override_row_height(
-            Some(source),
-            RowHeightOp::ClearOverride {
-                target: MeasureTarget::Data(occurrence),
-            },
-        )
-    }
-
-    fn override_row_height(
-        &mut self,
-        source: Option<&dyn DataSource>,
-        op: RowHeightOp,
-    ) -> Result<HeightMutationStatus, GridError> {
-        Ok(self
-            .mutate_row_height(source, op)?
-            .expect("a valid override is always accepted"))
-    }
-
-    /// Registers the active layout key for a target prior to host row measurement.
-    pub fn register_measurement_key(&mut self, key: MeasurementKey) -> bool {
-        self.dataset.register_measurement_key(key)
-    }
-
-    /// Ingests a host row measurement. Returns `None` if the key is stale, unregistered,
-    /// or the height is zero.
-    pub fn record_row_measurement(
-        &mut self,
-        key: MeasurementKey,
-        height_subpx: u32,
-        reported: bool,
-    ) -> Result<Option<HeightMutationStatus>, GridError> {
-        self.mutate_row_height(
-            None,
-            RowHeightOp::RecordMeasurement {
-                key,
-                height_subpx,
-                reported,
-            },
-        )
-    }
-
-    /// Ingests a host row measurement under a validated read lease so `IdentityFlat` rows and
-    /// scroll anchors reconcile symmetrically.
-    pub fn record_row_measurement_with_source(
-        &mut self,
-        source: &dyn DataSource,
-        key: MeasurementKey,
-        height_subpx: u32,
-        reported: bool,
-    ) -> Result<Option<HeightMutationStatus>, GridError> {
-        self.mutate_row_height(
-            Some(source),
-            RowHeightOp::RecordMeasurement {
-                key,
-                height_subpx,
-                reported,
-            },
-        )
-    }
-
-    fn mutate_row_height(
-        &mut self,
-        source: Option<&dyn DataSource>,
-        op: RowHeightOp,
-    ) -> Result<Option<HeightMutationStatus>, GridError> {
-        let body_h = self.viewport_body_height_subpx();
-        let status = self.dataset.mutate_row_height(
-            source,
-            op,
-            self.anchor_mode,
-            body_h,
-            &mut self.viewport.scroll_y,
-        )?;
-        if status.is_some() {
-            self.frame_id = self.frame_id.saturating_add(1);
-        }
-        Ok(status)
-    }
-
-    /// Synchronizes source identity, materializes [`PreparedView`], updates [`RowAxis`], and
-    /// reconciles scroll anchoring **transactionally**: if preparation fails for any reason,
-    /// the prior source's view, selection, history, and in-flight writes remain 100% intact.
-    pub fn prepare(
-        &mut self,
-        source: &dyn DataSource,
-        effects: &mut EffectQueue,
-    ) -> Result<&PreparedView, GridError> {
-        // Authoritative VersionScope safety gate: never allow Grid-owned UndoStack to rebase
-        // under a scope conflicting with the source's declared OCC granularity.
-        if let (HistoryOwner::Grid(budget), Some(src_scope)) =
-            (self.interaction.history_owner(), source.version_scope())
-            && budget.version_scope != src_scope
-        {
-            return Err(GridError::InvalidInput);
-        }
-
-        let source_changed = self.dataset.is_source_switch(source.source_id());
-        if source_changed {
-            let needed = self.interaction.required_source_change_effects();
-            if effects.remaining() < needed {
-                return Err(CapacityError {
-                    kind: CapacityKind::Effects,
-                    required: needed,
-                    available: effects.remaining(),
-                }
-                .into());
-            }
-        }
-
-        let mut candidate_expansion = if source_changed {
-            TreeExpansionState::new(self.configured_expand_depth)
-        } else {
-            self.tree_expansion.clone()
-        };
-        candidate_expansion.sync_filter(self.query.filter.as_ref().map(|(id, _)| *id));
-
-        let next_frame_id = self.frame_id.saturating_add(1);
-        let candidate = self.dataset.build_prepare_candidate(
-            source,
-            &mut PrepareContext {
-                query: &self.query,
-                candidate_expansion: &mut candidate_expansion,
-                view_dirty: self.view_dirty,
-                instance_id: self.instance_id,
-                layout_epoch: self.layout.layout_epoch(),
-                next_frame_id,
-                scroll_y: self.viewport.scroll_y,
-            },
-        )?;
-
-        // All fallible work succeeded — commit atomically!
-        if source_changed {
-            self.interaction.on_source_changed(effects)?;
-            self.layout
-                .discard_preview_on_source_switch(self.interaction.next_resize_id());
-            self.viewport.scroll_x = SubPx::ZERO;
-            self.viewport.scroll_y = SubPx::ZERO;
-        }
-        self.interaction
-            .bind_source(source.source_id(), source.version_scope());
-        candidate_expansion.clear_visible_toggle_cache();
-        self.tree_expansion = candidate_expansion;
-        self.expansion_policy_dirty = false;
-        self.frame_id = next_frame_id;
-        self.view_dirty = false;
-
-        let body_h = self.viewport_body_height_subpx();
-        let focus = self.interaction.selection.focus;
-        let edit_info = self
-            .interaction
-            .edit
-            .as_ref()
-            .map(|e| (e.session_id, e.origin.occurrence));
-        let _ = self.dataset.commit_prepared(
-            candidate,
-            source,
-            CommitContext {
-                anchor_mode: self.anchor_mode,
-                body_height_subpx: body_h,
-                focus,
-                edit: edit_info,
-            },
-            &mut self.viewport.scroll_y,
-        );
-        self.clamp_scroll();
-        self.dataset
-            .capture_scroll_anchor(self.viewport.scroll_y, Some(source));
-        self.interaction
-            .selection
-            .on_view_or_columns_changed(self.dataset.view_epoch(), self.layout.col_order_epoch());
-        Ok(self.dataset.prepared().expect("just committed"))
-    }
-
     fn current_token(&self) -> FrameToken {
         self.dataset
             .current_token(self.instance_id, self.layout.layout_epoch(), self.frame_id)
@@ -970,7 +671,7 @@ impl GridEngine {
             headers: (headers.depth > 0).then_some(headers),
             viewport: self.viewport,
             pinned_resident_ranks: &pinned_buf[..pinned_len],
-            sticky_groups: &[],
+            group_spans: self.prepared().and_then(PreparedView::group_spans),
             resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
         };
         compute_frame_requirements(&input, selection_count)
@@ -993,7 +694,7 @@ impl GridEngine {
             headers: (headers.depth > 0).then_some(headers),
             viewport: self.viewport,
             pinned_resident_ranks: &pinned_buf[..pinned_len],
-            sticky_groups: &[],
+            group_spans: self.prepared().and_then(PreparedView::group_spans),
             resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
         };
         project_into_with_view_and_selections(
@@ -1355,107 +1056,5 @@ impl GridEngine {
             }
             _ => Ok(false),
         }
-    }
-
-    /// Exports a visual [`CellRange`] as TSV into a bounded [`ClipboardSink`] under a validated read lease.
-    pub fn export_range_tsv(
-        &self,
-        source: &dyn DataSource,
-        range: CellRange,
-        dialect: TsvDialect,
-        sink: &mut dyn ClipboardSink,
-    ) -> Result<(), GridError> {
-        let Some(prepared) = self.dataset.prepared() else {
-            return Ok(());
-        };
-        prepared.validate_lease(source)?;
-        if self.layout.preview_order_diverged() {
-            return Err(GridError::InvalidInput);
-        }
-        export_view_range(
-            prepared,
-            self.layout.solved_columns(),
-            source,
-            range,
-            sink,
-            |cells, sink, is_last| {
-                encode_tsv_row(cells, dialect, sink)?;
-                if !is_last {
-                    sink.write_str("\n").map_err(GridError::Capacity)?;
-                }
-                Ok(())
-            },
-        )
-    }
-
-    /// Exports a visual [`CellRange`] as RFC-4180 CSV into a bounded [`ClipboardSink`] under a validated read lease.
-    pub fn export_range_csv(
-        &self,
-        source: &dyn DataSource,
-        range: CellRange,
-        crlf: bool,
-        sink: &mut dyn ClipboardSink,
-    ) -> Result<(), GridError> {
-        let Some(prepared) = self.dataset.prepared() else {
-            return Ok(());
-        };
-        prepared.validate_lease(source)?;
-        if self.layout.preview_order_diverged() {
-            return Err(GridError::InvalidInput);
-        }
-        export_view_range(
-            prepared,
-            self.layout.solved_columns(),
-            source,
-            range,
-            sink,
-            |cells, sink, _| encode_csv_row(cells, crlf, sink),
-        )
-    }
-
-    /// Plans deduplicated, anti-ABA OCC [`CellPatch`]es for pasting parsed clipboard cells
-    /// starting at `(anchor_rank, anchor_display_col)`.
-    pub fn plan_paste_patches(
-        &self,
-        source: &dyn DataSource,
-        anchor_rank: ViewRank,
-        anchor_display_col: u32,
-        grid_cells: &[Vec<Box<str>>],
-        policy: DuplicateTargetPolicy,
-    ) -> Result<Vec<CellPatch>, GridError> {
-        let Some(prepared) = self.dataset.prepared() else {
-            return Ok(Vec::new());
-        };
-        prepared.validate_lease(source)?;
-        if self.layout.preview_order_diverged() {
-            return Err(GridError::InvalidInput);
-        }
-        plan_view_paste_patches(
-            prepared,
-            self.layout.solved_columns(),
-            self.layout.columns(),
-            source,
-            (anchor_rank, anchor_display_col),
-            grid_cells,
-            policy,
-        )
-    }
-
-    /// Validates that `patches` belong to the currently bound dataset and submits them
-    /// atomically into the interaction write pipeline.
-    pub fn submit_paste_write(
-        &mut self,
-        patches: Vec<CellPatch>,
-        atomic: bool,
-        effects: &mut EffectQueue,
-    ) -> Result<TxId, GridError> {
-        let Some(bound) = self.dataset.source_id() else {
-            return Err(GridError::InvalidInput);
-        };
-        if patches.first().is_none_or(|p| p.target.source != bound) {
-            return Err(GridError::InvalidInput);
-        }
-        self.interaction
-            .submit_paste_write(patches, atomic, effects)
     }
 }

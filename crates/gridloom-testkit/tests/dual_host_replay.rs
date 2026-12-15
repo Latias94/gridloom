@@ -392,6 +392,7 @@ fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
         data_rev: 1,
         topology_rev: 0,
         semantic_rev: 0,
+        query_epoch: 1,
         view_epoch: 1,
         layout_epoch: 1,
         frame_id: 1,
@@ -403,7 +404,7 @@ fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
         headers: None,
         viewport: vp,
         pinned_resident_ranks: &[],
-        sticky_groups: &[],
+        group_spans: None,
         resize_handle_half_width_subpx: 4 * SUBPX_PER_PX,
     };
     let input_large = ProjectionInput {

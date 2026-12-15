@@ -240,8 +240,9 @@ proptest! {
         let solved = solve_column_widths(&cols, u64::from(vp_w_px * SUBPX_PER_PX), 48 * u64::from(SUBPX_PER_PX), &[]).unwrap();
         let leaves: Vec<_> = solved.cols.iter().map(|c| (c.col_id, c.effective_pin)).collect();
         let headers = compile_headers(&leaves, &groups).unwrap();
-        let sticky_end = axis.prefix(4).unwrap().0;
-        let sticky_groups = [(DisplayKey::Group(GroupId(1)), 0_u16, 0_u64, sticky_end)];
+        let group_spans = gridloom_core::GroupSpanIndex::new(vec![vec![gridloom_core::GroupSpan {
+            id: GroupId(1), depth: 0, start_rank: ViewRank(0), end_rank: ViewRank(4),
+        }]]).unwrap();
         let viewport = Viewport {
             width_subpx: vp_w_px * SUBPX_PER_PX,
             height_subpx: vp_h_px * SUBPX_PER_PX,
@@ -262,6 +263,7 @@ proptest! {
                 data_rev: 1,
                 topology_rev: 0,
                 semantic_rev: 0,
+                query_epoch: 1,
                 view_epoch: 1,
                 layout_epoch: 1,
                 frame_id: 1,
@@ -271,7 +273,7 @@ proptest! {
             headers: Some(&headers),
             viewport,
             pinned_resident_ranks: &[ViewRank(0), ViewRank(axis.len() - 1)],
-            sticky_groups: &sticky_groups,
+            group_spans: Some(&group_spans),
             resize_handle_half_width_subpx: 3 * SUBPX_PER_PX,
         };
         let req = gridloom_core::compute_frame_requirements(&input, 0).unwrap();
@@ -471,6 +473,7 @@ proptest! {
             data_rev: 1,
             topology_rev: 0,
             semantic_rev: 0,
+            query_epoch: 1,
             view_epoch: 1,
             layout_epoch: 1,
             frame_id: 1,

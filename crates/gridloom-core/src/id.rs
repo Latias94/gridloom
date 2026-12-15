@@ -146,6 +146,12 @@ pub enum MeasureTarget {
     Summary(SummaryId),
 }
 
+impl From<OccurrenceId> for MeasureTarget {
+    fn from(occurrence: OccurrenceId) -> Self {
+        Self::Data(occurrence)
+    }
+}
+
 impl From<MeasureTarget> for DisplayKey {
     fn from(target: MeasureTarget) -> Self {
         match target {
@@ -167,6 +173,7 @@ pub struct FrameToken {
     pub data_rev: u64,
     pub topology_rev: u64,
     pub semantic_rev: u64,
+    pub query_epoch: u64,
     pub view_epoch: u64,
     pub layout_epoch: u64,
     pub frame_id: u64,

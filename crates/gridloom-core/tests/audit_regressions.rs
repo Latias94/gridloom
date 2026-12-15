@@ -163,6 +163,7 @@ fn partial_commit_records_prefix_clears_stale_redo_serializes_writes_and_rejects
         data_rev: 1,
         topology_rev: 0,
         semantic_rev: 0,
+        query_epoch: 1,
         view_epoch: 1,
         layout_epoch: 1,
         frame_id: 1,

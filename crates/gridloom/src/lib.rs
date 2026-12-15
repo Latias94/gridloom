@@ -108,9 +108,9 @@ pub mod sources;
 
 #[cfg(feature = "serde")]
 pub use layout_config::{
-    ColumnLayoutEntry, LAYOUT_SNAPSHOT_VERSION, LayoutSnapshot, SerializedMissingOrder,
-    SerializedNullOrder, SerializedPinZone, SerializedSortDirection, SerializedTextCollation,
-    SortLayoutEntry, apply_layout, capture_layout,
+    ColumnLayoutEntry, LAYOUT_SNAPSHOT_VERSION, LayoutSnapshot, SerializedGroupSortPolicy,
+    SerializedMissingOrder, SerializedNullOrder, SerializedPinZone, SerializedSortDirection,
+    SerializedTextCollation, SortLayoutEntry, apply_layout, capture_layout,
 };
 pub use sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
 
@@ -118,13 +118,14 @@ pub use sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
 pub mod prelude {
     pub use crate::sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
     pub use gridloom_core::{
-        AnchorMode, CellPatch, CellRange, CellValue, ColId, ColumnDef, ColumnFlags, ColumnGroup,
-        ColumnGroupChild, CustomFilterId, DataSource, DisplayKey, DuplicateTargetPolicy, Effect,
-        EffectQueue, ExpandDepth, FieldId, FilterExpr, FilterId, FilterOp, FrameBuffers,
-        GridEngine, GridError, GridViewSnapshot, HeaderId, HeightMutationStatus, HistoryBudget,
-        HistoryOwner, HitHint, HitTarget, Input, KeyCode, LayoutDirection, Modifiers, NumericBound,
-        OccurrenceId, OwnedValue, ParentMatchPolicy, PinZone, PointerButton, PointerId, QuerySpec,
-        Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection, SortKeySpec, SortSpec,
+        Aggregation, AnchorMode, CellPatch, CellRange, CellValue, ColId, ColumnDef, ColumnFacets,
+        ColumnFlags, ColumnGroup, ColumnGroupChild, CustomFilterId, DataSource, DisplayKey,
+        DuplicateTargetPolicy, Effect, EffectQueue, ExpandDepth, FieldId, FilterExpr, FilterId,
+        FilterOp, FrameBuffers, GridEngine, GridError, GridViewSnapshot, GroupId, GroupSortPolicy,
+        GroupValue, HeaderId, HeightMutationStatus, HistoryBudget, HistoryOwner, HitHint,
+        HitTarget, Input, KeyCode, LayoutDirection, Modifiers, NumericBound, OccurrenceId,
+        OwnedValue, ParentMatchPolicy, PinZone, PointerButton, PointerId, QuerySpec, Read,
+        RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection, SortKeySpec, SortSpec,
         SourceId, SubPx, TableView, TreeTopologySource, TsvDialect, TxId, TypedValueKey,
         VersionScope, ViewRank, Viewport, WidthPolicy, WriteOutcome,
     };
@@ -315,6 +316,8 @@ mod tests {
             collation: TextCollation::UnicodeLowercaseInsensitive,
             compare_id: 7,
         }));
+        engine.set_group_by(vec![FieldId(1), FieldId(0)]).unwrap();
+        engine.set_group_sort_policy(GroupSortPolicy::ByGroupValue(SortDirection::Descending));
 
         let snap = capture_layout(&engine);
         let encoded = serde_json::to_string(&snap).unwrap();
@@ -335,6 +338,11 @@ mod tests {
         assert_eq!(k.missing, MissingOrder::First);
         assert_eq!(k.collation, TextCollation::UnicodeLowercaseInsensitive);
         assert_eq!(k.compare_id, 7);
+        assert_eq!(restored.query().group_by, [FieldId(1), FieldId(0)]);
+        assert_eq!(
+            restored.query().group_sort,
+            GroupSortPolicy::ByGroupValue(SortDirection::Descending)
+        );
 
         let mut bad = snap;
         bad.version = 2;

@@ -570,6 +570,7 @@ fn convergence_occ_version_scope_source_ownership_and_linear_rebase() {
             data_rev: 1,
             topology_rev: 0,
             semantic_rev: 0,
+            query_epoch: 1,
             view_epoch: 1,
             layout_epoch: 1,
             frame_id: 1,

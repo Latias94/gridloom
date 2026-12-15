@@ -93,6 +93,7 @@
 
 extern crate alloc;
 
+pub mod analytics;
 pub mod axis;
 pub mod clipboard;
 pub mod column;
@@ -102,6 +103,7 @@ pub mod engine;
 pub mod error;
 pub mod geometry;
 mod gesture;
+pub mod group;
 pub mod id;
 pub mod interaction;
 mod layout_state;
@@ -114,6 +116,7 @@ pub mod table_view;
 pub mod tree;
 pub mod units;
 
+pub use analytics::{Aggregation, ColumnFacets};
 pub use axis::{
     AnchorMode, BLOCK_LEN, HeightMutationStatus, MAX_CHUNKED_ROW_HEIGHT_SUBPX, MAX_RESIDENT_ROWS,
     RowAxis, RowMeasurementStore, ScrollAnchorState, reconcile_scroll_anchor,
@@ -141,6 +144,11 @@ pub use geometry::{
     StickyGroupFragment, Viewport, compute_frame_requirements, hit_test, project_into,
     project_into_with_view_and_selections, resolve_hit,
 };
+pub use group::{
+    DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner, GroupNode, GroupSortPolicy,
+    GroupSpan, GroupSpanIndex, MAX_GROUP_DEPTH, StickyLayer, StickyPushOff, StickyStack,
+    sticky_stack_at,
+};
 pub use id::{
     ColId, CustomFilterId, DisplayKey, EditSessionId, FieldId, FilterId, FrameToken, GroupId,
     HeaderId, MeasureTarget, MeasurementKey, OccurrenceId, PageRoute, PointerId, RecordVersion,
@@ -150,7 +158,10 @@ pub use interaction::{
     CursorHint, DirtyFlags, Effect, EffectQueue, GestureFsm, HitHint, Input, InteractionState,
     KeyCode, Modifiers, PointerButton, ReduceContext, WheelUnit,
 };
-pub use pipeline::{PreparedRowInfo, PreparedView, ViewEpochs, prepare_view};
+pub use pipeline::{
+    DirectMatch, PreparedRowInfo, PreparedView, RemoteTreeBudgets, RemoteTreeSegment, ViewEpochs,
+    prepare_view, prepare_view_with_budgets,
+};
 pub use plan::{
     ExecutionPlan, FilterExpr, FilterOp, MissingOrder, NullOrder, PageKey, PageRequestTracker,
     ParentMatchPolicy, QuerySpec, SortKeySpec, SortSpec, StageExecutor, TextCollation, TriMatch,

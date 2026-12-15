@@ -4,39 +4,28 @@
 //! so source switches are atomic full replacements, pre-binding measurements never leak
 //! across sources, and all row-height mutations share one transactional reconciliation pipeline.
 
+mod anchor;
+
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use crate::axis::{
-    AnchorMode, HeightMutationStatus, RowAxis, RowMeasurementStore, ScrollAnchorState,
-    reconcile_scroll_anchor,
-};
+pub(crate) use anchor::AnchorViewport;
+use anchor::{CapturedAnchor, resolve_for_height, resolve_in_previous};
+
+use crate::axis::{AnchorMode, HeightMutationStatus, RowAxis, RowMeasurementStore};
 use crate::error::{GridError, OverflowError, PlanError};
 use crate::id::{
     DisplayKey, EditSessionId, FrameToken, MeasureTarget, MeasurementKey, OccurrenceId, RowId,
     SourceId, ViewRank,
 };
-use crate::pipeline::{PreparedView, ViewEpochs, prepare_view_mut};
+use crate::pipeline::{CandidateExpansion, PreparedView, ViewEpochs, prepare_view_candidate};
 use crate::plan::{PageRequestTracker, QuerySpec};
 use crate::selection::FocusTarget;
 use crate::source::{DataSource, SourceCapabilities, TreeTopologySource};
-use crate::tree::TreeExpansionState;
 use crate::units::SubPx;
 
 pub(crate) const DEFAULT_PAGE_IN_FLIGHT: usize = 16;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CachedAnchor {
-    FlatRow {
-        row: RowId,
-        intra_offset_subpx: u64,
-    },
-    TreeOccurrence {
-        occurrence: OccurrenceId,
-        intra_offset_subpx: u64,
-    },
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OrderRevState {
@@ -151,9 +140,7 @@ pub(crate) struct BoundViewState {
     order_rev: OrderRevState,
     row_axis: RowAxis,
     measurements: RowMeasurementStore,
-    scroll_anchor: Option<ScrollAnchorState>,
-    cached_anchor: Option<CachedAnchor>,
-    anchor_scroll_y: Option<SubPx>,
+    scroll_anchor: Option<CapturedAnchor>,
     cached_focus_rank: Option<(FocusTarget, ViewRank)>,
     cached_edit_rank: Option<(EditSessionId, ViewRank)>,
     page_tracker: PageRequestTracker,
@@ -171,133 +158,26 @@ impl BoundViewState {
 
     fn compute_scroll_anchor(
         &self,
+        viewport: AnchorViewport,
         scroll_y: SubPx,
         source: Option<&dyn DataSource>,
-    ) -> (Option<ScrollAnchorState>, Option<CachedAnchor>) {
-        let Some((rank, intra)) = self.row_axis.locate(scroll_y) else {
-            return (None, None);
-        };
-        if let Some(info) = self.prepared.row_info(ViewRank(rank), source) {
-            let state = ScrollAnchorState {
-                key: info.key,
-                sticky_ref_subpx: 0,
-                intra_offset_subpx: intra.0,
-            };
-            let cached = if self.prepared.is_tree() {
-                info.key
-                    .occurrence()
-                    .map(|occurrence| CachedAnchor::TreeOccurrence {
-                        occurrence,
-                        intra_offset_subpx: intra.0,
-                    })
-            } else {
-                info.row.map(|row| CachedAnchor::FlatRow {
-                    row,
-                    intra_offset_subpx: intra.0,
-                })
-            };
-            (Some(state), cached)
-        } else {
-            let state = self
-                .prepared
-                .display_key_at(ViewRank(rank))
-                .map(|key| ScrollAnchorState {
-                    key,
-                    sticky_ref_subpx: 0,
-                    intra_offset_subpx: intra.0,
-                });
-            let cached = if self.prepared.is_tree() {
-                state.and_then(|s| s.key.occurrence()).map(|occurrence| {
-                    CachedAnchor::TreeOccurrence {
-                        occurrence,
-                        intra_offset_subpx: intra.0,
-                    }
-                })
-            } else {
-                self.prepared
-                    .row_id_at(ViewRank(rank))
-                    .map(|row| CachedAnchor::FlatRow {
-                        row,
-                        intra_offset_subpx: intra.0,
-                    })
-            };
-            (state, cached)
-        }
+    ) -> Option<CapturedAnchor> {
+        viewport.capture(
+            &self.prepared,
+            &self.row_axis,
+            scroll_y,
+            source,
+            self.scroll_anchor,
+        )
     }
 
-    fn capture_scroll_anchor(&mut self, scroll_y: SubPx, source: Option<&dyn DataSource>) {
-        let (anchor, cached) = self.compute_scroll_anchor(scroll_y, source);
-        if source.is_none()
-            && cached.is_none()
-            && self.cached_anchor.is_some()
-            && self.anchor_scroll_y == Some(scroll_y)
-        {
-            return;
-        }
-        self.scroll_anchor = anchor;
-        self.cached_anchor = cached;
-        self.anchor_scroll_y = Some(scroll_y);
-    }
-
-    fn resolve_anchor_rank(
-        &self,
+    fn capture_scroll_anchor(
+        &mut self,
+        viewport: AnchorViewport,
+        scroll_y: SubPx,
         source: Option<&dyn DataSource>,
-    ) -> Option<(u64, ScrollAnchorState)> {
-        if let Some(anchor) = self.scroll_anchor
-            && let Some(rank) = self.prepared.locate_display_key(anchor.key)
-        {
-            return Some((rank.0, anchor));
-        }
-        match self.cached_anchor {
-            Some(CachedAnchor::TreeOccurrence {
-                occurrence,
-                intra_offset_subpx,
-            }) if self.prepared.is_tree() => self
-                .prepared
-                .locate_display_key(DisplayKey::Data(occurrence))
-                .map(|rank| {
-                    (
-                        rank.0,
-                        ScrollAnchorState {
-                            key: DisplayKey::Data(occurrence),
-                            sticky_ref_subpx: 0,
-                            intra_offset_subpx,
-                        },
-                    )
-                }),
-            Some(CachedAnchor::FlatRow {
-                row,
-                intra_offset_subpx,
-            }) if !self.prepared.is_tree() => {
-                let occ = OccurrenceId::from_flat_row(row);
-                if let Some(rank) = self.prepared.locate_display_key(DisplayKey::Data(occ)) {
-                    return Some((
-                        rank.0,
-                        ScrollAnchorState {
-                            key: DisplayKey::Data(occ),
-                            sticky_ref_subpx: 0,
-                            intra_offset_subpx,
-                        },
-                    ));
-                }
-                if self.prepared.is_identity_flat()
-                    && let Some(src) = source
-                    && let Some(ordinal) = src.locate_row(row)
-                    && ordinal < self.prepared.row_count()
-                {
-                    return Some((
-                        ordinal,
-                        ScrollAnchorState {
-                            key: DisplayKey::Data(occ),
-                            sticky_ref_subpx: 0,
-                            intra_offset_subpx,
-                        },
-                    ));
-                }
-                None
-            }
-            _ => None,
-        }
+    ) {
+        self.scroll_anchor = self.compute_scroll_anchor(viewport, scroll_y, source);
     }
 
     fn refresh_resident_caches(
@@ -333,19 +213,20 @@ impl BoundViewState {
 /// Bundled inputs for computing a [`PreparedCandidate`] transactionally.
 pub(crate) struct PrepareContext<'a> {
     pub(crate) query: &'a QuerySpec,
-    pub(crate) candidate_expansion: &'a mut TreeExpansionState,
+    pub(crate) expansion: CandidateExpansion<'a>,
     pub(crate) view_dirty: bool,
     pub(crate) instance_id: u64,
     pub(crate) layout_epoch: u64,
     pub(crate) next_frame_id: u64,
     pub(crate) scroll_y: SubPx,
+    pub(crate) viewport: AnchorViewport,
 }
 
 /// Bundled reconciliation context for committing a [`PreparedCandidate`] atomically.
 #[derive(Clone, Copy)]
 pub(crate) struct CommitContext {
     pub(crate) anchor_mode: AnchorMode,
-    pub(crate) body_height_subpx: u64,
+    pub(crate) viewport: AnchorViewport,
     pub(crate) focus: FocusTarget,
     pub(crate) edit: Option<(EditSessionId, OccurrenceId)>,
 }
@@ -361,7 +242,7 @@ pub(crate) struct PreparedCandidate {
     prepared: PreparedView,
     row_axis: RowAxis,
     view_epoch: u64,
-    pre_prepare_anchor: (Option<ScrollAnchorState>, Option<CachedAnchor>),
+    anchor: Option<(ViewRank, CapturedAnchor)>,
 }
 
 /// Single-authority dataset binding state machine (`Unbound` vs `Bound`).
@@ -447,6 +328,10 @@ impl BoundDataset {
         }
     }
 
+    pub(crate) fn query_epoch(&self) -> u64 {
+        self.prepared().map_or(0, PreparedView::query_epoch)
+    }
+
     pub(crate) fn current_token(
         &self,
         instance_id: u64,
@@ -460,6 +345,7 @@ impl BoundDataset {
                 data_rev: 0,
                 topology_rev: 0,
                 semantic_rev: 0,
+                query_epoch: 0,
                 view_epoch: 0,
                 layout_epoch,
                 frame_id,
@@ -475,11 +361,12 @@ impl BoundDataset {
 
     pub(crate) fn capture_scroll_anchor(
         &mut self,
+        viewport: AnchorViewport,
         scroll_y: SubPx,
         source: Option<&dyn DataSource>,
     ) {
         if let Self::Bound(b) = self {
-            b.capture_scroll_anchor(scroll_y, source);
+            b.capture_scroll_anchor(viewport, scroll_y, source);
         }
     }
 
@@ -522,7 +409,7 @@ impl BoundDataset {
         source: Option<&dyn DataSource>,
         op: RowHeightOp,
         anchor_mode: AnchorMode,
-        body_height_subpx: u64,
+        viewport: AnchorViewport,
         scroll_y: &mut SubPx,
     ) -> Result<Option<HeightMutationStatus>, GridError> {
         if let (Self::Bound(b), Some(src)) = (&*self, source) {
@@ -635,17 +522,13 @@ impl BoundDataset {
                     }
                 };
                 let status = if let Some(rank) = locate_height_rank(&b.prepared, source, target) {
-                    let anchor_pair = b.resolve_anchor_rank(source);
+                    let anchor = b
+                        .compute_scroll_anchor(viewport, *scroll_y, source)
+                        .map(|anchor| resolve_for_height(&b.prepared, source, anchor));
                     b.row_axis.set_height(rank.0, target_height)?;
-                    *scroll_y = reconcile_scroll_anchor(
-                        &b.row_axis,
-                        body_height_subpx,
-                        *scroll_y,
-                        anchor_mode,
-                        anchor_pair,
-                        0,
-                    );
-                    b.capture_scroll_anchor(*scroll_y, source);
+                    *scroll_y =
+                        viewport.restore(&b.prepared, &b.row_axis, *scroll_y, anchor_mode, anchor);
+                    b.capture_scroll_anchor(viewport, *scroll_y, source);
                     HeightMutationStatus::Applied
                 } else {
                     HeightMutationStatus::PendingUnlocated
@@ -688,19 +571,6 @@ impl BoundDataset {
     ) -> Result<PreparedCandidate, GridError> {
         let incoming_source = source.source_id();
         let source_changed = self.is_source_switch(incoming_source);
-        let pre_prepare_anchor = match self {
-            Self::Bound(b) if !source_changed => {
-                if b.prepared.validate_lease(source).is_ok() {
-                    b.compute_scroll_anchor(ctx.scroll_y, Some(source))
-                } else if b.cached_anchor.is_some() && b.anchor_scroll_y == Some(ctx.scroll_y) {
-                    (b.scroll_anchor, b.cached_anchor)
-                } else {
-                    b.compute_scroll_anchor(ctx.scroll_y, None)
-                }
-            }
-            _ => (None, None),
-        };
-
         let topo_rev = source
             .topology()
             .map_or(0, TreeTopologySource::topology_revision);
@@ -735,6 +605,7 @@ impl BoundDataset {
             || (data_changed
                 && (!ctx.query.sort.is_empty()
                     || ctx.query.filter.is_some()
+                    || !ctx.query.group_by.is_empty()
                     || source.topology().is_some()));
 
         let next_view_epoch = if order_may_change || prev_view_epoch == 0 {
@@ -743,17 +614,19 @@ impl BoundDataset {
             prev_view_epoch
         };
 
-        let mut prepared = prepare_view_mut(
+        let mut prepared = prepare_view_candidate(
             source,
             ctx.query,
-            ctx.candidate_expansion,
             ViewEpochs {
                 instance_id: ctx.instance_id,
+                query_epoch: 1,
                 view_epoch: next_view_epoch,
                 layout_epoch: ctx.layout_epoch,
                 frame_id: ctx.next_frame_id,
             },
+            &mut ctx.expansion,
         )?;
+        prepared.reconcile_query_epoch(self.prepared(), data_changed);
         let row_count = prepared.row_count();
         let row_count_changed = prev_row_count.is_some_and(|prev| prev != row_count);
         let final_view_epoch = if row_count_changed && next_view_epoch == prev_view_epoch {
@@ -788,6 +661,16 @@ impl BoundDataset {
             }
         }
         let row_axis = RowAxis::from_overrides(row_count, default_h, &overrides)?;
+        let anchor = match self {
+            Self::Bound(bound) if !source_changed => {
+                let old = &bound.prepared;
+                let lease = old.validate_lease(source).is_ok().then_some(source);
+                bound
+                    .compute_scroll_anchor(ctx.viewport, ctx.scroll_y, lease)
+                    .and_then(|anchor| resolve_in_previous(old, &prepared, source, anchor))
+            }
+            _ => None,
+        };
 
         Ok(PreparedCandidate {
             source_changed,
@@ -798,7 +681,7 @@ impl BoundDataset {
             prepared,
             row_axis,
             view_epoch: final_view_epoch,
-            pre_prepare_anchor,
+            anchor,
         })
     }
 
@@ -824,8 +707,6 @@ impl BoundDataset {
                 row_axis: candidate.row_axis,
                 measurements: fresh_measurements,
                 scroll_anchor: None,
-                cached_anchor: None,
-                anchor_scroll_y: None,
                 cached_focus_rank: None,
                 cached_edit_rank: None,
                 page_tracker: PageRequestTracker::new(DEFAULT_PAGE_IN_FLIGHT),
@@ -840,10 +721,14 @@ impl BoundDataset {
             match self {
                 Self::Bound(b) => {
                     b.measurements.retain_source(candidate.incoming_source);
-                    if candidate.data_changed || candidate.view_epoch != b.view_epoch {
+                    if candidate.prepared.remote_routes_changed(&b.prepared) {
+                        b.page_tracker.clear();
+                    } else if candidate.data_changed
+                        || candidate.prepared.query_epoch() != b.prepared.query_epoch()
+                    {
                         b.page_tracker.invalidate_context(
                             candidate.incoming_source,
-                            candidate.view_epoch,
+                            candidate.prepared.query_epoch(),
                             source.revision(),
                         );
                     }
@@ -853,8 +738,6 @@ impl BoundDataset {
                     b.order_rev = candidate.incoming_order_rev;
                     b.row_axis = candidate.row_axis;
                     b.view_epoch = candidate.view_epoch;
-                    b.scroll_anchor = candidate.pre_prepare_anchor.0;
-                    b.cached_anchor = candidate.pre_prepare_anchor.1;
                     b
                 }
                 Self::Unbound(_) => {
@@ -877,7 +760,7 @@ impl BoundDataset {
                         unbound.into_measurements_for(candidate.incoming_source);
                     page_tracker.invalidate_context(
                         candidate.incoming_source,
-                        candidate.view_epoch,
+                        candidate.prepared.query_epoch(),
                         source.revision(),
                     );
                     *self = Self::Bound(Box::new(BoundViewState {
@@ -889,8 +772,6 @@ impl BoundDataset {
                         row_axis: candidate.row_axis,
                         measurements,
                         scroll_anchor: None,
-                        cached_anchor: None,
-                        anchor_scroll_y: None,
                         cached_focus_rank: None,
                         cached_edit_rank: None,
                         page_tracker,
@@ -903,16 +784,14 @@ impl BoundDataset {
                 }
             }
         };
-        let anchor_pair = bound.resolve_anchor_rank(Some(source));
-        *scroll_y = reconcile_scroll_anchor(
+        *scroll_y = ctx.viewport.restore(
+            &bound.prepared,
             &bound.row_axis,
-            ctx.body_height_subpx,
             *scroll_y,
             ctx.anchor_mode,
-            anchor_pair,
-            0,
+            candidate.anchor,
         );
-        bound.capture_scroll_anchor(*scroll_y, Some(source));
+        bound.capture_scroll_anchor(ctx.viewport, *scroll_y, Some(source));
         bound.refresh_resident_caches(source, ctx.focus, ctx.edit);
         match self {
             Self::Bound(b) => &b.prepared,

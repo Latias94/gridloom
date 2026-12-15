@@ -492,6 +492,10 @@ impl DataSource for OwnedTableSource {
     fn order_revision(&self) -> Option<u64> {
         Some(self.order_rev)
     }
+
+    fn membership_revision(&self) -> Option<u64> {
+        Some(self.order_rev)
+    }
 }
 
 /// Mutable in-memory hierarchical / multi-occurrence DAG `TreeGrid` source.

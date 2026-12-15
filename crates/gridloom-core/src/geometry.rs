@@ -6,6 +6,7 @@ use core::{mem::size_of, ops::Range};
 use crate::axis::RowAxis;
 use crate::column::{CompiledHeaders, HeaderKind, HeaderSpan, SolvedColumns};
 use crate::error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError};
+use crate::group::{GroupSpanIndex, StickyStack, sticky_stack_at};
 use crate::id::{ColId, DisplayKey, FrameToken, RecordVersion, RowId, ViewRank};
 use crate::pipeline::{PreparedView, validate_frame_lease};
 use crate::selection::CellRange;
@@ -27,6 +28,20 @@ pub struct Viewport {
     pub overscan_rows: u16,
     pub overscan_cols: u16,
     pub max_sticky_depth: u8,
+}
+
+impl Viewport {
+    pub(crate) fn sticky_depth(self) -> u8 {
+        if self
+            .scale
+            .snap_subpx_to_device_px(i64::from(self.width_subpx))
+            > 0
+        {
+            self.max_sticky_depth
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +206,8 @@ pub struct GridViewSnapshot<'b> {
     pub cols: &'b [ColBand],
     pub headers: &'b [HeaderFragment],
     pub sticky: &'b [StickyGroupFragment],
+    pub sticky_inset_subpx: i64,
+    pub phys_sticky_inset: i32,
     pub selections: &'b [SelectionFragment],
     pub handles: &'b [ResizeHandleRect],
     /// Boundaries of the three pane slices in `cols`.
@@ -213,8 +230,7 @@ pub struct ProjectionInput<'a> {
     pub headers: Option<&'a CompiledHeaders>,
     pub viewport: Viewport,
     pub pinned_resident_ranks: &'a [ViewRank],
-    /// Candidates for sticky overlay, with zero-based depth and global subtree bounds.
-    pub sticky_groups: &'a [(DisplayKey, u16, u64, u64)],
+    pub group_spans: Option<&'a GroupSpanIndex>,
     pub resize_handle_half_width_subpx: u32,
 }
 
@@ -313,6 +329,7 @@ struct Projection<'a> {
     body: Span,
     row_range: Range<u64>,
     scroll: (SubPx, SubPx),
+    sticky: StickyStack,
 }
 
 impl<'a> Projection<'a> {
@@ -402,6 +419,15 @@ impl<'a> Projection<'a> {
             .0
             .min(input.rows.total_extent().0.saturating_sub(body_height));
         let row_range = row_window(input.rows, scroll_y, body_height, vp.overscan_rows);
+        let sticky = sticky_stack_at(
+            input.rows,
+            input
+                .group_spans
+                .map_or(&[], GroupSpanIndex::spans_by_depth),
+            SubPx(scroll_y),
+            body_end - body_start,
+            vp.sticky_depth(),
+        );
         Ok(Self {
             input: *input,
             panes,
@@ -415,6 +441,7 @@ impl<'a> Projection<'a> {
             },
             row_range,
             scroll: (SubPx(scroll_x), SubPx(scroll_y)),
+            sticky,
         })
     }
 
@@ -439,14 +466,9 @@ impl<'a> Projection<'a> {
         };
         let clip = local.clipped(self.body);
         let (phys_y0, phys_y1) = clip.snapped(self.input.viewport.scale);
-        let key = self
-            .input
-            .sticky_groups
-            .iter()
-            .find_map(|&(key, _, group_start, _)| (group_start == start).then_some(key));
         RowBand {
             rank,
-            key,
+            key: None,
             local_y0: local.start,
             local_y1: local.end,
             clip_y0: clip.start,
@@ -664,59 +686,19 @@ impl<'a> Projection<'a> {
     }
 
     fn sticky_fragments(&self) -> impl Iterator<Item = StickyGroupFragment> + '_ {
-        let mut slot = self.body.start;
-        let mut enclosing = 0..self.input.rows.total_extent().0;
-        let viewport = self.input.viewport;
-        let enabled = !self.input.sticky_groups.is_empty()
-            && viewport
-                .scale
-                .snap_subpx_to_device_px(i64::from(viewport.width_subpx))
-                > 0;
-        (0..u16::from(viewport.max_sticky_depth) * u16::from(enabled)).filter_map(move |depth| {
-            if slot >= self.body.end {
-                return None;
-            }
-            let at_slot = self
-                .scroll
-                .1
-                .0
-                .saturating_add((slot - self.body.start) as u64);
-            let &(key, _, start, end) = self
-                .input
-                .sticky_groups
-                .iter()
-                .filter(|&&(_, group_depth, start, end)| {
-                    group_depth == depth
-                        && start >= enclosing.start
-                        && end <= enclosing.end
-                        && start < end
-                        && start <= at_slot
-                        && end > self.scroll.1.0
-                })
-                .max_by_key(|group| group.2)?;
-            let (rank, intra) = self.input.rows.locate(SubPx(start))?;
-            if intra != SubPx::ZERO {
-                return None;
-            }
-            let height = i64::from(self.input.rows.height_at(rank)?);
-            enclosing = start..end;
-            let local_y1 = (slot + height).min(self.local_y(end));
-            let local_y0 = local_y1 - height;
+        let start = self.body.start;
+        let scale = self.input.viewport.scale;
+        self.sticky.layers().iter().filter_map(move |layer| {
             let clip = Span {
-                start: local_y0,
-                end: local_y1,
-            }
-            .clipped(Span {
-                start: slot,
-                end: self.body.end,
-            });
-            slot = clip.end;
-            let (phys_y0, phys_y1) = clip.snapped(self.input.viewport.scale);
+                start: start + layer.clip_start_subpx as i64,
+                end: start + layer.clip_end_subpx as i64,
+            };
+            let (phys_y0, phys_y1) = clip.snapped(scale);
             (phys_y0 < phys_y1).then_some(StickyGroupFragment {
-                key,
-                depth,
-                local_y0,
-                local_y1,
+                key: DisplayKey::Group(layer.id),
+                depth: layer.depth,
+                local_y0: start + layer.offset_start_subpx,
+                local_y1: start + layer.offset_end_subpx,
                 phys_y0,
                 phys_y1,
             })
@@ -823,6 +805,7 @@ pub fn project_into_with_view_and_selections<'b>(
             || vt.data_rev != input.token.data_rev
             || vt.topology_rev != input.token.topology_rev
             || vt.semantic_rev != input.token.semantic_rev
+            || vt.query_epoch != input.token.query_epoch
             || vt.view_epoch != input.token.view_epoch
             || view.row_count() != input.rows.len()
         {
@@ -844,9 +827,7 @@ pub fn project_into_with_view_and_selections<'b>(
     projection.emit_rows(&mut buffers.rows);
     if let Some(view) = prepared {
         for band in &mut buffers.rows {
-            if band.key.is_none() {
-                band.key = view.materialized_display_key_at(band.rank);
-            }
+            band.key = view.materialized_display_key_at(band.rank);
         }
     }
     let mut col_splits = [0; 4];
@@ -879,11 +860,17 @@ pub fn project_into_with_view_and_selections<'b>(
         end: i64::from(input.viewport.height_subpx),
     };
     let scale = input.viewport.scale;
+    let sticky_inset_subpx = projection.sticky.sticky_inset_subpx as i64;
+    let body_clip_y = projection.body.snapped(scale);
     Ok(GridViewSnapshot {
         rows: &buffers.rows,
         cols: &buffers.cols,
         headers: &buffers.headers,
         sticky: &buffers.sticky,
+        sticky_inset_subpx,
+        phys_sticky_inset: scale
+            .snap_subpx_to_device_px(projection.body.start + sticky_inset_subpx)
+            - body_clip_y.0,
         selections: &buffers.selections,
         handles: &buffers.handles,
         col_splits,
@@ -891,7 +878,7 @@ pub fn project_into_with_view_and_selections<'b>(
             .panes
             .map(|pane| pane.clip.snapped_rect(viewport_y, scale)),
         header_clip_y: projection.header.snapped(scale),
-        body_clip_y: projection.body.snapped(scale),
+        body_clip_y,
         scroll: projection.scroll,
         content_size: (input.columns.total_width, input.rows.total_extent()),
         token: input.token,
@@ -1202,11 +1189,13 @@ mod tests {
         ColumnDef, ColumnFlags, ColumnGroup, ColumnGroupChild, WidthPolicy, compile_headers,
         solve_column_widths,
     };
+    use crate::group::GroupSpan;
     use crate::id::{FieldId, GroupId, HeaderId, OccurrenceId, PageRoute, SourceId};
     use crate::source::{
         CellValue, Count, Read, SourceCapabilities, SubtreeCoverage, TreeNodeMeta,
         TreeTopologySource,
     };
+    use alloc::vec;
 
     const TOKEN: FrameToken = FrameToken {
         instance_id: 0,
@@ -1214,6 +1203,7 @@ mod tests {
         data_rev: 12,
         topology_rev: 0,
         semantic_rev: 0,
+        query_epoch: 1,
         view_epoch: 3,
         layout_epoch: 5,
         frame_id: 9,
@@ -1244,6 +1234,25 @@ mod tests {
         rows: RowAxis,
         columns: SolvedColumns,
         headers: CompiledHeaders,
+        groups: GroupSpanIndex,
+    }
+
+    fn fixture_groups(end: u64) -> GroupSpanIndex {
+        GroupSpanIndex::new(vec![
+            vec![GroupSpan {
+                id: GroupId(88),
+                depth: 0,
+                start_rank: ViewRank(0),
+                end_rank: ViewRank(end),
+            }],
+            vec![GroupSpan {
+                id: GroupId(89),
+                depth: 1,
+                start_rank: ViewRank(1),
+                end_rank: ViewRank(4),
+            }],
+        ])
+        .unwrap()
     }
 
     impl Fixture {
@@ -1271,6 +1280,7 @@ mod tests {
                 rows,
                 columns,
                 headers,
+                groups: fixture_groups(6),
             }
         }
 
@@ -1300,7 +1310,7 @@ mod tests {
                     ViewRank(9),
                     ViewRank(2),
                 ],
-                sticky_groups: &[(INNER, 1, 190, 581), (OUTER, 0, 0, 1093)],
+                group_spans: Some(&self.groups),
                 resize_handle_half_width_subpx: 31,
             }
         }
@@ -1387,7 +1397,7 @@ mod tests {
                 .enumerate()
                 {
                     if contains(x, edges) {
-                        let key = [OUTER, INNER].get(rank).copied();
+                        let key = None;
                         return HitTarget::BodyCell {
                             token,
                             identity_mode: RowIdentityMode::Unresolved,
@@ -1487,7 +1497,8 @@ mod tests {
         assert_eq!(view.sticky[0].key, OUTER);
         input.viewport.max_sticky_depth = 2;
         input.viewport.scroll_y = SubPx(530);
-        input.sticky_groups = &[(OUTER, 0, 0, 581), (INNER, 1, 190, 581)];
+        let groups = fixture_groups(4);
+        input.group_spans = Some(&groups);
         let view = project_into(&input, &mut buffers).unwrap();
         assert_eq!(view.sticky, []);
         input.viewport.scroll_y = SubPx(499);
@@ -1608,7 +1619,7 @@ mod tests {
                 ..Viewport::default()
             },
             pinned_resident_ranks: &residents,
-            sticky_groups: &[],
+            group_spans: None,
             resize_handle_half_width_subpx: 0,
         };
         let req = compute_frame_requirements(&input, 0).unwrap();
@@ -1657,7 +1668,7 @@ mod tests {
             headers: None,
             viewport: Viewport::default(),
             pinned_resident_ranks: &[ViewRank(0)],
-            sticky_groups: &[],
+            group_spans: None,
             resize_handle_half_width_subpx: 20,
         };
         assert_eq!(
@@ -1942,7 +1953,7 @@ mod tests {
             headers: Some(&headers),
             viewport,
             pinned_resident_ranks: &[],
-            sticky_groups: &[],
+            group_spans: None,
             resize_handle_half_width_subpx: 4 * SUBPX_PER_PX,
         };
         let mut buffers = FrameBuffers::default();

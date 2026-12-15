@@ -39,12 +39,12 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use gridloom_core::{
-    ColId, FieldId, GridEngine, GridError, MissingOrder, NullOrder, PinZone, SortDirection,
-    SortKeySpec, SortSpec, TextCollation,
+    ColId, FieldId, GridEngine, GridError, GroupSortPolicy, MAX_GROUP_DEPTH, MissingOrder,
+    NullOrder, PinZone, SortDirection, SortKeySpec, SortSpec, TextCollation,
 };
 
 /// Current layout snapshot schema version.
-pub const LAYOUT_SNAPSHOT_VERSION: u32 = 3;
+pub const LAYOUT_SNAPSHOT_VERSION: u32 = 4;
 
 /// Serializable horizontal pin zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,12 +208,42 @@ pub struct SortLayoutEntry {
     pub compare_id: u16,
 }
 
-/// Persistent user-facing column and sort configuration snapshot.
+/// Serializable order of sibling group headings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerializedGroupSortPolicy {
+    #[default]
+    ByFirstMember,
+    ByGroupValue(SerializedSortDirection),
+}
+
+impl From<GroupSortPolicy> for SerializedGroupSortPolicy {
+    fn from(value: GroupSortPolicy) -> Self {
+        match value {
+            GroupSortPolicy::ByFirstMember => Self::ByFirstMember,
+            GroupSortPolicy::ByGroupValue(direction) => Self::ByGroupValue(direction.into()),
+        }
+    }
+}
+
+impl From<SerializedGroupSortPolicy> for GroupSortPolicy {
+    fn from(value: SerializedGroupSortPolicy) -> Self {
+        match value {
+            SerializedGroupSortPolicy::ByFirstMember => Self::ByFirstMember,
+            SerializedGroupSortPolicy::ByGroupValue(direction) => {
+                Self::ByGroupValue(direction.into())
+            }
+        }
+    }
+}
+
+/// Persistent user-facing column, sort, and grouping configuration snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutSnapshot {
     pub version: u32,
     pub columns: Vec<ColumnLayoutEntry>,
     pub sort: Vec<SortLayoutEntry>,
+    pub group_by: Vec<u32>,
+    pub group_sort: SerializedGroupSortPolicy,
 }
 
 /// Captures column order, visibility, pin zones, explicit manual width overrides, and full sort policies.
@@ -246,6 +276,13 @@ pub fn capture_layout(engine: &GridEngine) -> LayoutSnapshot {
         version: LAYOUT_SNAPSHOT_VERSION,
         columns,
         sort,
+        group_by: engine
+            .query()
+            .group_by
+            .iter()
+            .map(|field| field.0)
+            .collect(),
+        group_sort: engine.query().group_sort.into(),
     }
 }
 
@@ -256,6 +293,9 @@ pub fn capture_layout(engine: &GridEngine) -> LayoutSnapshot {
 pub fn apply_layout(engine: &mut GridEngine, snapshot: &LayoutSnapshot) -> Result<(), GridError> {
     if snapshot.version != LAYOUT_SNAPSHOT_VERSION {
         return Err(GridError::InvalidInput);
+    }
+    if snapshot.group_by.len() > MAX_GROUP_DEPTH {
+        return Err(gridloom_core::PlanError::GroupDepthLimit.into());
     }
     let mut seen_cols = BTreeSet::new();
     for entry in &snapshot.columns {
@@ -296,5 +336,7 @@ pub fn apply_layout(engine: &mut GridEngine, snapshot: &LayoutSnapshot) -> Resul
         })
         .collect();
     engine.set_sort(SortSpec { keys });
+    engine.set_group_by(snapshot.group_by.iter().copied().map(FieldId).collect())?;
+    engine.set_group_sort_policy(snapshot.group_sort.into());
     Ok(())
 }
