@@ -10,7 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Exact mixed numeric comparison, Unicode lowercase text matching, and revisioned host comparators and predicates.
 - Adaptive sparse variable-height axes and bounded measurement registration; sticky group headers preserve scroll anchors as rows are measured or folded.
-- Bounded multi-level grouping, direct-match group and footer aggregates, and self-excluding column facets. Analytics reject incomplete coverage or unresolved filter membership.
+- Bounded multi-level grouping, direct-match group and footer aggregates, and self-excluding column facets (`FacetOrder::ByValue` / `FacetOrder::FirstSeen`, plus stateless `compute_column_facets`). Analytics reject incomplete coverage or unresolved filter membership.
+- Configurable pin demotion (`PinDemotionPolicy::PreserveCenter` / `Never`), filtered tree disclosure (`FilterExpandPolicy::AutoExpandAncestors` / `PreserveExpansion`), and transactional runtime schema/height mutators (`set_columns`, `set_header_groups`, `set_default_row_height`, `set_default_row_height_with_source`).
 - Segmented remote trees with branch-local gaps and unknown tails. Paging generations fence stale replies and gaps independently of row-identity select-all and its exclusions.
 - RTL center-pane layout, pinned top and bottom data or summary rows, full-width group headers, and mouse and keyboard folding.
 - Field-scoped hit and paste versions, structure-validated frame leases, and explicit paste behavior for synthetic rows. Expanded dual-host, geometry-oracle, and zero-allocation regression coverage.

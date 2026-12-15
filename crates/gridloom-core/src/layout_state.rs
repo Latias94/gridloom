@@ -4,7 +4,7 @@
 //! [`GridEngine`](crate::engine::GridEngine) so width solving, pin demotion,
 //! header compilation, and preview isolation have one single source of truth.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
@@ -14,8 +14,8 @@ use core::sync::atomic::AtomicU32;
 use core::sync::atomic::AtomicU64;
 
 use crate::column::{
-    ColumnDef, ColumnFlags, ColumnGroup, CompiledHeaders, SolvedColumns,
-    compile_headers_for_schema, solve_column_widths,
+    ColumnDef, ColumnFlags, ColumnGroup, CompiledHeaders, PinDemotionPolicy, SolvedColumns,
+    compile_headers_for_schema, prune_header_groups, solve_column_widths_with_policy,
 };
 use crate::error::{GridError, OverflowError, PlanError};
 use crate::geometry::{HitTarget, RowIdentityMode};
@@ -174,7 +174,7 @@ pub(crate) struct ColumnLayoutState {
     preview: Option<ResizePreviewState>,
     source_min_resize_gesture_id: u64,
     col_min_resize_gesture_id: BTreeMap<ColId, u64>,
-    min_center_subpx: u64,
+    pin_demotion_policy: PinDemotionPolicy,
     committed_solved: SolvedColumns,
     committed_headers: CompiledHeaders,
     layout_epoch: u64,
@@ -187,10 +187,11 @@ impl ColumnLayoutState {
         viewport_width_subpx: u32,
         min_center_subpx: u64,
     ) -> Result<Self, GridError> {
-        let committed_solved = solve_column_widths(
+        let pin_demotion_policy = PinDemotionPolicy::PreserveCenter(min_center_subpx);
+        let committed_solved = solve_column_widths_with_policy(
             &columns,
             u64::from(viewport_width_subpx),
-            min_center_subpx,
+            pin_demotion_policy,
             &[],
         )?;
         let committed_headers = compile_solved_headers(&columns, &committed_solved, &[])?;
@@ -201,12 +202,16 @@ impl ColumnLayoutState {
             preview: None,
             source_min_resize_gesture_id: 0,
             col_min_resize_gesture_id: BTreeMap::new(),
-            min_center_subpx,
+            pin_demotion_policy,
             committed_solved,
             committed_headers,
             layout_epoch: 1,
             col_order_epoch: 1,
         })
+    }
+
+    pub(crate) const fn pin_demotion_policy(&self) -> PinDemotionPolicy {
+        self.pin_demotion_policy
     }
 
     pub(crate) fn columns(&self) -> &[ColumnDef] {
@@ -296,13 +301,13 @@ impl ColumnLayoutState {
         columns: &[ColumnDef],
         header_groups: &[ColumnGroup],
         viewport_width_subpx: u32,
-        min_center_subpx: u64,
+        pin_demotion_policy: PinDemotionPolicy,
         overrides: &[(ColId, u32)],
     ) -> Result<(SolvedColumns, CompiledHeaders), GridError> {
-        let solved = solve_column_widths(
+        let solved = solve_column_widths_with_policy(
             columns,
             u64::from(viewport_width_subpx),
-            min_center_subpx,
+            pin_demotion_policy,
             overrides,
         )?;
         let compiled = compile_solved_headers(columns, &solved, header_groups)?;
@@ -346,9 +351,42 @@ impl ColumnLayoutState {
         Ok(restored_scroll_x)
     }
 
-    pub(crate) fn set_min_center_subpx(
+    pub(crate) fn set_columns(
         &mut self,
-        min_center_subpx: u64,
+        columns: Vec<ColumnDef>,
+        viewport_width_subpx: u32,
+    ) -> Result<LayoutMutation, GridError> {
+        let valid_ids: BTreeSet<ColId> = columns.iter().map(|c| c.id).collect();
+        let pruned_groups = prune_header_groups(&self.header_groups, &valid_ids);
+        let (solved, compiled) = Self::solve_candidate(
+            &columns,
+            &pruned_groups,
+            viewport_width_subpx,
+            self.pin_demotion_policy,
+            &[],
+        )?;
+        let fields_changed = self.committed_solved.cols.len() != solved.cols.len()
+            || self
+                .committed_solved
+                .cols
+                .iter()
+                .zip(solved.cols.iter())
+                .any(|(a, b)| a.field != b.field);
+        self.columns = columns;
+        self.header_groups = pruned_groups;
+        self.manual_widths.clear();
+        self.col_min_resize_gesture_id.clear();
+        let mut mutation = self.apply_committed(solved, compiled, true);
+        if fields_changed && !mutation.order_changed {
+            self.col_order_epoch = self.col_order_epoch.saturating_add(1);
+            mutation.order_changed = true;
+        }
+        Ok(mutation)
+    }
+
+    pub(crate) fn set_pin_demotion_policy(
+        &mut self,
+        policy: PinDemotionPolicy,
         viewport_width_subpx: u32,
     ) -> Result<LayoutMutation, GridError> {
         let overrides = Self::effective_overrides(&self.manual_widths, None);
@@ -356,10 +394,10 @@ impl ColumnLayoutState {
             &self.columns,
             &self.header_groups,
             viewport_width_subpx,
-            min_center_subpx,
+            policy,
             &overrides,
         )?;
-        self.min_center_subpx = min_center_subpx;
+        self.pin_demotion_policy = policy;
         Ok(self.apply_committed(solved, compiled, true))
     }
 
@@ -372,7 +410,7 @@ impl ColumnLayoutState {
             &self.columns,
             &self.header_groups,
             viewport_width_subpx,
-            self.min_center_subpx,
+            self.pin_demotion_policy,
             &overrides,
         )?;
         Ok(self.apply_committed(solved, compiled, true))
@@ -430,7 +468,7 @@ impl ColumnLayoutState {
             &self.columns,
             &self.header_groups,
             viewport_width_subpx,
-            self.min_center_subpx,
+            self.pin_demotion_policy,
             &overrides,
         )
     }
@@ -574,7 +612,7 @@ impl ColumnLayoutState {
                 &self.columns,
                 &self.header_groups,
                 viewport_width_subpx,
-                self.min_center_subpx,
+                self.pin_demotion_policy,
                 &prev_overrides,
             )?;
             let order_changed = display_order_changed(&self.committed_solved, &committed_solved);
@@ -627,7 +665,7 @@ impl ColumnLayoutState {
             &self.columns,
             &self.header_groups,
             viewport_width_subpx,
-            self.min_center_subpx,
+            self.pin_demotion_policy,
             &committed_overrides,
         )?;
 
@@ -638,7 +676,7 @@ impl ColumnLayoutState {
                 &self.columns,
                 &self.header_groups,
                 viewport_width_subpx,
-                self.min_center_subpx,
+                self.pin_demotion_policy,
                 &prev_overrides,
             )?;
             let order_changed = display_order_changed(&self.committed_solved, &committed_solved);
@@ -693,7 +731,7 @@ impl ColumnLayoutState {
             &candidate,
             &self.header_groups,
             viewport_width_subpx,
-            self.min_center_subpx,
+            self.pin_demotion_policy,
             &overrides,
         )?;
         self.columns = candidate;
@@ -719,7 +757,7 @@ impl ColumnLayoutState {
             &candidate,
             &self.header_groups,
             viewport_width_subpx,
-            self.min_center_subpx,
+            self.pin_demotion_policy,
             &overrides,
         )?;
         self.columns = candidate;
@@ -787,7 +825,7 @@ impl ColumnLayoutState {
             &candidate,
             &self.header_groups,
             viewport_width_subpx,
-            self.min_center_subpx,
+            self.pin_demotion_policy,
             &overrides,
         )?;
         self.columns = candidate;

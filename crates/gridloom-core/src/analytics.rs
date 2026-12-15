@@ -9,8 +9,19 @@ use crate::error::PlanError;
 use crate::id::{FieldId, RowId};
 use crate::plan::{
     CompiledFilter, FilterExpr, TextCollation, TriMatch, cmp_numeric, compare_values,
+    validate_custom_filters,
 };
-use crate::source::{CellValue, DataSource, NumericBound, OwnedValue, TypedValueKey};
+use crate::source::{CellValue, DataCoverage, DataSource, NumericBound, OwnedValue, TypedValueKey};
+
+/// Ordering of distinct values returned in [`ColumnFacets::unique_counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FacetOrder {
+    /// Deterministic value order with nulls last.
+    #[default]
+    ByValue,
+    /// Source row order of first occurrence.
+    FirstSeen,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Aggregation {
@@ -233,14 +244,38 @@ impl Neumaier {
     }
 }
 
+/// Evaluates column facets directly against a complete [`DataSource`] without requiring
+/// a prepared view, excluding filter conjuncts that depend solely on `field`.
+pub fn compute_column_facets(
+    source: &dyn DataSource,
+    field: FieldId,
+    filter: Option<&FilterExpr>,
+    order: FacetOrder,
+) -> Result<ColumnFacets, PlanError> {
+    if source.capabilities().coverage != DataCoverage::Complete
+        || source
+            .topology()
+            .is_some_and(|topology| !topology.is_complete())
+    {
+        return Err(PlanError::IncompleteData);
+    }
+    let count = source.count().exact().ok_or(PlanError::IncompleteData)?;
+    if let Some(expr) = filter {
+        validate_custom_filters(expr, Some(source))?;
+    }
+    facets(source, count, field, filter, order)
+}
+
 pub(crate) fn facets(
     source: &dyn DataSource,
     count: u64,
     field: FieldId,
     filter: Option<&FilterExpr>,
+    order: FacetOrder,
 ) -> Result<ColumnFacets, PlanError> {
     let mut filters = facet_filters(filter, field);
-    let mut counts = BTreeMap::<TypedValueKey, u64>::new();
+    let mut indices = BTreeMap::<TypedValueKey, usize>::new();
+    let mut unique_counts = Vec::<(TypedValueKey, OwnedValue, u64)>::new();
     let mut min = None;
     let mut max = None;
     'rows: for ordinal in 0..count {
@@ -263,32 +298,35 @@ pub(crate) fn facets(
             .cell(row, field)
             .value()
             .ok_or(PlanError::IncompleteData)?;
-        *counts.entry(TypedValueKey::from_cell(value)).or_default() += 1;
+        let key = TypedValueKey::from_cell(value);
+        if let Some(&index) = indices.get(&key) {
+            unique_counts[index].2 += 1;
+        } else {
+            let owned = key.as_cell_value().to_owned_value();
+            let index = unique_counts.len();
+            indices.insert(key.clone(), index);
+            unique_counts.push((key, owned, 1));
+        }
         if let Some(number) = finite_number(value) {
             Extremum::Min.update(&mut min, number, value);
             Extremum::Max.update(&mut max, number, value);
         }
     }
-    let mut unique_counts: Vec<_> = counts
-        .into_iter()
-        .map(|(key, count)| {
-            let value = key.as_cell_value().to_owned_value();
-            (key, value, count)
-        })
-        .collect();
-    unique_counts.sort_unstable_by(|(left, _, _), (right, _, _)| {
-        let null = |key: &TypedValueKey| matches!(key, TypedValueKey::Null);
-        null(left)
-            .cmp(&null(right))
-            .then_with(|| {
-                compare_values(
-                    left.as_cell_value(),
-                    right.as_cell_value(),
-                    TextCollation::Binary,
-                )
-            })
-            .then_with(|| left.cmp(right))
-    });
+    if order == FacetOrder::ByValue {
+        unique_counts.sort_unstable_by(|(left, _, _), (right, _, _)| {
+            let null = |key: &TypedValueKey| matches!(key, TypedValueKey::Null);
+            null(left)
+                .cmp(&null(right))
+                .then_with(|| {
+                    compare_values(
+                        left.as_cell_value(),
+                        right.as_cell_value(),
+                        TextCollation::Binary,
+                    )
+                })
+                .then_with(|| left.cmp(right))
+        });
+    }
     Ok(ColumnFacets {
         unique_counts,
         min_max: min.zip(max).map(|((_, min), (_, max))| (min, max)),

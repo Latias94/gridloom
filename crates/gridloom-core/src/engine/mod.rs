@@ -11,7 +11,8 @@ use alloc::vec::Vec;
 
 use crate::axis::{AnchorMode, RowAxis};
 use crate::column::{
-    ColumnDef, ColumnFlags, ColumnGroup, CompiledHeaders, HeaderKind, SolvedColumns,
+    ColumnDef, ColumnFlags, ColumnGroup, CompiledHeaders, HeaderKind, PinDemotionPolicy,
+    SolvedColumns,
 };
 use crate::dataset::{AnchorViewport, BoundDataset};
 use crate::edit::{HistoryOwner, VersionScope};
@@ -146,35 +147,99 @@ impl GridEngine {
 
     /// Attaches multi-level column header groups.
     pub fn with_header_groups(mut self, groups: Vec<ColumnGroup>) -> Result<Self, GridError> {
+        self.set_header_groups(groups)?;
+        Ok(self)
+    }
+
+    /// Replaces multi-level column header groups transactionally.
+    pub fn set_header_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), GridError> {
         if let Some(saved_scroll_x) = self.layout.set_header_groups(groups)? {
             self.viewport.scroll_x = saved_scroll_x;
         }
         self.refresh_vertical_layout();
         self.clamp_scroll();
         self.frame_id = self.frame_id.saturating_add(1);
-        Ok(self)
+        Ok(())
+    }
+
+    /// Replaces the column schema transactionally, pruning removed leaves from active
+    /// header groups, clearing manual width overrides, and cancelling active layout gestures.
+    ///
+    /// Returns [`GridError::InvalidInput`] without mutating state if an active edit session
+    /// targets a column that is removed, hidden, non-editable, or rebound to a different field.
+    pub fn set_columns(&mut self, columns: Vec<ColumnDef>) -> Result<(), GridError> {
+        if let Some(edit) = &self.interaction.edit {
+            let compatible = columns.iter().any(|col| {
+                col.id == edit.origin.col
+                    && col.visible
+                    && col.flags.contains(ColumnFlags::EDITABLE)
+                    && col.field == edit.target.field
+            });
+            if !compatible {
+                return Err(GridError::InvalidInput);
+            }
+        }
+        let mutation = self
+            .layout
+            .set_columns(columns, self.viewport.width_subpx)?;
+        match self.interaction.selection.focus {
+            FocusTarget::Header(col) | FocusTarget::Cell { col, .. }
+                if !self.layout.columns().iter().any(|c| c.id == col) =>
+            {
+                self.interaction.selection.focus = FocusTarget::None;
+                let _ = self.dataset.sync_focus_resident(None, FocusTarget::None);
+            }
+            _ => {}
+        }
+        self.cancel_layout_gesture();
+        let preview_scroll = self
+            .layout
+            .invalidate_resize_gestures(self.interaction.next_resize_id());
+        self.finish_layout_mutation(LayoutMutation {
+            restored_scroll_x: mutation.restored_scroll_x.or(preview_scroll),
+            ..mutation
+        });
+        Ok(())
     }
 
     /// Sets the configured default tree expansion depth (also restored on source switches)
-    /// while preserving any already-configured active filter scope.
+    /// while preserving any active filter scope and [`FilterExpandPolicy`](crate::FilterExpandPolicy).
     #[must_use]
     pub fn with_tree_expand_depth(mut self, depth: ExpandDepth) -> Self {
-        self.configured_expand_depth = depth;
-        self.tree_expansion = TreeExpansionState::new(depth);
-        self.tree_expansion
-            .sync_filter(self.query.filter.as_ref().map(|(id, _)| *id));
-        self.expansion_policy_dirty = true;
-        self.view_dirty = true;
+        self.set_tree_expand_depth(depth);
         self
     }
 
     /// Sets the minimum center pane width preserved before demoting pinned columns.
     pub fn with_min_center_subpx(mut self, min_center_subpx: u64) -> Result<Self, GridError> {
+        self.set_pin_demotion_policy(PinDemotionPolicy::PreserveCenter(min_center_subpx))?;
+        Ok(self)
+    }
+
+    /// Returns the active pinned-column demotion policy.
+    pub fn pin_demotion_policy(&self) -> PinDemotionPolicy {
+        self.layout.pin_demotion_policy()
+    }
+
+    /// Configures how pinned columns behave when the viewport is narrow.
+    pub fn with_pin_demotion_policy(
+        mut self,
+        policy: PinDemotionPolicy,
+    ) -> Result<Self, GridError> {
+        self.set_pin_demotion_policy(policy)?;
+        Ok(self)
+    }
+
+    /// Updates how pinned columns behave when the viewport is narrow.
+    pub fn set_pin_demotion_policy(&mut self, policy: PinDemotionPolicy) -> Result<(), GridError> {
+        if self.layout.pin_demotion_policy() == policy {
+            return Ok(());
+        }
         let mutation = self
             .layout
-            .set_min_center_subpx(min_center_subpx, self.viewport.width_subpx)?;
+            .set_pin_demotion_policy(policy, self.viewport.width_subpx)?;
         self.finish_layout_mutation(mutation);
-        Ok(self)
+        Ok(())
     }
 
     /// Sets the column resize handle half-width in subpixels (`0` disables resize handles).
@@ -695,6 +760,7 @@ impl GridEngine {
         let width_changed = viewport.width_subpx != self.viewport.width_subpx;
         let direction_changed = viewport.direction != self.viewport.direction;
         let explicit_scroll_x = viewport.scroll_x != self.viewport.scroll_x;
+        let explicit_scroll_y = viewport.scroll_y != self.viewport.scroll_y;
         let layout_changed = width_changed
             || viewport.height_subpx != self.viewport.height_subpx
             || viewport.scale != self.viewport.scale
@@ -717,6 +783,9 @@ impl GridEngine {
             self.viewport.scroll_x = viewport.scroll_x;
             self.clamp_scroll();
         }
+        if explicit_scroll_y {
+            self.dataset.clear_pending_height_anchor();
+        }
         self.dataset
             .capture_scroll_anchor(self.anchor_viewport(), self.viewport.scroll_y, None);
         Ok(())
@@ -729,6 +798,9 @@ impl GridEngine {
         self.viewport.scroll_x = SubPx(prev_x.0.saturating_add_signed(horizontal_subpx));
         self.viewport.scroll_y = SubPx(prev_y.0.saturating_add_signed(vertical_subpx));
         self.clamp_scroll();
+        if self.viewport.scroll_y != prev_y {
+            self.dataset.clear_pending_height_anchor();
+        }
         if self.viewport.scroll_x != prev_x || self.viewport.scroll_y != prev_y {
             self.frame_id = self.frame_id.saturating_add(1);
             self.dataset.capture_scroll_anchor(
@@ -747,6 +819,7 @@ impl GridEngine {
         self.viewport.scroll_x = scroll_x;
         self.viewport.scroll_y = scroll_y;
         self.clamp_scroll();
+        self.dataset.clear_pending_height_anchor();
         if self.viewport.scroll_x != prev_x || self.viewport.scroll_y != prev_y {
             self.frame_id = self.frame_id.saturating_add(1);
         }

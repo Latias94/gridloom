@@ -343,9 +343,22 @@ impl ChildLists {
     }
 }
 
+/// Controls how tree node disclosure behaves while a filter is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilterExpandPolicy {
+    /// Automatically expands ancestor paths leading to matched descendants in an isolated
+    /// per-filter override scope, restoring base disclosure when the filter clears.
+    #[default]
+    AutoExpandAncestors,
+    /// Preserves the user's base disclosure state while filtering. Matching descendants still
+    /// retain their ancestor path, and toggling disclosure updates base state directly.
+    PreserveExpansion,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TreeExpansionState {
     default_depth: ExpandDepth,
+    filter_expand_policy: FilterExpandPolicy,
     base_overrides: BTreeMap<OccurrenceId, bool>,
     active_filter: Option<FilterId>,
     filter_overrides: BTreeMap<OccurrenceId, bool>,
@@ -359,6 +372,7 @@ impl TreeExpansionState {
     pub const fn new(default_depth: ExpandDepth) -> Self {
         Self {
             default_depth,
+            filter_expand_policy: FilterExpandPolicy::AutoExpandAncestors,
             base_overrides: BTreeMap::new(),
             active_filter: None,
             filter_overrides: BTreeMap::new(),
@@ -367,6 +381,36 @@ impl TreeExpansionState {
             pending_filter_toggles: BTreeSet::new(),
             visible_override_fresh: BTreeSet::new(),
         }
+    }
+
+    pub const fn filter_expand_policy(&self) -> FilterExpandPolicy {
+        self.filter_expand_policy
+    }
+
+    #[must_use]
+    pub fn with_filter_expand_policy(mut self, policy: FilterExpandPolicy) -> Self {
+        self.set_filter_expand_policy(policy);
+        self
+    }
+
+    pub fn set_filter_expand_policy(&mut self, policy: FilterExpandPolicy) -> bool {
+        if self.filter_expand_policy == policy {
+            return false;
+        }
+        self.filter_expand_policy = policy;
+        self.filter_overrides.clear();
+        self.filter_collapse_all = false;
+        self.pending_filter_toggles.clear();
+        self.visible_override_fresh.clear();
+        true
+    }
+
+    const fn use_filter_scope(&self) -> bool {
+        self.active_filter.is_some()
+            && matches!(
+                self.filter_expand_policy,
+                FilterExpandPolicy::AutoExpandAncestors
+            )
     }
 
     pub fn sync_filter(&mut self, filter_id: Option<FilterId>) {
@@ -407,7 +451,7 @@ impl TreeExpansionState {
         has_kept_child: bool,
         filtering: bool,
     ) -> bool {
-        if filtering {
+        if filtering && self.filter_expand_policy == FilterExpandPolicy::AutoExpandAncestors {
             self.filter_overrides.get(&occ).copied().unwrap_or_else(|| {
                 !self.filter_collapse_all
                     && (has_kept_child || self.base_expanded_at_depth(occ, depth))
@@ -418,7 +462,7 @@ impl TreeExpansionState {
     }
 
     pub fn set_expanded(&mut self, occ: OccurrenceId, expanded: bool) {
-        if self.active_filter.is_some() {
+        if self.use_filter_scope() {
             self.pending_filter_toggles.remove(&occ);
             self.filter_overrides.insert(occ, expanded);
         } else {
@@ -443,7 +487,7 @@ impl TreeExpansionState {
     /// true `u32` structural depth and live filter closure during the next `prepare` pass.
     /// Toggling twice cancels out cleanly, and switching filters preserves base pending toggles.
     pub fn queue_toggle(&mut self, occ: OccurrenceId) {
-        let target = if self.active_filter.is_some() {
+        let target = if self.use_filter_scope() {
             &mut self.pending_filter_toggles
         } else {
             &mut self.pending_base_toggles
@@ -454,7 +498,7 @@ impl TreeExpansionState {
     }
 
     pub(crate) fn has_pending_toggle_in_active_scope(&self, occ: OccurrenceId) -> bool {
-        if self.active_filter.is_some() {
+        if self.use_filter_scope() {
             self.pending_filter_toggles.contains(&occ)
         } else {
             self.pending_base_toggles.contains(&occ)
@@ -472,7 +516,9 @@ impl TreeExpansionState {
         if self.pending_base_toggles.is_empty() && self.pending_filter_toggles.is_empty() {
             return;
         }
-        let need_filter = !self.pending_filter_toggles.is_empty() && matched.is_some();
+        let apply_filter_scope = matched.is_some()
+            && self.filter_expand_policy == FilterExpandPolicy::AutoExpandAncestors;
+        let need_filter = !self.pending_filter_toggles.is_empty() && apply_filter_scope;
         let closure = if need_filter {
             matched.map_or_else(Vec::new, |matched| filter_closure(index, matched))
         } else {
@@ -497,7 +543,7 @@ impl TreeExpansionState {
             self.base_overrides.insert(occ, !cur);
         }
         let pending_filter = core::mem::take(&mut self.pending_filter_toggles);
-        if matched.is_some() {
+        if apply_filter_scope {
             for occ in pending_filter {
                 let Some(&slot_u32) = index.occ_to_slot.get(&occ) else {
                     continue;
@@ -528,17 +574,21 @@ impl TreeExpansionState {
             self.base_overrides.insert(occ, !current);
         }
         let expanded = self.expanded_at_depth(occ, depth, has_kept_child, filtering);
-        if filtering && self.pending_filter_toggles.remove(&occ) {
+        if filtering
+            && self.filter_expand_policy == FilterExpandPolicy::AutoExpandAncestors
+            && self.pending_filter_toggles.remove(&occ)
+        {
             self.filter_overrides.insert(occ, !expanded);
             return !expanded;
         }
         expanded
     }
 
-    /// While filtering, reopens auto-expanded paths without changing the base.
+    /// While filtering under [`FilterExpandPolicy::AutoExpandAncestors`], reopens auto-expanded
+    /// paths without changing the base.
     pub fn expand_all(&mut self) {
         self.visible_override_fresh.clear();
-        if self.active_filter.is_some() {
+        if self.use_filter_scope() {
             self.pending_filter_toggles.clear();
             self.filter_collapse_all = false;
             self.filter_overrides.retain(|_, expanded| *expanded);
@@ -551,7 +601,7 @@ impl TreeExpansionState {
 
     pub fn collapse_all(&mut self, ancestors_to_close: &[OccurrenceId]) {
         self.visible_override_fresh.clear();
-        if self.active_filter.is_some() {
+        if self.use_filter_scope() {
             self.pending_filter_toggles.clear();
             self.filter_collapse_all = true;
             self.filter_overrides.clear();
@@ -566,7 +616,7 @@ impl TreeExpansionState {
 
     /// Returns the explicit override recorded for `occ` in the active scope, if any.
     pub fn current_override(&self, occ: OccurrenceId) -> Option<bool> {
-        if self.active_filter.is_some() {
+        if self.use_filter_scope() {
             self.filter_overrides.get(&occ).copied()
         } else {
             self.base_overrides.get(&occ).copied()

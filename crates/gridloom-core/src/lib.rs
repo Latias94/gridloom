@@ -116,7 +116,7 @@ pub mod table_view;
 pub mod tree;
 pub mod units;
 
-pub use analytics::{Aggregation, ColumnFacets};
+pub use analytics::{Aggregation, ColumnFacets, FacetOrder, compute_column_facets};
 pub use axis::{
     AnchorMode, BLOCK_LEN, HeightMutationStatus, MAX_CHUNKED_ROW_HEIGHT_SUBPX, MAX_RESIDENT_ROWS,
     RowAxis, RowMeasurementStore, ScrollAnchorState, reconcile_scroll_anchor,
@@ -127,8 +127,9 @@ pub use clipboard::{
 };
 pub use column::{
     ColumnDef, ColumnFlags, ColumnGroup, ColumnGroupChild, CompiledHeaders, HeaderKind, HeaderSpan,
-    SolvedColumn, SolvedColumns, WidthPolicy, cascade_resize_adjacent, compile_headers,
-    compile_headers_for_schema, solve_column_widths,
+    PinDemotionPolicy, SolvedColumn, SolvedColumns, WidthPolicy, cascade_resize_adjacent,
+    compile_headers, compile_headers_for_schema, solve_column_widths,
+    solve_column_widths_with_policy,
 };
 pub use edit::{
     CellPatch, DuplicateTargetPolicy, EditPhase, EditSession, HistoryBudget, HistoryConflict,
@@ -177,7 +178,10 @@ pub use source::{
     TreeNodeMeta, TreeTopologySource, TypedValueKey,
 };
 pub use table_view::TableView;
-pub use tree::{ExpandDepth, Keep, TreeExpansionState, TreeIndex, VisibleTreeNode, flatten_tree};
+pub use tree::{
+    ExpandDepth, FilterExpandPolicy, Keep, TreeExpansionState, TreeIndex, VisibleTreeNode,
+    flatten_tree,
+};
 pub use units::{
     BorderEdges, LayoutDirection, LocalRect, PhysicalRect, PinZone, ResizeEdge, SUBPX_PER_PX,
     ScaleQ16, SortDirection, SubPx, VerticalBand,

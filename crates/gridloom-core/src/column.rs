@@ -80,6 +80,17 @@ pub struct ColumnGroup {
     pub children: Vec<ColumnGroupChild>,
 }
 
+impl Drop for ColumnGroup {
+    fn drop(&mut self) {
+        let mut stack = core::mem::take(&mut self.children);
+        while let Some(child) = stack.pop() {
+            if let ColumnGroupChild::Group(mut group) = child {
+                stack.append(&mut group.children);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ColumnGroupChild {
     Leaf(ColId),
@@ -234,6 +245,63 @@ pub fn compile_headers_for_schema(
     Ok(CompiledHeaders { depth, rows })
 }
 
+/// Iteratively prunes leaves absent from `valid_ids` and drops any header groups that become empty.
+pub(crate) fn prune_header_groups(
+    groups: &[ColumnGroup],
+    valid_ids: &BTreeSet<ColId>,
+) -> Vec<ColumnGroup> {
+    enum Frame<'a> {
+        Enter(&'a ColumnGroup),
+        Leaf(ColId),
+        Exit { id: HeaderId, children_start: usize },
+    }
+
+    let mut stack = Vec::new();
+    let mut children_stack: Vec<ColumnGroupChild> = Vec::new();
+    let mut pruned = Vec::new();
+    for group in groups {
+        stack.push(Frame::Enter(group));
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(group) => {
+                    let children_start = children_stack.len();
+                    stack.push(Frame::Exit {
+                        id: group.id,
+                        children_start,
+                    });
+                    for child in group.children.iter().rev() {
+                        match child {
+                            ColumnGroupChild::Leaf(col_id) => {
+                                if valid_ids.contains(col_id) {
+                                    stack.push(Frame::Leaf(*col_id));
+                                }
+                            }
+                            ColumnGroupChild::Group(child_group) => {
+                                stack.push(Frame::Enter(child_group));
+                            }
+                        }
+                    }
+                }
+                Frame::Leaf(col_id) => {
+                    children_stack.push(ColumnGroupChild::Leaf(col_id));
+                }
+                Frame::Exit { id, children_start } => {
+                    let children: Vec<_> = children_stack.drain(children_start..).collect();
+                    if !children.is_empty() {
+                        let rebuilt = ColumnGroup { id, children };
+                        if stack.is_empty() {
+                            pruned.push(rebuilt);
+                        } else {
+                            children_stack.push(ColumnGroupChild::Group(rebuilt));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pruned
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SolvedColumn {
     pub col_id: ColId,
@@ -291,6 +359,24 @@ impl SolvedColumns {
     }
 }
 
+/// Controls whether pinned columns are demoted to the center pane when the viewport is narrow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PinDemotionPolicy {
+    /// Demotes lowest-priority pinned columns until at least this center pane width remains.
+    PreserveCenter(u64),
+    /// Keeps every pinned column in its configured pin zone and clips overlapping panes to the
+    /// viewport (left pane takes precedence over right pane). When a pinned column's resize edge
+    /// falls outside its visible clip interval, no interactive resize handle is projected for it
+    /// until the viewport widens or widths change programmatically.
+    Never,
+}
+
+impl Default for PinDemotionPolicy {
+    fn default() -> Self {
+        Self::PreserveCenter(crate::layout_state::DEFAULT_MIN_CENTER_SUBPX)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WidthCandidate<'a> {
     def: &'a ColumnDef,
@@ -306,6 +392,22 @@ pub fn solve_column_widths(
     cols: &[ColumnDef],
     viewport_width_subpx: u64,
     min_center_subpx: u64,
+    manual_overrides: &[(ColId, u32)],
+) -> Result<SolvedColumns, GridError> {
+    solve_column_widths_with_policy(
+        cols,
+        viewport_width_subpx,
+        PinDemotionPolicy::PreserveCenter(min_center_subpx),
+        manual_overrides,
+    )
+}
+
+/// Solves visible widths together and applies `policy` to pinned columns.
+/// Manual widths are clamped like fixed widths. Pane order is stable within each zone.
+pub fn solve_column_widths_with_policy(
+    cols: &[ColumnDef],
+    viewport_width_subpx: u64,
+    policy: PinDemotionPolicy,
     manual_overrides: &[(ColId, u32)],
 ) -> Result<SolvedColumns, GridError> {
     let mut ids = BTreeSet::new();
@@ -342,10 +444,12 @@ pub fn solve_column_widths(
     // Both the number of visible columns and each width fit u32, so their sum fits u64.
     u32::try_from(candidates.len()).map_err(|_| OverflowError::TotalExtentOverflow)?;
     solve_flex(&mut candidates, viewport_width_subpx);
-    demote_pins(
-        &mut candidates,
-        viewport_width_subpx.saturating_sub(min_center_subpx),
-    );
+    if let PinDemotionPolicy::PreserveCenter(min_center_subpx) = policy {
+        demote_pins(
+            &mut candidates,
+            viewport_width_subpx.saturating_sub(min_center_subpx),
+        );
+    }
     candidates.sort_by_key(|column| column.pin);
 
     let left_count = candidates.partition_point(|column| column.pin == PinZone::Left);

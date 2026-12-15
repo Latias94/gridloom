@@ -1,5 +1,7 @@
 use std::cell::Cell;
 
+#[path = "wave3/api_additions.rs"]
+mod api_additions;
 #[path = "wave3/audit.rs"]
 mod audit;
 

@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 
 use crate::axis::RowAxis;
-use crate::column::{ColumnDef, ColumnGroup, CompiledHeaders, SolvedColumns};
+use crate::column::{ColumnDef, ColumnGroup, CompiledHeaders, PinDemotionPolicy, SolvedColumns};
 use crate::error::{GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
@@ -78,9 +78,63 @@ impl TableView {
 
     /// Attaches multi-level header groups to this table view.
     pub fn with_header_groups(mut self, groups: Vec<ColumnGroup>) -> Result<Self, GridError> {
+        self.set_header_groups(groups)?;
+        Ok(self)
+    }
+
+    /// Replaces multi-level header groups transactionally.
+    pub fn set_header_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), GridError> {
         let _ = self.layout.set_header_groups(groups)?;
         self.frame_id = self.frame_id.saturating_add(1);
+        Ok(())
+    }
+
+    /// Replaces the column schema transactionally and prunes removed leaves from header groups.
+    pub fn set_columns(&mut self, columns: Vec<ColumnDef>) -> Result<(), GridError> {
+        let _ = self
+            .layout
+            .set_columns(columns, self.viewport.width_subpx)?;
+        self.frame_id = self.frame_id.saturating_add(1);
+        Ok(())
+    }
+
+    /// Configures how pinned columns behave when the viewport is narrow.
+    pub fn with_pin_demotion_policy(
+        mut self,
+        policy: PinDemotionPolicy,
+    ) -> Result<Self, GridError> {
+        self.set_pin_demotion_policy(policy)?;
         Ok(self)
+    }
+
+    /// Updates how pinned columns behave when the viewport is narrow.
+    pub fn set_pin_demotion_policy(&mut self, policy: PinDemotionPolicy) -> Result<(), GridError> {
+        if self.layout.pin_demotion_policy() == policy {
+            return Ok(());
+        }
+        let _ = self
+            .layout
+            .set_pin_demotion_policy(policy, self.viewport.width_subpx)?;
+        self.frame_id = self.frame_id.saturating_add(1);
+        Ok(())
+    }
+
+    /// Returns the configured uniform row height in subpixels.
+    pub const fn default_row_height_subpx(&self) -> u32 {
+        self.row_height_subpx
+    }
+
+    /// Updates the uniform row height transactionally.
+    pub fn set_default_row_height(&mut self, height_subpx: u32) -> Result<bool, GridError> {
+        let next_axis = RowAxis::fixed(self.row_axis.len(), height_subpx)?;
+        if height_subpx == self.row_height_subpx {
+            return Ok(false);
+        }
+        self.row_height_subpx = height_subpx;
+        self.row_axis = next_axis;
+        self.layout.bump_layout_epoch();
+        self.frame_id = self.frame_id.saturating_add(1);
+        Ok(true)
     }
 
     /// Updates viewport dimensions, scale, or scroll offsets and re-solves column widths if needed.

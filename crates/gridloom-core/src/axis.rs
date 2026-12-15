@@ -531,6 +531,36 @@ impl RowAxis {
         self.batch_set_heights(&[(index, height_subpx)])
     }
 
+    /// Rebuilds the axis with a new default height while preserving every rank currently
+    /// diverging from the previous default height.
+    pub(crate) fn with_default_height(&self, default_height: u32) -> Result<Self, OverflowError> {
+        validate_row_height(default_height)?;
+        match &self.0 {
+            RowAxisRepr::Fixed { len, .. } => Self::fixed(*len, default_height),
+            RowAxisRepr::Sparse(rows) => {
+                let previous = rows.entries.iter().map(|entry| (entry.rank, entry.height));
+                Ok(Self::adaptive(SparseRows::new(
+                    rows.len,
+                    default_height,
+                    previous,
+                    &[],
+                )?))
+            }
+            RowAxisRepr::Chunked256(rows) => {
+                let previous = (0..rows.ends.len()).filter_map(|rank| {
+                    let height = rows.height_at(rank)?;
+                    (height != rows.default_height).then_some((rank as u64, height))
+                });
+                Ok(Self::adaptive(SparseRows::new(
+                    rows.ends.len() as u64,
+                    default_height,
+                    previous,
+                    &[],
+                )?))
+            }
+        }
+    }
+
     /// Applies updates atomically and returns the change in total extent.
     /// When an index repeats, its last supplied height wins.
     pub fn batch_set_heights(&mut self, updates: &[(u64, u32)]) -> Result<i128, OverflowError> {
@@ -713,6 +743,19 @@ impl RowMeasurementStore {
             measured: BTreeMap::new(),
             max_measured_entries: None,
         })
+    }
+
+    pub const fn default_height_subpx(&self) -> u32 {
+        self.default_height_subpx
+    }
+
+    pub fn set_default_height(&mut self, height_subpx: u32) -> Result<bool, OverflowError> {
+        validate_row_height(height_subpx)?;
+        if self.default_height_subpx == height_subpx {
+            return Ok(false);
+        }
+        self.default_height_subpx = height_subpx;
+        Ok(true)
     }
 
     /// Caps active measurement registrations, including pending measurements.

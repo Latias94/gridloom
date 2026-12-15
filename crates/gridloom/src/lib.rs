@@ -121,15 +121,16 @@ pub mod prelude {
     pub use gridloom_core::{
         Aggregation, AnchorMode, CellPatch, CellRange, CellValue, ColId, ColumnDef, ColumnFacets,
         ColumnFlags, ColumnGroup, ColumnGroupChild, CustomFilterId, DataSource, DisplayKey,
-        DuplicateTargetPolicy, Effect, EffectQueue, ExpandDepth, FieldId, FilterExpr, FilterId,
-        FilterOp, FrameBuffers, GridEngine, GridError, GridViewSnapshot, GroupId, GroupSortPolicy,
-        GroupValue, HeaderId, HeightMutationStatus, HistoryBudget, HistoryOwner, HitHint,
-        HitTarget, Input, KeyCode, LayoutDirection, Modifiers, NumericBound, OccurrenceId,
-        OwnedValue, ParentMatchPolicy, PinZone, PinnedRowSpec, PointerButton, PointerId, QuerySpec,
-        Read, RecordVersion, ResizeEdge, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection, SortKeySpec,
-        SortSpec, SourceId, SubPx, SummaryId, SyntheticRowPastePolicy, TableView,
-        TreeTopologySource, TsvDialect, TxId, TypedValueKey, VersionScope, VerticalBand,
-        VerticalLayout, ViewRank, Viewport, WidthPolicy, WriteOutcome,
+        DuplicateTargetPolicy, Effect, EffectQueue, ExpandDepth, FacetOrder, FieldId,
+        FilterExpandPolicy, FilterExpr, FilterId, FilterOp, FrameBuffers, GridEngine, GridError,
+        GridViewSnapshot, GroupId, GroupSortPolicy, GroupValue, HeaderId, HeightMutationStatus,
+        HistoryBudget, HistoryOwner, HitHint, HitTarget, Input, KeyCode, LayoutDirection,
+        Modifiers, NumericBound, OccurrenceId, OwnedValue, ParentMatchPolicy, PinDemotionPolicy,
+        PinZone, PinnedRowSpec, PointerButton, PointerId, QuerySpec, Read, RecordVersion,
+        ResizeEdge, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection, SortKeySpec, SortSpec, SourceId,
+        SubPx, SummaryId, SyntheticRowPastePolicy, TableView, TreeTopologySource, TsvDialect, TxId,
+        TypedValueKey, VersionScope, VerticalBand, VerticalLayout, ViewRank, Viewport, WidthPolicy,
+        WriteOutcome, compute_column_facets,
     };
 }
 

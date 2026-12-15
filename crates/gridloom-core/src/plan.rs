@@ -15,9 +15,8 @@ use crate::source::{
 use crate::units::SortDirection;
 
 mod filter;
-pub(crate) use filter::CompiledFilter;
 pub use filter::eval_filter;
-use filter::validate_custom_filters;
+pub(crate) use filter::{CompiledFilter, validate_custom_filters};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum NullOrder {

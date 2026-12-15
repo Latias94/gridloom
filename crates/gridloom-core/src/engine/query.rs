@@ -12,7 +12,7 @@ use crate::layout_state::toggle_sort_in_query;
 use crate::pipeline::{CandidateExpansion, PreparedView, RemoteTreeBudgets};
 use crate::plan::{FilterExpr, ParentMatchPolicy, SortSpec};
 use crate::source::{DataSource, GroupValue};
-use crate::tree::TreeExpansionState;
+use crate::tree::{ExpandDepth, FilterExpandPolicy, TreeExpansionState};
 use crate::units::SubPx;
 
 impl GridEngine {
@@ -127,6 +127,80 @@ impl GridEngine {
             self.expansion_policy_dirty = true;
             self.view_dirty = true;
         }
+    }
+
+    /// Updates the configured default tree expansion depth while preserving the active filter
+    /// scope and [`FilterExpandPolicy`].
+    pub fn set_tree_expand_depth(&mut self, depth: ExpandDepth) {
+        self.configured_expand_depth = depth;
+        let policy = self.tree_expansion.filter_expand_policy();
+        self.tree_expansion = TreeExpansionState::new(depth).with_filter_expand_policy(policy);
+        self.tree_expansion
+            .sync_filter(self.query.filter.as_ref().map(|(id, _)| *id));
+        self.expansion_policy_dirty = true;
+        self.view_dirty = true;
+    }
+
+    /// Returns the active filtered tree disclosure policy.
+    pub fn filter_expand_policy(&self) -> FilterExpandPolicy {
+        self.tree_expansion.filter_expand_policy()
+    }
+
+    /// Configures how tree node disclosure behaves while a filter is active.
+    #[must_use]
+    pub fn with_filter_expand_policy(mut self, policy: FilterExpandPolicy) -> Self {
+        self.set_filter_expand_policy(policy);
+        self
+    }
+
+    /// Updates how tree node disclosure behaves while a filter is active.
+    pub fn set_filter_expand_policy(&mut self, policy: FilterExpandPolicy) {
+        if self.tree_expansion.set_filter_expand_policy(policy) {
+            self.expansion_policy_dirty = true;
+            self.view_dirty = true;
+        }
+    }
+
+    /// Returns the configured default row height in subpixels.
+    pub fn default_row_height_subpx(&self) -> u32 {
+        self.dataset.default_row_height_subpx()
+    }
+
+    /// Updates the default row height transactionally, preserving explicit overrides,
+    /// measurements, and scroll anchoring.
+    pub fn set_default_row_height(&mut self, height_subpx: u32) -> Result<bool, GridError> {
+        self.set_default_row_height_impl(None, height_subpx)
+    }
+
+    /// Updates the default row height under a validated read lease so `IdentityFlat` overrides
+    /// and scroll anchors reconcile immediately without deferring to the next prepare.
+    pub fn set_default_row_height_with_source(
+        &mut self,
+        source: &dyn DataSource,
+        height_subpx: u32,
+    ) -> Result<bool, GridError> {
+        self.set_default_row_height_impl(Some(source), height_subpx)
+    }
+
+    fn set_default_row_height_impl(
+        &mut self,
+        source: Option<&dyn DataSource>,
+        height_subpx: u32,
+    ) -> Result<bool, GridError> {
+        let changed = self.dataset.set_default_row_height(
+            source,
+            height_subpx,
+            self.anchor_mode,
+            &mut self.vertical_layout,
+            self.viewport.sticky_depth(),
+            &mut self.viewport.scroll_y,
+        )?;
+        if changed {
+            self.layout.bump_layout_epoch();
+            self.frame_id = self.frame_id.saturating_add(1);
+            self.clamp_scroll();
+        }
+        Ok(changed)
     }
 
     /// Toggles explicit expansion state for one occurrence in the active scope.
@@ -368,6 +442,7 @@ impl GridEngine {
 
         let mut candidate_expansion = if source_changed {
             TreeExpansionState::new(self.configured_expand_depth)
+                .with_filter_expand_policy(self.tree_expansion.filter_expand_policy())
         } else {
             self.tree_expansion.clone()
         };

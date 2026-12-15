@@ -2,7 +2,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use super::GridEngine;
-use crate::analytics::{Aggregation, ColumnFacets, aggregate_rows, facets};
+use crate::analytics::{Aggregation, ColumnFacets, FacetOrder, aggregate_rows, facets};
 use crate::error::PlanError;
 use crate::id::{FieldId, GroupId};
 use crate::pipeline::PreparedView;
@@ -76,11 +76,22 @@ impl GridEngine {
     }
 
     /// Evaluates all remaining filter conjuncts against raw rows after excluding
-    /// those depending solely on `field`.
+    /// those depending solely on `field`, ordered deterministically by value.
     pub fn column_facets(
         &self,
         source: &dyn DataSource,
         field: FieldId,
+    ) -> Result<ColumnFacets, PlanError> {
+        self.column_facets_with_order(source, field, FacetOrder::ByValue)
+    }
+
+    /// Evaluates all remaining filter conjuncts against raw rows after excluding
+    /// those depending solely on `field`, returning distinct values in `order`.
+    pub fn column_facets_with_order(
+        &self,
+        source: &dyn DataSource,
+        field: FieldId,
+        order: FacetOrder,
     ) -> Result<ColumnFacets, PlanError> {
         let view = self.analytics_view(source)?;
         let count = view.raw_count().exact().ok_or(PlanError::IncompleteData)?;
@@ -89,6 +100,7 @@ impl GridEngine {
             count,
             field,
             view.query().filter.as_ref().map(|(_, expr)| expr),
+            order,
         )
     }
 }
