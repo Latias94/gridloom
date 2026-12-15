@@ -186,7 +186,7 @@ impl TreeTopologySource for TinyTree {
     fn root_count(&self) -> Count {
         Count::Exact(1)
     }
-    fn root_at(&self, index: u32) -> Read<TreeNodeMeta> {
+    fn root_at(&self, index: u64) -> Read<TreeNodeMeta> {
         if index == 0 {
             Read::Value(self.nodes[0])
         } else {
@@ -196,7 +196,7 @@ impl TreeTopologySource for TinyTree {
     fn child_count(&self, parent: OccurrenceId) -> Count {
         Count::Exact(u64::from(parent == OccurrenceId(1)))
     }
-    fn child_at(&self, parent: OccurrenceId, index: u32) -> Read<TreeNodeMeta> {
+    fn child_at(&self, parent: OccurrenceId, index: u64) -> Read<TreeNodeMeta> {
         if parent == OccurrenceId(1) && index == 0 {
             Read::Value(self.nodes[1])
         } else {
@@ -569,6 +569,7 @@ fn convergence_occ_version_scope_source_ownership_and_linear_rebase() {
             source: SourceId(1),
             data_rev: 1,
             topology_rev: 0,
+            semantic_rev: 0,
             view_epoch: 1,
             layout_epoch: 1,
             frame_id: 1,

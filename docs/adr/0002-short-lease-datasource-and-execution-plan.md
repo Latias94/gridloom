@@ -14,7 +14,7 @@
 - `DataSource` represents an immutable, non-blocking read lease over materialized host state (e.g. bounded SQLite page cache or read-phase ECS world). It exposes `BatchSource` discovery via `fn batch_source(&self) -> Option<&dyn BatchSource>` while keeping the base trait dyn-compatible.
 - `Read<T>` distinguishes `Value(T)`, `Missing` (not yet resident), and `Failed(u16)` from `CellValue::Null`.
 - `ExecutionPlan` negotiates per-stage execution (`Local`, `Remote`, `Bypass`, `Unsupported`) across filter, sort, tree closure, grouping, seek, and export from `SourceCapabilities` and `Count::{Exact, LowerBound, Unknown}`.
-- `SortSpec` defines an executable total order: explicit `NullOrder`, IEEE-754 total order (`f64::total_cmp`), explicit placement of `Missing`/`Failed`, collation tag, and unique final tie-breaker.
+- `SortSpec` compares signed integers, unsigned integers, and floats exactly in a shared numeric order. Null and unavailable-read placement stay independent of sort direction. Collation ties advance to the next sort key before the final source-slot tie-breaker. Plan negotiation validates host comparators and predicates through the source lease, whose semantic revision is stamped into the frame token.
 - Paged requests use `PageKey { source, query_epoch, snapshot, route, projection, start, limit, request_id }`; backends must verify true snapshot/generation consistency and invalidate cached pages and checkpoints on snapshot drift.
 
 ## Consequences & Trade-offs

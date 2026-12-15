@@ -3,20 +3,23 @@
 //! Uses a lightweight local default of 40 cases per property and honors `PROPTEST_CASES`
 //! when set in CI/nightly runs.
 
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
 use proptest::prelude::*;
 
 use gridloom::OwnedTableSource;
 use gridloom_core::{
     AnchorMode, CellPatch, CellValue, ColId, ColumnDef, ColumnFlags, CompactSelection, DataSource,
     DisplayKey, Effect, EffectQueue, ExpandDepth, FieldId, FilterExpr, FilterId, FilterOp,
-    FrameBuffers, FrameToken, GridEngine, GroupId, HistoryBudget, HistoryOwner, HitHint, Input,
-    InteractionState, KeyCode, MissingOrder, Modifiers, NullOrder, OccurrenceId, OwnedValue,
-    ParentMatchPolicy, PinZone, PointerButton, PointerId, ProjectionInput, Read, RecordVersion,
-    ReduceContext, RowAxis, RowId, SUBPX_PER_PX, ScaleQ16, ScrollAnchorState, SortDirection,
-    SortKeySpec, SourceId, SubPx, TextCollation, TreeExpansionState, TreeIndex, TreeNodeMeta,
-    TreeTopologySource, ViewRank, Viewport, WidthPolicy, WriteOutcome, WriteTarget,
-    compare_read_cells, compile_headers, flatten_tree, hit_test, project_into,
-    reconcile_scroll_anchor, solve_column_widths,
+    FrameBuffers, FrameToken, GridEngine, GroupId, GroupValue, HistoryBudget, HistoryOwner,
+    HitHint, Input, InteractionState, KeyCode, MissingOrder, Modifiers, NullOrder, NumericBound,
+    OccurrenceId, OwnedValue, ParentMatchPolicy, PinZone, PointerButton, PointerId,
+    ProjectionInput, Read, RecordVersion, ReduceContext, RowAxis, RowId, SUBPX_PER_PX, ScaleQ16,
+    ScrollAnchorState, SortDirection, SortKeySpec, SourceId, SubPx, TextCollation,
+    TreeExpansionState, TreeIndex, TreeNodeMeta, TreeTopologySource, TypedValueKey, ViewRank,
+    Viewport, WidthPolicy, WriteOutcome, WriteTarget, cmp_numeric, compare_read_cells,
+    compile_headers, flatten_tree, hit_test, project_into, reconcile_scroll_anchor,
+    solve_column_widths,
 };
 use gridloom_testkit::oracle::{
     DPI_SCALES, LinearAxisOracle, assert_watertight_snapshot, pixel_hit_oracle,
@@ -57,7 +60,7 @@ impl TreeTopologySource for SimpleTopo {
         gridloom_core::Count::Exact(self.0.iter().filter(|n| n.parent.is_none()).count() as u64)
     }
 
-    fn root_at(&self, index: u32) -> Read<TreeNodeMeta> {
+    fn root_at(&self, index: u64) -> Read<TreeNodeMeta> {
         self.0
             .iter()
             .filter(|n| n.parent.is_none())
@@ -72,7 +75,7 @@ impl TreeTopologySource for SimpleTopo {
         )
     }
 
-    fn child_at(&self, parent: OccurrenceId, index: u32) -> Read<TreeNodeMeta> {
+    fn child_at(&self, parent: OccurrenceId, index: u64) -> Read<TreeNodeMeta> {
         self.0
             .iter()
             .filter(|n| n.parent == Some(parent))
@@ -97,6 +100,7 @@ fn arb_owned_value() -> impl Strategy<Value = Read<OwnedValue>> {
         Just(Read::Value(OwnedValue::Null)),
         any::<bool>().prop_map(|b| Read::Value(OwnedValue::Bool(b))),
         (-100_i64..=100).prop_map(|n| Read::Value(OwnedValue::Int(n))),
+        any::<u64>().prop_map(|n| Read::Value(OwnedValue::UInt(n))),
         prop_oneof![
             Just(-0.0_f64),
             Just(0.0_f64),
@@ -121,8 +125,58 @@ fn as_read_cell(v: &Read<OwnedValue>) -> Read<CellValue<'_>> {
     }
 }
 
+fn arb_number() -> impl Strategy<Value = CellValue<'static>> {
+    let two_53 = 1_i64 << 53;
+    prop_oneof![
+        any::<i64>().prop_map(CellValue::Int),
+        any::<u64>().prop_map(CellValue::UInt),
+        any::<u64>().prop_map(|bits| CellValue::Float(f64::from_bits(bits))),
+        prop::sample::select(vec![
+            CellValue::Int(i64::MIN),
+            CellValue::Int(i64::MAX),
+            CellValue::UInt(u64::MAX),
+            CellValue::Int(-two_53 - 1),
+            CellValue::UInt(two_53 as u64 + 1),
+            CellValue::Int(0),
+            CellValue::UInt(0),
+            CellValue::Float(-0.0),
+            CellValue::Float(0.0),
+            CellValue::Float(f64::INFINITY),
+            CellValue::Float(f64::NEG_INFINITY),
+            CellValue::Float(f64::NAN),
+            CellValue::Float(f64::from_bits(0xfff8_0000_0000_0001)),
+        ]),
+    ]
+}
+
 proptest! {
     #![proptest_config(config())]
+
+    #[test]
+    fn prop_exact_numeric_order_and_group_keys_agree(a in arb_number(), b in arb_number(), c in arb_number()) {
+        let [na, nb, nc] = [a, b, c].map(|value| NumericBound::from_cell(value).unwrap());
+        let ab = cmp_numeric(na, nb);
+        let bc = cmp_numeric(nb, nc);
+        let ac = cmp_numeric(na, nc);
+        prop_assert!(cmp_numeric(na, na).is_eq());
+        prop_assert_eq!(ab, cmp_numeric(nb, na).reverse());
+        if !ab.is_gt() && !bc.is_gt() {
+            prop_assert!(!ac.is_gt());
+            prop_assert_eq!(ac.is_eq(), ab.is_eq() && bc.is_eq());
+        }
+        let (ga, gb) = (GroupValue::from_cell(a), GroupValue::from_cell(b));
+        prop_assert_eq!(ga.cmp(&gb), ab);
+        prop_assert_eq!(ga == gb, ab.is_eq());
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        if ab.is_eq() {
+            prop_assert_eq!(hasher.hash_one(&ga), hasher.hash_one(&gb));
+            prop_assert_eq!(hasher.hash_one(na), hasher.hash_one(nb));
+        }
+        let key = TypedValueKey::from_cell(a);
+        let round_trip = TypedValueKey::from_cell(key.as_cell_value());
+        prop_assert_eq!(hasher.hash_one(&key), hasher.hash_one(&round_trip));
+        prop_assert_eq!(key, round_trip);
+    }
 
     /// Invariant 1: RowAxis prefix, locate, min_height, and batch height mutations match LinearAxisOracle.
     #[test]
@@ -139,13 +193,34 @@ proptest! {
             .into_iter()
             .map(|(idx, h)| ((idx % len) as u64, h))
             .collect();
-        let expected_delta: i64 = valid_updates
+        let expected_delta: i128 = valid_updates
             .iter()
             .map(|&(i, h)| oracle.set_height(i, h))
             .sum();
         let actual_delta = axis.batch_set_heights(&valid_updates).unwrap();
         prop_assert_eq!(actual_delta, expected_delta);
         oracle.assert_matches(&axis);
+    }
+
+    #[test]
+    fn prop_sparse_axis_matches_linear_oracle_after_each_batch(
+        len in 2_usize..300,
+        default_height in 1_u32..128,
+        batches in prop::collection::vec(
+            prop::collection::vec((0_usize..300, prop::option::of(1_u32..128)), 1..24),
+            1..6,
+        ),
+    ) {
+        let mut axis = RowAxis::fixed(len as u64, default_height).unwrap();
+        let mut oracle = LinearAxisOracle::new(vec![default_height; len]);
+        for batch in batches {
+            let updates: Vec<_> = batch.into_iter()
+                .map(|(rank, height)| ((rank % len) as u64, height.unwrap_or(default_height)))
+                .collect();
+            let delta: i128 = updates.iter().map(|&(rank, height)| oracle.set_height(rank, height)).sum();
+            prop_assert_eq!(axis.batch_set_heights(&updates).unwrap(), delta);
+            oracle.assert_matches(&axis);
+        }
     }
 
     /// Invariant 2: Watertight DPI snapping + exhaustive EVERY-PIXEL hit_test oracle parity
@@ -186,6 +261,7 @@ proptest! {
                 source: SourceId(1),
                 data_rev: 1,
                 topology_rev: 0,
+                semantic_rev: 0,
                 view_epoch: 1,
                 layout_epoch: 1,
                 frame_id: 1,
@@ -344,9 +420,9 @@ proptest! {
         }
     }
 
-    /// Invariant 6: SortSpec cell comparator forms a strict total order across all Read<CellValue> variants.
+    /// Invariant 6: Sort keys define a strict weak order across all cell variants.
     #[test]
-    fn prop_sort_order_is_strict_total_order(
+    fn prop_sort_order_is_strict_weak_order(
         a in arb_owned_value(),
         b in arb_owned_value(),
         c in arb_owned_value(),
@@ -361,6 +437,7 @@ proptest! {
             nulls: if nulls_first { NullOrder::First } else { NullOrder::Last },
             missing: if missing_first { MissingOrder::First } else { MissingOrder::Last },
             collation: if ci { TextCollation::AsciiCaseInsensitive } else { TextCollation::Binary },
+            compare_id: 0,
         };
         let ca = as_read_cell(&a);
         let cb = as_read_cell(&b);
@@ -393,6 +470,7 @@ proptest! {
             source: SourceId(1),
             data_rev: 1,
             topology_rev: 0,
+            semantic_rev: 0,
             view_epoch: 1,
             layout_epoch: 1,
             frame_id: 1,

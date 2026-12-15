@@ -160,6 +160,7 @@ impl TableView {
                 source: SourceId(0),
                 data_rev: 0,
                 topology_rev: 0,
+                semantic_rev: 0,
                 view_epoch: self.view_epoch,
                 layout_epoch: self.layout.layout_epoch(),
                 frame_id: self.frame_id,

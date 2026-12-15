@@ -16,7 +16,8 @@ use gridloom_core::{
     CellPatch, CellValue, ColId, ColumnDef, DataSource, DisplayKey, EditPhase, EditSessionId,
     Effect, EffectQueue, FilterExpr, FilterId, FocusTarget, FrameBuffers, GridEngine,
     GridViewSnapshot, HistoryOwner, HitHint, Input, KeyCode, Modifiers, OccurrenceId, OwnedValue,
-    PointerButton, PointerId, RequestId, SortSpec, TxId, Viewport, WheelUnit, WriteOutcome,
+    PageRoute, PointerButton, PointerId, RequestId, SortSpec, TxId, Viewport, WheelUnit,
+    WriteOutcome,
 };
 
 /// Host adapter simulation strategy.
@@ -84,8 +85,19 @@ impl Fnv64 {
                 self.write_u64(3);
                 self.write_u64(source.0);
                 self.write_u64(query_epoch);
-                self.write_u64(route.0);
+                match route {
+                    PageRoute::Flat => self.write_u64(0),
+                    PageRoute::TreeRoots => self.write_u64(1),
+                    PageRoute::TreeChildren(occ) => {
+                        self.write_u64(2);
+                        self.write_u64(occ.0);
+                    }
+                }
                 self.write_u64(ordinal);
+            }
+            Some(DisplayKey::Summary(id)) => {
+                self.write_u64(4);
+                self.write_u64(id.0);
             }
         }
     }
@@ -101,6 +113,7 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
     hasher.write_u64(snapshot.token.source.0);
     hasher.write_u64(snapshot.token.data_rev);
     hasher.write_u64(snapshot.token.topology_rev);
+    hasher.write_u64(snapshot.token.semantic_rev);
     hasher.write_u64(snapshot.token.view_epoch);
     hasher.write_u64(snapshot.token.layout_epoch);
     hasher.write_u64(snapshot.scroll.0.0);

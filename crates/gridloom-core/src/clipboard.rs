@@ -174,9 +174,11 @@ fn cell_is_empty(cell: CellValue<'_>) -> bool {
         CellValue::Null => true,
         CellValue::Text(s) => s.is_empty(),
         CellValue::Bytes(b) => b.is_empty(),
-        CellValue::Bool(_) | CellValue::Int(_) | CellValue::Float(_) | CellValue::Custom(_) => {
-            false
-        }
+        CellValue::Bool(_)
+        | CellValue::Int(_)
+        | CellValue::UInt(_)
+        | CellValue::Float(_)
+        | CellValue::Custom(_) => false,
     }
 }
 
@@ -231,8 +233,8 @@ fn encode_delimited_row(
             }
             CellValue::Bool(v) => write_display_streaming(&v, sink)?,
             CellValue::Int(v) => write_display_streaming(&v, sink)?,
+            CellValue::UInt(v) | CellValue::Custom(v) => write_display_streaming(&v, sink)?,
             CellValue::Float(v) => write_display_streaming(&v, sink)?,
-            CellValue::Custom(v) => write_display_streaming(&v, sink)?,
         }
     }
     Ok(())

@@ -31,14 +31,14 @@ With Rust **1.88** or later, add `gridloom` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-gridloom = "0.1"
+gridloom = "0.2"
 ```
 
-For `#![no_std] + alloc` or WASM targets, disable default `std` (and optionally enable `serde`):
+Both crates use `#![no_std] + alloc`. Enable `serde` to persist layout snapshots.
 
 ```toml
 [dependencies]
-gridloom = { version = "0.1", default-features = false, features = ["serde"] }
+gridloom = { version = "0.2", features = ["serde"] }
 ```
 
 ### Minimal `TableView` over a slice
@@ -109,7 +109,6 @@ For full desktop interactions (keyboard navigation, column resize previews, box 
 | Crate | Feature | Default | Description |
 | :--- | :--- | :---: | :--- |
 | `gridloom-core` | *(none)* | — | Zero third-party dependencies, always `#![no_std] + alloc`, `#![forbid(unsafe_code)]`. |
-| `gridloom` | `std` | Yes | Standard library support (`default-features = false` builds cleanly on `#![no_std]` / `wasm32-unknown-unknown`). |
 | `gridloom` | `serde` | No | Versioned `LayoutSnapshot` serialization (`capture_layout` / `apply_layout`). |
 
 ## Examples

@@ -5,9 +5,14 @@
 //! `prepare`, `resolve_hit`, and `export` calls (ADR-0002).
 
 use alloc::boxed::Box;
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
 use core::mem::size_of;
 
-use crate::id::{FieldId, OccurrenceId, RecordVersion, RowId, SourceId};
+use crate::id::{CustomFilterId, FieldId, OccurrenceId, RecordVersion, RowId, SourceId};
+use crate::plan::{
+    SortKeySpec, TextCollation, TriMatch, cmp_numeric, compare_values, split_float_integer_part,
+};
 
 /// Borrowed cell value valid only for the duration of a read lease.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -15,6 +20,7 @@ pub enum CellValue<'a> {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     Float(f64),
     Text(&'a str),
     Bytes(&'a [u8]),
@@ -29,6 +35,7 @@ impl CellValue<'_> {
             Self::Null => OwnedValue::Null,
             Self::Bool(v) => OwnedValue::Bool(v),
             Self::Int(v) => OwnedValue::Int(v),
+            Self::UInt(v) => OwnedValue::UInt(v),
             Self::Float(v) => OwnedValue::Float(v),
             Self::Text(s) => OwnedValue::Text(Box::from(s)),
             Self::Bytes(b) => OwnedValue::Bytes(Box::from(b)),
@@ -43,6 +50,7 @@ pub enum OwnedValue {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     Float(f64),
     Text(Box<str>),
     Bytes(Box<[u8]>),
@@ -56,6 +64,7 @@ impl OwnedValue {
             Self::Null => CellValue::Null,
             Self::Bool(v) => CellValue::Bool(*v),
             Self::Int(v) => CellValue::Int(*v),
+            Self::UInt(v) => CellValue::UInt(*v),
             Self::Float(v) => CellValue::Float(*v),
             Self::Text(s) => CellValue::Text(s),
             Self::Bytes(b) => CellValue::Bytes(b),
@@ -68,9 +77,246 @@ impl OwnedValue {
         let heap = match self {
             Self::Text(s) => s.len(),
             Self::Bytes(b) => b.len(),
-            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::Custom(_) => 0,
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::UInt(_)
+            | Self::Float(_)
+            | Self::Custom(_) => 0,
         };
         size_of::<Self>() + heap
+    }
+}
+
+/// IEEE 754 bits with a single zero and a single positive quiet NaN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CanonicalFloatBits(u64);
+
+impl CanonicalFloatBits {
+    pub const fn new(value: f64) -> Self {
+        let bits = if value == 0.0 {
+            0
+        } else if value.is_nan() {
+            0x7ff8_0000_0000_0000
+        } else {
+            value.to_bits()
+        };
+        Self(bits)
+    }
+
+    pub const fn to_bits(self) -> u64 {
+        self.0
+    }
+
+    pub const fn as_f64(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+}
+
+impl From<f64> for CanonicalFloatBits {
+    fn from(value: f64) -> Self {
+        Self::new(value)
+    }
+}
+
+impl Ord for CanonicalFloatBits {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_f64().total_cmp(&other.as_f64())
+    }
+}
+
+impl PartialOrd for CanonicalFloatBits {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A structural cell key for equality filters and facets. Numeric variants remain distinct.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TypedValueKey {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(CanonicalFloatBits),
+    Text(Box<str>),
+    Bytes(Box<[u8]>),
+    Custom(u64),
+}
+
+impl TypedValueKey {
+    pub fn from_cell(value: CellValue<'_>) -> Self {
+        match value {
+            CellValue::Null => Self::Null,
+            CellValue::Bool(v) => Self::Bool(v),
+            CellValue::Int(v) => Self::Int(v),
+            CellValue::UInt(v) => Self::UInt(v),
+            CellValue::Float(v) => Self::Float(v.into()),
+            CellValue::Text(v) => Self::Text(v.into()),
+            CellValue::Bytes(v) => Self::Bytes(v.into()),
+            CellValue::Custom(v) => Self::Custom(v),
+        }
+    }
+
+    pub fn as_cell_value(&self) -> CellValue<'_> {
+        match self {
+            Self::Null => CellValue::Null,
+            Self::Bool(v) => CellValue::Bool(*v),
+            Self::Int(v) => CellValue::Int(*v),
+            Self::UInt(v) => CellValue::UInt(*v),
+            Self::Float(v) => CellValue::Float(v.as_f64()),
+            Self::Text(v) => CellValue::Text(v),
+            Self::Bytes(v) => CellValue::Bytes(v),
+            Self::Custom(v) => CellValue::Custom(*v),
+        }
+    }
+
+    pub(crate) fn matches(&self, value: CellValue<'_>) -> bool {
+        match value {
+            CellValue::Float(v) => matches!(self, Self::Float(key) if *key == v.into()),
+            _ => value == self.as_cell_value(),
+        }
+    }
+}
+
+/// An exact numeric endpoint. Ordering and equality compare mathematical values.
+#[derive(Clone, Copy, Debug)]
+pub enum NumericBound {
+    Int(i64),
+    UInt(u64),
+    Float(CanonicalFloatBits),
+}
+
+impl NumericBound {
+    pub const fn from_cell(value: CellValue<'_>) -> Option<Self> {
+        match value {
+            CellValue::Int(v) => Some(Self::Int(v)),
+            CellValue::UInt(v) => Some(Self::UInt(v)),
+            CellValue::Float(v) => Some(Self::Float(CanonicalFloatBits::new(v))),
+            _ => None,
+        }
+    }
+
+    pub const fn is_nan(self) -> bool {
+        matches!(self, Self::Float(v) if v.as_f64().is_nan())
+    }
+
+    fn canonicalized(self) -> Self {
+        let integer = match self {
+            Self::Int(_) => return self,
+            Self::UInt(v) => i128::from(v),
+            Self::Float(v) => match split_float_integer_part(v.as_f64()) {
+                Some((integer, Ordering::Equal)) => integer,
+                _ => return self,
+            },
+        };
+        // The checked conversions implement [-2^63, 2^63) followed by [2^63, 2^64).
+        if let Ok(v) = i64::try_from(integer) {
+            Self::Int(v)
+        } else if let Ok(v) = u64::try_from(integer) {
+            Self::UInt(v)
+        } else {
+            self
+        }
+    }
+}
+
+impl PartialEq for NumericBound {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for NumericBound {}
+
+impl Ord for NumericBound {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_numeric(*self, *other)
+    }
+}
+
+impl PartialOrd for NumericBound {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for NumericBound {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.canonicalized() {
+            Self::Int(v) => (0_u8, v).hash(state),
+            Self::UInt(v) => (1_u8, v).hash(state),
+            Self::Float(v) => (2_u8, v).hash(state),
+        }
+    }
+}
+
+/// A grouping key with one representation per mathematical number.
+/// Use [`Self::from_cell`] to canonicalize numeric cells before grouping.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GroupValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    #[non_exhaustive]
+    UInt(u64),
+    #[non_exhaustive]
+    Float(u64),
+    NaN,
+    Text(Box<str>),
+    Bytes(Box<[u8]>),
+    Custom(u64),
+}
+
+impl GroupValue {
+    pub fn from_cell(value: CellValue<'_>) -> Self {
+        if let Some(number) = NumericBound::from_cell(value) {
+            return match number.canonicalized() {
+                NumericBound::Int(v) => Self::Int(v),
+                NumericBound::UInt(v) => Self::UInt(v),
+                NumericBound::Float(v) if v.as_f64().is_nan() => Self::NaN,
+                NumericBound::Float(v) => Self::Float(v.to_bits()),
+            };
+        }
+        match value {
+            CellValue::Null => Self::Null,
+            CellValue::Bool(v) => Self::Bool(v),
+            CellValue::Text(v) => Self::Text(v.into()),
+            CellValue::Bytes(v) => Self::Bytes(v.into()),
+            CellValue::Custom(v) => Self::Custom(v),
+            CellValue::Int(_) | CellValue::UInt(_) | CellValue::Float(_) => unreachable!(),
+        }
+    }
+
+    /// Borrows the canonical value for display or inspection.
+    pub fn as_cell_value(&self) -> CellValue<'_> {
+        match self {
+            Self::Null => CellValue::Null,
+            Self::Bool(v) => CellValue::Bool(*v),
+            Self::Int(v) => CellValue::Int(*v),
+            Self::UInt(v) => CellValue::UInt(*v),
+            Self::Float(v) => CellValue::Float(f64::from_bits(*v)),
+            Self::NaN => CellValue::Float(f64::NAN),
+            Self::Text(v) => CellValue::Text(v),
+            Self::Bytes(v) => CellValue::Bytes(v),
+            Self::Custom(v) => CellValue::Custom(*v),
+        }
+    }
+}
+
+impl Ord for GroupValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_values(
+            self.as_cell_value(),
+            other.as_cell_value(),
+            TextCollation::Binary,
+        )
+    }
+}
+
+impl PartialOrd for GroupValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -218,10 +464,15 @@ pub trait TreeTopologySource {
     /// Dense 0-based slot access (valid when `occurrence_count` is bounded and resident).
     fn occurrence_at(&self, slot: u32) -> Read<TreeNodeMeta>;
     fn root_count(&self) -> Count;
-    fn root_at(&self, index: u32) -> Read<TreeNodeMeta>;
+    fn root_at(&self, index: u64) -> Read<TreeNodeMeta>;
     fn child_count(&self, parent: OccurrenceId) -> Count;
-    fn child_at(&self, parent: OccurrenceId, index: u32) -> Read<TreeNodeMeta>;
+    fn child_at(&self, parent: OccurrenceId, index: u64) -> Read<TreeNodeMeta>;
     fn node(&self, occurrence: OccurrenceId) -> Read<TreeNodeMeta>;
+    /// Whether the lease exposes the complete topology, independently of cell residency.
+    fn is_complete(&self) -> bool {
+        true
+    }
+
     /// When `true`, `occurrence_at(0..n)` is guaranteed parent-before-child preorder.
     fn is_preorder_dense(&self) -> bool {
         false
@@ -237,6 +488,10 @@ pub enum ColumnSlice<'a> {
     },
     Ints {
         values: &'a [i64],
+        valid_bitmap: Option<&'a [u8]>,
+    },
+    UInts {
+        values: &'a [u64],
         valid_bitmap: Option<&'a [u8]>,
     },
     Floats {
@@ -288,6 +543,41 @@ pub trait DataSource {
     }
 
     fn cell(&self, row: RowId, field: FieldId) -> Read<CellValue<'_>>;
+
+    /// Advances when host comparator or predicate semantics change independently of data.
+    fn semantic_revision(&self) -> u64 {
+        0
+    }
+
+    fn supports_custom_comparator(&self, _compare_id: u16, _field: FieldId) -> bool {
+        false
+    }
+
+    /// Orders two rows for a supported host sort key using its direction and placement rules.
+    /// The result must define a strict weak order. The grid breaks ties by source slot.
+    fn compare_rows(
+        &self,
+        _compare_id: u16,
+        _field: FieldId,
+        _a: RowId,
+        _b: RowId,
+        _spec: &SortKeySpec,
+    ) -> Ordering {
+        Ordering::Equal
+    }
+
+    fn supports_custom_filter(&self, _id: CustomFilterId, _field: Option<FieldId>) -> bool {
+        false
+    }
+
+    fn eval_custom_filter(
+        &self,
+        _row: RowId,
+        _id: CustomFilterId,
+        _field: Option<FieldId>,
+    ) -> TriMatch {
+        TriMatch::Unknown
+    }
 
     /// Optional structural row-order revision.
     ///

@@ -447,7 +447,7 @@ impl TreeTopologySource for SmallTree {
     fn root_count(&self) -> Count {
         Count::Exact(self.nodes.iter().filter(|n| n.2.is_none()).count() as u64)
     }
-    fn root_at(&self, index: u32) -> Read<TreeNodeMeta> {
+    fn root_at(&self, index: u64) -> Read<TreeNodeMeta> {
         self.nodes
             .iter()
             .enumerate()
@@ -458,7 +458,7 @@ impl TreeTopologySource for SmallTree {
     fn child_count(&self, parent: OccurrenceId) -> Count {
         Count::Exact(self.nodes.iter().filter(|n| n.2 == Some(parent)).count() as u64)
     }
-    fn child_at(&self, parent: OccurrenceId, index: u32) -> Read<TreeNodeMeta> {
+    fn child_at(&self, parent: OccurrenceId, index: u64) -> Read<TreeNodeMeta> {
         self.nodes
             .iter()
             .enumerate()

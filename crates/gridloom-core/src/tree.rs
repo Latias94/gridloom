@@ -70,6 +70,9 @@ impl TreeIndex {
     /// Indexes an exact dense set of readable occurrence slots from `topo`.
     /// Every indexed non-root must have its parent in those slots.
     pub fn from_topology(topo: &dyn TreeTopologySource) -> Result<Self, TopologyError> {
+        if !topo.is_complete() {
+            return Err(TopologyError::IncompleteTopology);
+        }
         let exact = topo
             .occurrence_count()
             .exact()
@@ -779,7 +782,7 @@ pub(crate) mod test_support {
             Count::Exact(self.with_parent(None).count() as u64)
         }
 
-        fn root_at(&self, index: u32) -> Read<TreeNodeMeta> {
+        fn root_at(&self, index: u64) -> Read<TreeNodeMeta> {
             self.with_parent(None)
                 .nth(index as usize)
                 .map_or(Read::Missing, Read::Value)
@@ -789,7 +792,7 @@ pub(crate) mod test_support {
             Count::Exact(self.with_parent(Some(parent)).count() as u64)
         }
 
-        fn child_at(&self, parent: OccurrenceId, index: u32) -> Read<TreeNodeMeta> {
+        fn child_at(&self, parent: OccurrenceId, index: u64) -> Read<TreeNodeMeta> {
             self.with_parent(Some(parent))
                 .nth(index as usize)
                 .map_or(Read::Missing, Read::Value)

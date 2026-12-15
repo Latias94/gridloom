@@ -3,10 +3,9 @@
 
 Enforced invariants:
 1. crates/gridloom-core has zero third-party runtime dependencies in Cargo.toml.
-2. crates/gridloom-core/src/lib.rs declares #![no_std] and #![forbid(unsafe_code)] as real
-   crate attributes (outside comments/strings).
-3. crates/gridloom-core/src/ contains no `unsafe` blocks/fns/impls or `std::` in production code,
-   and every `#[cfg(test)] mod ...` block is cleanly isolated (no trailing production items).
+2. gridloom-core and gridloom declare #![no_std] and #![forbid(unsafe_code)] as real
+   crate attributes and contain no production `unsafe` or `std::` references.
+3. Each source file contains fewer than 1,500 lines of production Rust code.
 4. No private host paths, LAN/Tailscale IPs, or personal scratch paths leak into git-tracked files.
 """
 
@@ -21,6 +20,8 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CORE_DIR = ROOT / "crates" / "gridloom-core"
+NO_STD_CRATES = {"gridloom-core", "gridloom"}
+PROD_LOC_LIMIT = 1500
 
 
 def fail(msg: str) -> None:
@@ -196,30 +197,33 @@ def split_production_and_test(src: str) -> tuple[str, list[str]]:
     return "".join(out), errors
 
 
-def check_core_sources() -> list[str]:
+def check_sources() -> list[str]:
     errors: list[str] = []
-    lib_rs = CORE_DIR / "src" / "lib.rs"
-    if not lib_rs.is_file():
-        return [f"Missing {lib_rs}"]
-    lib_clean = sanitize_rust_code(lib_rs.read_text(encoding="utf-8"))
-    if not re.search(r"(?m)^\s*#!\[no_std\]\s*$", lib_clean):
-        errors.append("crates/gridloom-core/src/lib.rs must declare crate attribute #![no_std]")
-    if not re.search(r"(?m)^\s*#!\[forbid\(unsafe_code\)\]\s*$", lib_clean):
-        errors.append(
-            "crates/gridloom-core/src/lib.rs must declare crate attribute #![forbid(unsafe_code)]"
-        )
+    for name in sorted(NO_STD_CRATES):
+        lib_rs = ROOT / "crates" / name / "src" / "lib.rs"
+        if not lib_rs.is_file():
+            errors.append(f"Missing {lib_rs.relative_to(ROOT)}")
+            continue
+        lib_clean = sanitize_rust_code(lib_rs.read_text(encoding="utf-8"))
+        for attr in ("#![no_std]", "#![forbid(unsafe_code)]"):
+            if not re.search(rf"(?m)^\s*{re.escape(attr)}\s*$", lib_clean):
+                errors.append(f"{lib_rs.relative_to(ROOT)} must declare {attr}")
 
     std_re = re.compile(r"\bstd::")
     unsafe_re = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)")
-    for rs in sorted((CORE_DIR / "src").rglob("*.rs")):
-        raw = rs.read_text(encoding="utf-8")
-        prod, parse_errs = split_production_and_test(raw)
-        for err in parse_errs:
-            errors.append(f"{rs.relative_to(ROOT)}: {err}")
-        if std_re.search(prod):
-            errors.append(f"Production code in {rs.relative_to(ROOT)} references `std::`")
-        if unsafe_re.search(prod):
-            errors.append(f"Production code in {rs.relative_to(ROOT)} contains `unsafe`")
+    for src in sorted((ROOT / "crates").glob("*/src")):
+        for rs in sorted(src.rglob("*.rs")):
+            rel = rs.relative_to(ROOT)
+            prod, parse_errs = split_production_and_test(rs.read_text(encoding="utf-8"))
+            errors.extend(f"{rel}: {err}" for err in parse_errs)
+            loc = sum(bool(line.strip()) for line in prod.splitlines())
+            if loc >= PROD_LOC_LIMIT:
+                errors.append(f"{rel} has {loc} production LOC, limit is < {PROD_LOC_LIMIT}")
+            if src.parent.name in NO_STD_CRATES:
+                if std_re.search(prod):
+                    errors.append(f"Production code in {rel} references `std::`")
+                if unsafe_re.search(prod):
+                    errors.append(f"Production code in {rel} contains `unsafe`")
     return errors
 
 
@@ -272,14 +276,14 @@ def check_privacy() -> list[str]:
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_cargo())
-    errors.extend(check_core_sources())
+    errors.extend(check_sources())
     errors.extend(check_privacy())
     if errors:
         for err in errors:
             fail(err)
         return 1
     print(
-        "[check_boundaries] OK: gridloom-core purity, no_std, unsafe_code=forbid, and privacy verified."
+        "[check_boundaries] OK: core purity, no_std, unsafe_code=forbid, production LOC, and privacy verified."
     )
     return 0
 

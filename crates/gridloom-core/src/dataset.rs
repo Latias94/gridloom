@@ -9,12 +9,13 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use crate::axis::{
-    AnchorMode, MAX_RESIDENT_ROWS, RowAxis, RowMeasurementStore, ScrollAnchorState,
+    AnchorMode, HeightMutationStatus, RowAxis, RowMeasurementStore, ScrollAnchorState,
     reconcile_scroll_anchor,
 };
 use crate::error::{GridError, OverflowError, PlanError};
 use crate::id::{
-    DisplayKey, EditSessionId, FrameToken, MeasurementKey, OccurrenceId, RowId, SourceId, ViewRank,
+    DisplayKey, EditSessionId, FrameToken, MeasureTarget, MeasurementKey, OccurrenceId, RowId,
+    SourceId, ViewRank,
 };
 use crate::pipeline::{PreparedView, ViewEpochs, prepare_view_mut};
 use crate::plan::{PageRequestTracker, QuerySpec};
@@ -48,11 +49,11 @@ enum OrderRevState {
 #[derive(Clone, Copy)]
 pub(crate) enum RowHeightOp {
     SetOverride {
-        occurrence: OccurrenceId,
+        target: MeasureTarget,
         height_subpx: u32,
     },
     ClearOverride {
-        occurrence: OccurrenceId,
+        target: MeasureTarget,
     },
     RecordMeasurement {
         key: MeasurementKey,
@@ -71,56 +72,35 @@ pub(crate) enum RowHeightOp {
 pub(crate) struct UnboundDatasetState {
     default_row_height_subpx: u32,
     empty_axis: RowAxis,
-    pending_default_overrides: BTreeMap<OccurrenceId, u32>,
-    cleared_default_overrides_by_source: BTreeMap<SourceId, BTreeSet<OccurrenceId>>,
+    pending_default_overrides: BTreeMap<MeasureTarget, u32>,
+    cleared_default_overrides_by_source: BTreeMap<SourceId, BTreeSet<MeasureTarget>>,
     pending_by_source: BTreeMap<SourceId, RowMeasurementStore>,
     page_tracker: PageRequestTracker,
 }
 
 impl UnboundDatasetState {
-    fn effective_default_override(
+    fn active_heights_for(
         &self,
         source: SourceId,
-        occurrence: OccurrenceId,
-    ) -> Option<u32> {
-        if self
-            .cleared_default_overrides_by_source
-            .get(&source)
-            .is_some_and(|cleared| cleared.contains(&occurrence))
-        {
-            return None;
-        }
-        self.pending_default_overrides.get(&occurrence).copied()
-    }
-
-    fn has_resolved_heights_for(&self, source: SourceId) -> bool {
+    ) -> impl Iterator<Item = (MeasureTarget, u32)> + '_ {
         let cleared = self.cleared_default_overrides_by_source.get(&source);
-        let has_default_override = self
-            .pending_default_overrides
-            .keys()
-            .any(|occ| !cleared.is_some_and(|set| set.contains(occ)));
-        has_default_override
-            || self
-                .pending_by_source
-                .get(&source)
-                .is_some_and(|store| store.has_resolved_heights_for(source))
-    }
-
-    fn latest_height_for_source(&self, source: SourceId, occurrence: OccurrenceId) -> u32 {
-        if let Some(store) = self.pending_by_source.get(&source)
-            && let Some(h) = store.override_height_for_source(source, occurrence)
-        {
-            return h;
-        }
-        if let Some(h) = self.effective_default_override(source, occurrence) {
-            return h;
-        }
-        if let Some(store) = self.pending_by_source.get(&source)
-            && let Some(h) = store.measured_height_for_source(source, occurrence)
-        {
-            return h;
-        }
-        self.default_row_height_subpx
+        let store = self.pending_by_source.get(&source);
+        let generic =
+            self.pending_default_overrides
+                .iter()
+                .filter_map(move |(&target, &height)| {
+                    (!cleared.is_some_and(|set| set.contains(&target))
+                        && !store.is_some_and(|store| store.has_override_for(target)))
+                    .then_some((target, height))
+                });
+        let scoped = store.into_iter().flat_map(move |store| {
+            store.active_heights_for(source).filter(move |(target, _)| {
+                store.has_override_for(*target)
+                    || !self.pending_default_overrides.contains_key(target)
+                    || cleared.is_some_and(|set| set.contains(target))
+            })
+        });
+        scoped.chain(generic)
     }
 
     fn into_measurements_for(
@@ -132,16 +112,33 @@ impl UnboundDatasetState {
         let mut store = self.pending_by_source.remove(&source).unwrap_or_else(|| {
             RowMeasurementStore::new(default_h).expect("validated default row height")
         });
-        for (occ, height) in self.pending_default_overrides {
-            if !cleared.as_ref().is_some_and(|set| set.contains(&occ))
-                && !store.has_override_for(occ)
+        for (target, height) in self.pending_default_overrides {
+            if !cleared.as_ref().is_some_and(|set| set.contains(&target))
+                && !store.has_override_for(target)
             {
-                let _ = store.set_override(occ, height);
+                let _ = store.set_override(target, height);
             }
         }
         store.retain_source(source);
         (store, self.page_tracker)
     }
+}
+
+fn locate_height_rank(
+    prepared: &PreparedView,
+    source: Option<&dyn DataSource>,
+    target: MeasureTarget,
+) -> Option<ViewRank> {
+    prepared.locate_display_key(target.into()).or_else(|| {
+        let MeasureTarget::Data(occurrence) = target else {
+            return None;
+        };
+        if !prepared.is_identity_flat() {
+            return None;
+        }
+        let ordinal = source?.locate_row(RowId(occurrence.0))?;
+        (ordinal < prepared.row_count()).then_some(ViewRank(ordinal))
+    })
 }
 
 /// Cohesive dataset-scoped state owned as one atomic unit once bound to a [`DataSource`].
@@ -169,20 +166,7 @@ impl BoundViewState {
         source: Option<&dyn DataSource>,
         occurrence: OccurrenceId,
     ) -> Option<ViewRank> {
-        if let Some(rank) = self
-            .prepared
-            .locate_display_key(DisplayKey::Data(occurrence))
-        {
-            return Some(rank);
-        }
-        if self.prepared.is_identity_flat()
-            && let Some(src) = source
-            && let Some(ordinal) = src.locate_row(RowId(occurrence.0))
-            && ordinal < self.prepared.row_count()
-        {
-            return Some(ViewRank(ordinal));
-        }
-        None
+        locate_height_rank(&self.prepared, source, MeasureTarget::Data(occurrence))
     }
 
     fn compute_scroll_anchor(
@@ -390,8 +374,6 @@ pub(crate) enum BoundDataset {
 impl BoundDataset {
     pub(crate) fn new(default_row_height_subpx: u32) -> Result<Self, GridError> {
         let empty_axis = RowAxis::fixed(0, default_row_height_subpx)?;
-        // Validate chunked row-height ceiling up front so subsequent store creation is infallible.
-        let _ = RowMeasurementStore::new(default_row_height_subpx)?;
         Ok(Self::Unbound(UnboundDatasetState {
             default_row_height_subpx,
             empty_axis,
@@ -477,6 +459,7 @@ impl BoundDataset {
                 source: SourceId(0),
                 data_rev: 0,
                 topology_rev: 0,
+                semantic_rev: 0,
                 view_epoch: 0,
                 layout_epoch,
                 frame_id,
@@ -533,7 +516,7 @@ impl BoundDataset {
 
     /// Unified transactional row-height mutation pipeline for overrides, clears, and measurements.
     ///
-    /// Returns `Ok(true)` when state changed and `frame_id` should advance.
+    /// Returns `None` for a rejected measurement.
     pub(crate) fn mutate_row_height(
         &mut self,
         source: Option<&dyn DataSource>,
@@ -541,29 +524,21 @@ impl BoundDataset {
         anchor_mode: AnchorMode,
         body_height_subpx: u64,
         scroll_y: &mut SubPx,
-    ) -> Result<bool, GridError> {
+    ) -> Result<Option<HeightMutationStatus>, GridError> {
         if let (Self::Bound(b), Some(src)) = (&*self, source) {
             b.prepared.validate_lease(src)?;
         }
-        // Validate source identity & upfront dense resident limit BEFORE mutating measurements.
+        // Validate source identity before mutating measurements.
         match (&*self, &op) {
             (Self::Bound(b), RowHeightOp::RecordMeasurement { key, .. })
                 if b.source_id != key.source =>
             {
-                return Ok(false);
+                return Ok(None);
             }
             (_, RowHeightOp::RecordMeasurement { key, .. })
                 if source.is_some_and(|src| src.source_id() != key.source) =>
             {
-                return Ok(false);
-            }
-            (
-                Self::Bound(b),
-                RowHeightOp::SetOverride { .. } | RowHeightOp::RecordMeasurement { .. },
-            ) if b.row_axis.len() > MAX_RESIDENT_ROWS as u64
-                || b.prepared.row_count() > MAX_RESIDENT_ROWS as u64 =>
-            {
-                return Err(OverflowError::RowCountLimit.into());
+                return Ok(None);
             }
             _ => {}
         }
@@ -571,7 +546,7 @@ impl BoundDataset {
         match self {
             Self::Unbound(u) => match op {
                 RowHeightOp::SetOverride {
-                    occurrence,
+                    target,
                     height_subpx,
                 } => {
                     RowMeasurementStore::preview_set_override(height_subpx)?;
@@ -582,42 +557,42 @@ impl BoundDataset {
                             RowMeasurementStore::new(default_h)
                                 .expect("validated default row height")
                         });
-                        store.set_override_for_source(src_id, occurrence, height_subpx)?;
+                        store.set_override_for_source(src_id, target, height_subpx)?;
                         if let Some(cleared) =
                             u.cleared_default_overrides_by_source.get_mut(&src_id)
                         {
-                            cleared.remove(&occurrence);
+                            cleared.remove(&target);
                         }
                     } else {
-                        u.pending_default_overrides.insert(occurrence, height_subpx);
+                        u.pending_default_overrides.insert(target, height_subpx);
                         for cleared in u.cleared_default_overrides_by_source.values_mut() {
-                            cleared.remove(&occurrence);
+                            cleared.remove(&target);
                         }
                     }
-                    Ok(true)
+                    Ok(Some(HeightMutationStatus::PendingUnlocated))
                 }
-                RowHeightOp::ClearOverride { occurrence } => {
+                RowHeightOp::ClearOverride { target } => {
                     if let Some(src) = source {
                         let src_id = src.source_id();
                         if let Some(store) = u.pending_by_source.get_mut(&src_id) {
-                            store.clear_override_for_source(src_id, occurrence);
+                            store.clear_override_for_source(src_id, target);
                         }
-                        if u.pending_default_overrides.contains_key(&occurrence) {
+                        if u.pending_default_overrides.contains_key(&target) {
                             u.cleared_default_overrides_by_source
                                 .entry(src_id)
                                 .or_default()
-                                .insert(occurrence);
+                                .insert(target);
                         }
                     } else {
-                        u.pending_default_overrides.remove(&occurrence);
+                        u.pending_default_overrides.remove(&target);
                         for cleared in u.cleared_default_overrides_by_source.values_mut() {
-                            cleared.remove(&occurrence);
+                            cleared.remove(&target);
                         }
                         for store in u.pending_by_source.values_mut() {
-                            store.clear_override(occurrence);
+                            store.clear_override(target);
                         }
                     }
-                    Ok(true)
+                    Ok(Some(HeightMutationStatus::PendingUnlocated))
                 }
                 RowHeightOp::RecordMeasurement {
                     key,
@@ -625,24 +600,25 @@ impl BoundDataset {
                     reported,
                 } => {
                     let Some(store) = u.pending_by_source.get_mut(&key.source) else {
-                        return Ok(false);
+                        return Ok(None);
                     };
-                    Ok(store.insert_measurement(key, height_subpx, reported))
+                    Ok(store
+                        .insert_measurement(key, height_subpx, reported)
+                        .then_some(HeightMutationStatus::PendingUnlocated))
                 }
             },
             Self::Bound(b) => {
-                let (occurrence, target_height) = match op {
+                let (target, target_height) = match op {
                     RowHeightOp::SetOverride {
-                        occurrence,
+                        target,
                         height_subpx,
                     } => (
-                        occurrence,
+                        target,
                         RowMeasurementStore::preview_set_override(height_subpx)?,
                     ),
-                    RowHeightOp::ClearOverride { occurrence } => (
-                        occurrence,
-                        b.measurements
-                            .preview_clear_override(Some(b.source_id), occurrence),
+                    RowHeightOp::ClearOverride { target } => (
+                        target,
+                        b.measurements.preview_clear_override(b.source_id, target),
                     ),
                     RowHeightOp::RecordMeasurement {
                         key,
@@ -653,12 +629,12 @@ impl BoundDataset {
                             b.measurements
                                 .preview_measurement(key, height_subpx, reported)
                         else {
-                            return Ok(false);
+                            return Ok(None);
                         };
-                        (key.occurrence, effective)
+                        (key.target, effective)
                     }
                 };
-                if let Some(rank) = b.locate_occurrence_rank(source, occurrence) {
+                let status = if let Some(rank) = locate_height_rank(&b.prepared, source, target) {
                     let anchor_pair = b.resolve_anchor_rank(source);
                     b.row_axis.set_height(rank.0, target_height)?;
                     *scroll_y = reconcile_scroll_anchor(
@@ -670,20 +646,23 @@ impl BoundDataset {
                         0,
                     );
                     b.capture_scroll_anchor(*scroll_y, source);
-                }
+                    HeightMutationStatus::Applied
+                } else {
+                    HeightMutationStatus::PendingUnlocated
+                };
                 match op {
                     RowHeightOp::SetOverride {
-                        occurrence,
+                        target,
                         height_subpx,
                     } => {
                         let _ = b.measurements.set_override_for_source(
                             b.source_id,
-                            occurrence,
+                            target,
                             height_subpx,
                         )?;
                     }
-                    RowHeightOp::ClearOverride { occurrence } => {
-                        b.measurements.clear_override(occurrence);
+                    RowHeightOp::ClearOverride { target } => {
+                        b.measurements.clear_override(target);
                     }
                     RowHeightOp::RecordMeasurement {
                         key,
@@ -696,7 +675,7 @@ impl BoundDataset {
                         debug_assert!(applied);
                     }
                 }
-                Ok(true)
+                Ok(Some(status))
             }
         }
     }
@@ -730,7 +709,8 @@ impl BoundDataset {
             Self::Bound(b) => {
                 let changed = b.prepared.token().source != incoming_source
                     || b.prepared.token().data_rev != source.revision()
-                    || b.prepared.token().topology_rev != topo_rev;
+                    || b.prepared.token().topology_rev != topo_rev
+                    || b.prepared.token().semantic_rev != source.semantic_revision();
                 (
                     b.view_epoch,
                     b.order_rev,
@@ -763,10 +743,10 @@ impl BoundDataset {
             prev_view_epoch
         };
 
-        let candidate_prepared = prepare_view_mut(
+        let mut prepared = prepare_view_mut(
             source,
             ctx.query,
-            Some(&mut *ctx.candidate_expansion),
+            ctx.candidate_expansion,
             ViewEpochs {
                 instance_id: ctx.instance_id,
                 view_epoch: next_view_epoch,
@@ -774,62 +754,40 @@ impl BoundDataset {
                 frame_id: ctx.next_frame_id,
             },
         )?;
-        let row_count = candidate_prepared.row_count();
+        let row_count = prepared.row_count();
         let row_count_changed = prev_row_count.is_some_and(|prev| prev != row_count);
         let final_view_epoch = if row_count_changed && next_view_epoch == prev_view_epoch {
             prev_view_epoch.saturating_add(1)
         } else {
             next_view_epoch
         };
-        let prepared = if final_view_epoch == next_view_epoch {
-            candidate_prepared
-        } else {
-            prepare_view_mut(
-                source,
-                ctx.query,
-                Some(&mut *ctx.candidate_expansion),
-                ViewEpochs {
-                    instance_id: ctx.instance_id,
-                    view_epoch: final_view_epoch,
-                    layout_epoch: ctx.layout_epoch,
-                    frame_id: ctx.next_frame_id,
-                },
-            )?
-        };
+        prepared.set_view_epoch(final_view_epoch);
 
         let default_h = self.default_row_height_subpx();
-        let has_resolved = match self {
-            Self::Unbound(u) => u.has_resolved_heights_for(incoming_source),
-            Self::Bound(b) => b.measurements.has_resolved_heights_for(incoming_source),
-        };
-        let row_axis = if source_changed || !has_resolved {
-            RowAxis::fixed(row_count, default_h)?
-        } else {
-            if row_count > MAX_RESIDENT_ROWS as u64 {
-                return Err(OverflowError::RowCountLimit.into());
+        let mut overrides = Vec::new();
+        if !source_changed {
+            let add_height = |(target, height)| {
+                if height != default_h
+                    && let Some(rank) = locate_height_rank(&prepared, Some(source), target)
+                {
+                    overrides
+                        .try_reserve(1)
+                        .map_err(|_| OverflowError::RowCountLimit)?;
+                    overrides.push((rank.0, height));
+                }
+                Ok::<(), OverflowError>(())
+            };
+            match self {
+                Self::Unbound(u) => u
+                    .active_heights_for(incoming_source)
+                    .try_for_each(add_height)?,
+                Self::Bound(b) => b
+                    .measurements
+                    .active_heights_for(incoming_source)
+                    .try_for_each(add_height)?,
             }
-            let count = usize::try_from(row_count).map_err(|_| OverflowError::RowCountLimit)?;
-            let mut heights = Vec::new();
-            heights
-                .try_reserve_exact(count)
-                .map_err(|_| OverflowError::RowCountLimit)?;
-            for r in 0..row_count {
-                let h = match prepared.row_info(ViewRank(r), Some(source)) {
-                    Some(info) => match info.key {
-                        DisplayKey::Data(occ) => match self {
-                            Self::Unbound(u) => u.latest_height_for_source(incoming_source, occ),
-                            Self::Bound(b) => b
-                                .measurements
-                                .latest_height_for_source(incoming_source, occ),
-                        },
-                        DisplayKey::Group(_) | DisplayKey::Gap { .. } => default_h,
-                    },
-                    None => default_h,
-                };
-                heights.push(h);
-            }
-            RowAxis::chunked_from_heights(&heights)?
-        };
+        }
+        let row_axis = RowAxis::from_overrides(row_count, default_h, &overrides)?;
 
         Ok(PreparedCandidate {
             source_changed,

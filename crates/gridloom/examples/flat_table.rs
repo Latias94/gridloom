@@ -107,7 +107,7 @@ fn main() -> Result<(), GridError> {
             field: FieldId(2),
             op: FilterOp::NumberRange {
                 min: None,
-                max: Some(40.0),
+                max: Some(NumericBound::Int(40)),
             },
         },
     )));

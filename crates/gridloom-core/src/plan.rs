@@ -6,11 +6,17 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::error::{CapacityError, CapacityKind, PlanError};
-use crate::id::{FieldId, FilterId, RequestId, RouteId, RowId, SourceId};
+use crate::id::{CustomFilterId, FieldId, FilterId, PageRoute, RequestId, SourceId};
 use crate::source::{
-    CellValue, Count, DataCoverage, DataSource, OwnedValue, Read, SourceCapabilities,
+    CellValue, Count, DataCoverage, DataSource, NumericBound, Read, SourceCapabilities,
+    TreeTopologySource, TypedValueKey,
 };
 use crate::units::SortDirection;
+
+mod filter;
+pub(crate) use filter::CompiledFilter;
+pub use filter::eval_filter;
+use filter::validate_custom_filters;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum NullOrder {
@@ -31,6 +37,8 @@ pub enum TextCollation {
     #[default]
     Binary,
     AsciiCaseInsensitive,
+    /// Locale-independent Unicode lowercase using [`char::to_lowercase`].
+    UnicodeLowercaseInsensitive,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -40,6 +48,8 @@ pub struct SortKeySpec {
     pub nulls: NullOrder,
     pub missing: MissingOrder,
     pub collation: TextCollation,
+    /// Zero selects the built-in ordering, other IDs select a host comparator.
+    pub compare_id: u16,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -67,8 +77,8 @@ impl SortSpec {
 ///
 /// Unavailable reads form an outer bucket (missing before failed, then by error
 /// code), and null placement applies within the available reads. Neither bucket
-/// is reversed by descending order. Non-null types sort by type first: bool,
-/// int, float, text, bytes, custom.
+/// is reversed by descending order. Non-null values sort in the order bool,
+/// numeric, text, bytes, custom.
 pub fn compare_read_cells(
     left: Read<CellValue<'_>>,
     right: Read<CellValue<'_>>,
@@ -105,35 +115,119 @@ fn sort_bucket(value: Read<CellValue<'_>>, spec: SortKeySpec) -> u8 {
     }
 }
 
-fn compare_values(left: CellValue<'_>, right: CellValue<'_>, collation: TextCollation) -> Ordering {
+pub(crate) fn compare_values(
+    left: CellValue<'_>,
+    right: CellValue<'_>,
+    collation: TextCollation,
+) -> Ordering {
     match (left, right) {
         (CellValue::Bool(left), CellValue::Bool(right)) => left.cmp(&right),
-        (CellValue::Int(left), CellValue::Int(right)) => left.cmp(&right),
-        (CellValue::Float(left), CellValue::Float(right)) => left.total_cmp(&right),
         (CellValue::Text(left), CellValue::Text(right)) => match collation {
             TextCollation::Binary => left.cmp(right),
             TextCollation::AsciiCaseInsensitive => left
                 .bytes()
                 .map(|byte| byte.to_ascii_lowercase())
-                .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
-                .then_with(|| left.cmp(right)),
+                .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase())),
+            TextCollation::UnicodeLowercaseInsensitive => lowercase(left).cmp(lowercase(right)),
         },
         (CellValue::Bytes(left), CellValue::Bytes(right)) => left.cmp(right),
         (CellValue::Custom(left), CellValue::Custom(right)) => left.cmp(&right),
-        _ => value_kind(left).cmp(&value_kind(right)),
+        _ => match (
+            NumericBound::from_cell(left),
+            NumericBound::from_cell(right),
+        ) {
+            (Some(left), Some(right)) => cmp_numeric(left, right),
+            _ => value_kind(left).cmp(&value_kind(right)),
+        },
     }
+}
+
+fn lowercase(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().flat_map(char::to_lowercase)
 }
 
 const fn value_kind(value: CellValue<'_>) -> u8 {
     match value {
         CellValue::Null => 0,
         CellValue::Bool(_) => 1,
-        CellValue::Int(_) => 2,
-        CellValue::Float(_) => 3,
-        CellValue::Text(_) => 4,
-        CellValue::Bytes(_) => 5,
-        CellValue::Custom(_) => 6,
+        CellValue::Int(_) | CellValue::UInt(_) | CellValue::Float(_) => 2,
+        CellValue::Text(_) => 3,
+        CellValue::Bytes(_) => 4,
+        CellValue::Custom(_) => 5,
     }
+}
+
+/// Compares signed integers, unsigned integers, and floats in one exact order.
+/// Equal numbers compare equal across representations. All NaNs follow positive infinity.
+pub fn cmp_numeric(left: NumericBound, right: NumericBound) -> Ordering {
+    use NumericBound::{Float, Int, UInt};
+    match (left, right) {
+        (Int(a), Int(b)) => a.cmp(&b),
+        (UInt(a), UInt(b)) => a.cmp(&b),
+        (Int(a), UInt(b)) => i128::from(a).cmp(&i128::from(b)),
+        (UInt(a), Int(b)) => i128::from(a).cmp(&i128::from(b)),
+        (Float(a), Float(b)) => a.cmp(&b),
+        (Int(a), Float(b)) => cmp_integer_float(i128::from(a), b.as_f64()),
+        (UInt(a), Float(b)) => cmp_integer_float(i128::from(a), b.as_f64()),
+        (Float(a), Int(b)) => cmp_integer_float(i128::from(b), a.as_f64()).reverse(),
+        (Float(a), UInt(b)) => cmp_integer_float(i128::from(b), a.as_f64()).reverse(),
+    }
+}
+
+fn cmp_integer_float(integer: i128, float: f64) -> Ordering {
+    if let Some((truncated, fraction)) = split_float_integer_part(float) {
+        integer.cmp(&truncated).then(fraction.reverse())
+    } else if float.is_sign_negative() {
+        Ordering::Greater
+    } else {
+        // The only NaN reaching here is the canonical positive NaN.
+        Ordering::Less
+    }
+}
+
+/// For finite magnitudes below 2^64, returns the exact integer part and the
+/// fractional remainder's order relative to zero.
+pub(crate) fn split_float_integer_part(value: f64) -> Option<(i128, Ordering)> {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    if exponent >= 64 {
+        return None;
+    }
+    if value == 0.0 {
+        return Some((0, Ordering::Equal));
+    }
+    let fraction_sign = if value.is_sign_negative() {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
+    if exponent < 0 {
+        return Some((0, fraction_sign));
+    }
+    let significand = i128::from((bits & ((1 << 52) - 1)) | (1 << 52));
+    let shift = exponent - 52;
+    let (magnitude, has_fraction) = if shift >= 0 {
+        (significand << shift, false)
+    } else {
+        let shift = -shift;
+        (
+            significand >> shift,
+            significand & ((1_i128 << shift) - 1) != 0,
+        )
+    };
+    let integer = if value.is_sign_negative() {
+        -magnitude
+    } else {
+        magnitude
+    };
+    Some((
+        integer,
+        if has_fraction {
+            fraction_sign
+        } else {
+            Ordering::Equal
+        },
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,21 +237,33 @@ pub enum TriMatch {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilterOp {
-    Equals(OwnedValue),
-    NotEquals(OwnedValue),
+    Equals(TypedValueKey),
+    NotEquals(TypedValueKey),
     Contains(Box<str>),
     ContainsAsciiInsensitive(Box<str>),
-    NumberRange { min: Option<f64>, max: Option<f64> },
+    ContainsUnicodeLowercase(Box<str>),
+    EqualsUnicodeLowercase(Box<str>),
+    NumberRange {
+        min: Option<NumericBound>,
+        max: Option<NumericBound>,
+    },
     IsNull,
     NotNull,
-    OneOf(Vec<OwnedValue>),
+    OneOf(Vec<TypedValueKey>),
 }
 
 #[derive(Debug)]
 pub enum FilterExpr {
-    Predicate { field: FieldId, op: FilterOp },
+    Predicate {
+        field: FieldId,
+        op: FilterOp,
+    },
+    Custom {
+        id: CustomFilterId,
+        field: Option<FieldId>,
+    },
     And(Vec<FilterExpr>),
     Or(Vec<FilterExpr>),
     Not(Box<FilterExpr>),
@@ -180,6 +286,10 @@ impl Clone for FilterExpr {
                     Self::Predicate { field, op } => results.push(Self::Predicate {
                         field: *field,
                         op: op.clone(),
+                    }),
+                    Self::Custom { id, field } => results.push(Self::Custom {
+                        id: *id,
+                        field: *field,
                     }),
                     Self::And(terms) => {
                         stack.push(Frame::BuildAnd(terms.len()));
@@ -231,6 +341,8 @@ impl PartialEq for FilterExpr {
                         return false;
                     }
                 }
+                (Self::Custom { id: li, field: lf }, Self::Custom { id: ri, field: rf })
+                    if li == ri && lf == rf => {}
                 (Self::And(lterms), Self::And(rterms)) | (Self::Or(lterms), Self::Or(rterms)) => {
                     if lterms.len() != rterms.len() {
                         return false;
@@ -247,11 +359,13 @@ impl PartialEq for FilterExpr {
     }
 }
 
+impl Eq for FilterExpr {}
+
 impl Drop for FilterExpr {
     fn drop(&mut self) {
         let mut worklist = Vec::new();
         match self {
-            Self::Predicate { .. } => return,
+            Self::Predicate { .. } | Self::Custom { .. } => return,
             Self::And(terms) | Self::Or(terms) => {
                 worklist.append(terms);
             }
@@ -263,7 +377,7 @@ impl Drop for FilterExpr {
         }
         while let Some(mut node) = worklist.pop() {
             match &mut node {
-                Self::Predicate { .. } => {}
+                Self::Predicate { .. } | Self::Custom { .. } => {}
                 Self::And(terms) | Self::Or(terms) => {
                     worklist.append(terms);
                 }
@@ -277,234 +391,6 @@ impl Drop for FilterExpr {
     }
 }
 
-/// Evaluates a predicate iteratively with short-circuiting Kleene 3-valued logic.
-///
-/// Uses an explicit heap work stack so arbitrarily deep filter trees never overflow the call stack.
-pub fn eval_filter(source: &dyn DataSource, row: RowId, expr: &FilterExpr) -> TriMatch {
-    enum Frame<'a> {
-        And {
-            terms: &'a [FilterExpr],
-            index: usize,
-            acc: TriMatch,
-        },
-        Or {
-            terms: &'a [FilterExpr],
-            index: usize,
-            acc: TriMatch,
-        },
-        Not,
-    }
-
-    let mut stack: Vec<Frame<'_>> = Vec::new();
-    let mut current: Option<&FilterExpr> = Some(expr);
-    let mut value = TriMatch::True;
-
-    loop {
-        if let Some(node) = current.take() {
-            match node {
-                FilterExpr::Predicate { field, op } => {
-                    value = match source.cell(row, *field) {
-                        Read::Value(cell) => {
-                            if matches_value(cell, op) {
-                                TriMatch::True
-                            } else {
-                                TriMatch::False
-                            }
-                        }
-                        Read::Missing | Read::Failed(_) => TriMatch::Unknown,
-                    };
-                }
-                FilterExpr::And(terms) => {
-                    if let Some((first, rest)) = terms.split_first() {
-                        stack.push(Frame::And {
-                            terms: rest,
-                            index: 0,
-                            acc: TriMatch::True,
-                        });
-                        current = Some(first);
-                        continue;
-                    }
-                    value = TriMatch::True;
-                }
-                FilterExpr::Or(terms) => {
-                    if let Some((first, rest)) = terms.split_first() {
-                        stack.push(Frame::Or {
-                            terms: rest,
-                            index: 0,
-                            acc: TriMatch::False,
-                        });
-                        current = Some(first);
-                        continue;
-                    }
-                    value = TriMatch::False;
-                }
-                FilterExpr::Not(inner) => {
-                    stack.push(Frame::Not);
-                    current = Some(inner);
-                    continue;
-                }
-            }
-        }
-
-        let Some(frame) = stack.last_mut() else {
-            return value;
-        };
-        match frame {
-            Frame::Not => {
-                stack.pop();
-                value = match value {
-                    TriMatch::True => TriMatch::False,
-                    TriMatch::False => TriMatch::True,
-                    TriMatch::Unknown => TriMatch::Unknown,
-                };
-            }
-            Frame::And { terms, index, acc } => match value {
-                TriMatch::False => {
-                    stack.pop();
-                    value = TriMatch::False;
-                }
-                TriMatch::True | TriMatch::Unknown => {
-                    if value == TriMatch::Unknown {
-                        *acc = TriMatch::Unknown;
-                    }
-                    if let Some(next) = terms.get(*index) {
-                        *index += 1;
-                        current = Some(next);
-                    } else {
-                        value = *acc;
-                        stack.pop();
-                    }
-                }
-            },
-            Frame::Or { terms, index, acc } => match value {
-                TriMatch::True => {
-                    stack.pop();
-                    value = TriMatch::True;
-                }
-                TriMatch::False | TriMatch::Unknown => {
-                    if value == TriMatch::Unknown {
-                        *acc = TriMatch::Unknown;
-                    }
-                    if let Some(next) = terms.get(*index) {
-                        *index += 1;
-                        current = Some(next);
-                    } else {
-                        value = *acc;
-                        stack.pop();
-                    }
-                }
-            },
-        }
-    }
-}
-
-/// Exact `#![no_std]` comparison between an `i64` and an `f64` without 53-bit truncation.
-fn cmp_i64_f64(value: i64, bound: f64) -> Option<Ordering> {
-    let bits = bound.to_bits();
-    let sign = (bits >> 63) != 0;
-    let exp_raw = ((bits >> 52) & 0x7ff) as i32;
-    let mant = bits & ((1_u64 << 52) - 1);
-
-    if exp_raw == 0x7ff {
-        return if mant != 0 {
-            None
-        } else if sign {
-            Some(Ordering::Greater)
-        } else {
-            Some(Ordering::Less)
-        };
-    }
-    if exp_raw == 0 && mant == 0 {
-        return Some(value.cmp(&0));
-    }
-
-    let (exp, sig) = if exp_raw == 0 {
-        (-1022, mant)
-    } else {
-        (exp_raw - 1023, (1_u64 << 52) | mant)
-    };
-
-    if exp >= 63 {
-        return if !sign {
-            Some(Ordering::Less)
-        } else if exp == 63 && mant == 0 {
-            Some(value.cmp(&i64::MIN))
-        } else {
-            Some(Ordering::Greater)
-        };
-    }
-    if exp < 0 {
-        return if sign {
-            Some(if value >= 0 {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            })
-        } else {
-            Some(if value <= 0 {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            })
-        };
-    }
-
-    let shift = exp - 52;
-    if shift >= 0 {
-        let mag = i128::from(sig) << (shift as u32);
-        let bound_int = if sign { -mag } else { mag };
-        return Some(i128::from(value).cmp(&bound_int));
-    }
-    let rshift = (-shift) as u32;
-    let int_mag = i128::from(sig >> rshift);
-    let has_frac = (sig & ((1_u64 << rshift) - 1)) != 0;
-    let int_val = if sign { -int_mag } else { int_mag };
-    match i128::from(value).cmp(&int_val) {
-        Ordering::Equal if !has_frac => Some(Ordering::Equal),
-        Ordering::Equal if sign => Some(Ordering::Greater),
-        Ordering::Equal => Some(Ordering::Less),
-        non_eq => Some(non_eq),
-    }
-}
-
-fn matches_value(value: CellValue<'_>, op: &FilterOp) -> bool {
-    match op {
-        FilterOp::Equals(expected) => value == expected.as_cell_value(),
-        FilterOp::NotEquals(expected) => value != expected.as_cell_value(),
-        FilterOp::Contains(needle) => {
-            matches!(value, CellValue::Text(text) if text.contains(&**needle))
-        }
-        FilterOp::ContainsAsciiInsensitive(needle) => {
-            let CellValue::Text(text) = value else {
-                return false;
-            };
-            needle.is_empty()
-                || text
-                    .as_bytes()
-                    .windows(needle.len())
-                    .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
-        }
-        FilterOp::NumberRange { min, max } => match value {
-            CellValue::Int(number) => {
-                min.is_none_or(|bound| {
-                    cmp_i64_f64(number, bound).is_some_and(|ord| ord != Ordering::Less)
-                }) && max.is_none_or(|bound| {
-                    cmp_i64_f64(number, bound).is_some_and(|ord| ord != Ordering::Greater)
-                })
-            }
-            CellValue::Float(number) => {
-                !number.is_nan()
-                    && min.is_none_or(|bound| !bound.is_nan() && number >= bound)
-                    && max.is_none_or(|bound| !bound.is_nan() && number <= bound)
-            }
-            _ => false,
-        },
-        FilterOp::IsNull => matches!(value, CellValue::Null),
-        FilterOp::NotNull => !matches!(value, CellValue::Null),
-        FilterOp::OneOf(values) => values.iter().any(|item| value == item.as_cell_value()),
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ParentMatchPolicy {
     #[default]
@@ -512,7 +398,7 @@ pub enum ParentMatchPolicy {
     IncludeSubtree,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuerySpec {
     pub sort: SortSpec,
     pub filter: Option<(FilterId, FilterExpr)>,
@@ -541,14 +427,59 @@ pub struct ExecutionPlan {
 }
 
 impl ExecutionPlan {
+    /// Negotiates built-in operations from capabilities alone. A supplied topology
+    /// flag denotes a complete topology. Use [`Self::negotiate_for_source`] for a read lease.
     pub fn negotiate(
         caps: SourceCapabilities,
         count: Count,
         has_topology: bool,
         query: &QuerySpec,
     ) -> Result<Self, PlanError> {
+        Self::validate_hooks(query, None)?;
+        Self::negotiate_stages(caps, count, has_topology.then_some(true), query)
+    }
+
+    /// Validates host operations and topology coverage before materializing any rows.
+    pub fn negotiate_for_source(
+        source: &dyn DataSource,
+        count: Count,
+        query: &QuerySpec,
+    ) -> Result<Self, PlanError> {
+        Self::validate_hooks(query, Some(source))?;
+        Self::negotiate_stages(
+            source.capabilities(),
+            count,
+            source.topology().map(TreeTopologySource::is_complete),
+            query,
+        )
+    }
+
+    fn validate_hooks(query: &QuerySpec, source: Option<&dyn DataSource>) -> Result<(), PlanError> {
+        for key in &query.sort.keys {
+            if key.compare_id != 0
+                && !source
+                    .is_some_and(|src| src.supports_custom_comparator(key.compare_id, key.field))
+            {
+                return Err(PlanError::UnsupportedComparator(key.compare_id));
+            }
+        }
+        if let Some((_, filter)) = &query.filter {
+            validate_custom_filters(filter, source)?;
+        }
+        Ok(())
+    }
+
+    fn negotiate_stages(
+        caps: SourceCapabilities,
+        count: Count,
+        topology_complete: Option<bool>,
+        query: &QuerySpec,
+    ) -> Result<Self, PlanError> {
         use StageExecutor::{Bypass, Local, Remote};
 
+        if !query.group_by.is_empty() {
+            return Err(PlanError::UnsupportedGrouping);
+        }
         let complete_exact = caps.coverage == DataCoverage::Complete && count.exact().is_some();
         let sort = negotiate_stage(
             !query.sort.is_empty(),
@@ -562,13 +493,6 @@ impl ExecutionPlan {
             caps.remote_filter,
             PlanError::UnsupportedGlobalFilter,
         )?;
-        let grouping = if query.group_by.is_empty() {
-            Bypass
-        } else if caps.remote_grouping {
-            Remote
-        } else {
-            return Err(PlanError::UnsupportedGrouping);
-        };
         let seek = if query.seek_ordinal.is_none() {
             Bypass
         } else if caps.cursor_only || !caps.ordinal_seek || count.exact().is_none() {
@@ -578,18 +502,16 @@ impl ExecutionPlan {
         } else {
             Remote
         };
-        let tree = if !has_topology {
-            Bypass
-        } else if complete_exact {
-            Local
-        } else {
-            return Err(PlanError::UnsupportedTreeClosure);
+        let tree = match topology_complete {
+            None => Bypass,
+            Some(true) if complete_exact => Local,
+            Some(_) => return Err(PlanError::UnsupportedTreeClosure),
         };
         Ok(Self {
             filter,
             sort,
             tree,
-            grouping,
+            grouping: Bypass,
             seek,
             export_complete: complete_exact,
         })
@@ -618,7 +540,7 @@ pub struct PageKey {
     pub source: SourceId,
     pub query_epoch: u64,
     pub snapshot_rev: u64,
-    pub route: RouteId,
+    pub route: PageRoute,
     pub projection_hash: u64,
     pub start: u64,
     pub limit: u32,
@@ -629,7 +551,7 @@ pub struct PageKey {
 #[derive(Debug)]
 pub struct PageRequestTracker {
     max_in_flight: usize,
-    in_flight: BTreeMap<(RouteId, u64), PageKey>,
+    in_flight: BTreeMap<(PageRoute, u64), PageKey>,
 }
 
 impl PageRequestTracker {
@@ -715,7 +637,191 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    use crate::id::RecordVersion;
+    use super::filter::matches_value;
+    use crate::id::{OccurrenceId, RecordVersion, RowId};
+    use crate::source::{CanonicalFloatBits, GroupValue};
+
+    #[test]
+    fn numeric_edges_compare_in_exact_equivalence_classes() {
+        use CellValue::{Float, Int, UInt};
+
+        const TWO_53: i64 = 1 << 53;
+        const TWO_63: u64 = 1 << 63;
+        const TWO_64: f64 = 18_446_744_073_709_551_616.0;
+        let smallest = f64::from_bits(1);
+        let classes: &[&[CellValue<'_>]] = &[
+            &[Float(f64::NEG_INFINITY)],
+            &[Float(-f64::MAX)],
+            &[Float(-TWO_64)],
+            &[Float(-(TWO_63 as f64) - 2048.0)],
+            &[Int(i64::MIN), Float(-(TWO_63 as f64))],
+            &[Int(i64::MIN + 1)],
+            &[Int(-TWO_53 - 1)],
+            &[Int(-TWO_53), Float(-TWO_53 as f64)],
+            &[Int(-TWO_53 + 1), Float((-TWO_53 + 1) as f64)],
+            &[Float(-1.25)],
+            &[Int(-1), Float(-1.0)],
+            &[Float(-smallest)],
+            &[Int(0), UInt(0), Float(-0.0), Float(0.0)],
+            &[Float(smallest)],
+            &[Float(0.75)],
+            &[Int(1), UInt(1), Float(1.0)],
+            &[
+                Int(TWO_53 - 1),
+                UInt(TWO_53 as u64 - 1),
+                Float((TWO_53 - 1) as f64),
+            ],
+            &[Int(TWO_53), UInt(TWO_53 as u64), Float(TWO_53 as f64)],
+            &[Int(TWO_53 + 1), UInt(TWO_53 as u64 + 1)],
+            &[Int(i64::MAX), UInt(i64::MAX as u64)],
+            &[UInt(TWO_63), Float(TWO_63 as f64)],
+            &[UInt(TWO_63 + 1)],
+            &[
+                UInt(u64::MAX - 2047),
+                Float(f64::from_bits(TWO_64.to_bits() - 1)),
+            ],
+            &[UInt(u64::MAX)],
+            &[Float(TWO_64)],
+            &[Float(f64::MAX)],
+            &[Float(f64::INFINITY)],
+            &[
+                Float(f64::NAN),
+                Float(f64::from_bits(0x7ff0_0000_0000_0001)),
+                Float(-f64::NAN),
+            ],
+        ];
+        for (i, left_class) in classes.iter().enumerate() {
+            for &left in *left_class {
+                for (j, right_class) in classes.iter().enumerate() {
+                    for &right in *right_class {
+                        let expected = i.cmp(&j);
+                        let (a, b) = (
+                            NumericBound::from_cell(left).unwrap(),
+                            NumericBound::from_cell(right).unwrap(),
+                        );
+                        assert_eq!(cmp_numeric(a, b), expected, "{left:?} vs {right:?}");
+                        assert_eq!(compare_values(left, right, TextCollation::Binary), expected);
+                        let (a, b) = (GroupValue::from_cell(left), GroupValue::from_cell(right));
+                        assert_eq!(a.cmp(&b), expected);
+                        assert_eq!(a == b, expected.is_eq());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            GroupValue::from_cell(Float(-(TWO_63 as f64))),
+            GroupValue::Int(i64::MIN)
+        );
+        assert_eq!(
+            GroupValue::from_cell(Float(TWO_63 as f64)),
+            GroupValue::UInt(TWO_63)
+        );
+        assert_eq!(
+            GroupValue::from_cell(Float(TWO_64)),
+            GroupValue::Float(TWO_64.to_bits())
+        );
+        assert_eq!(GroupValue::from_cell(Float(f64::NAN)), GroupValue::NaN);
+        assert_ne!(GroupValue::NaN, GroupValue::Null);
+    }
+
+    #[test]
+    fn typed_filter_keys_normalize_float_bits_and_preserve_types() {
+        fn assert_reflexive<T: Eq + core::fmt::Debug>(value: &T) {
+            assert_eq!(value, value);
+        }
+
+        let nan = CellValue::Float(f64::from_bits(0xfff8_0000_0000_002a));
+        let key = TypedValueKey::from_cell(nan);
+        assert_eq!(key, TypedValueKey::Float(CanonicalFloatBits::new(f64::NAN)));
+        assert_eq!(CanonicalFloatBits::new(-0.0).to_bits(), 0);
+        assert_eq!(
+            CanonicalFloatBits::new(-f64::NAN).to_bits(),
+            0x7ff8_0000_0000_0000
+        );
+        assert!(matches_value(nan, &FilterOp::Equals(key.clone())));
+        assert!(!matches_value(nan, &FilterOp::NotEquals(key.clone())));
+        assert!(matches_value(
+            CellValue::Float(-0.0),
+            &FilterOp::Equals(TypedValueKey::from_cell(CellValue::Float(0.0)))
+        ));
+        let one_of = FilterOp::OneOf(vec![key, TypedValueKey::UInt(0)]);
+        assert!(matches_value(nan, &one_of));
+        assert!(matches_value(CellValue::UInt(0), &one_of));
+        assert!(!matches_value(CellValue::Int(0), &one_of));
+        assert!(!matches_value(CellValue::Float(0.0), &one_of));
+        let expr = predicate(8, one_of);
+        assert_reflexive(&expr);
+        assert_eq!(expr, expr.clone());
+    }
+
+    #[test]
+    fn number_range_preserves_unsigned_endpoints_and_excludes_nan() {
+        let exact = (1_u64 << 53) + 1;
+        let exact_bound = Some(NumericBound::UInt(exact));
+        let point = FilterOp::NumberRange {
+            min: exact_bound,
+            max: exact_bound,
+        };
+        assert!(matches_value(CellValue::UInt(exact), &point));
+        assert!(matches_value(CellValue::Int(exact as i64), &point));
+        assert!(!matches_value(CellValue::UInt(exact - 1), &point));
+        assert!(!matches_value(CellValue::Float((exact - 1) as f64), &point));
+        assert!(!matches_value(CellValue::Float((exact + 1) as f64), &point));
+
+        let range = FilterOp::NumberRange {
+            min: exact_bound,
+            max: Some(NumericBound::UInt(u64::MAX)),
+        };
+        assert!(matches_value(CellValue::UInt(u64::MAX), &range));
+        assert!(!matches_value(
+            CellValue::Float(18_446_744_073_709_551_616.0),
+            &range
+        ));
+        let nan = Some(NumericBound::Float(f64::NAN.into()));
+        for (min, max) in [(nan, None), (None, nan), (nan, nan)] {
+            let range = FilterOp::NumberRange { min, max };
+            for value in [CellValue::Int(1), CellValue::UInt(1), CellValue::Float(1.0)] {
+                assert!(!matches_value(value, &range));
+            }
+        }
+        let unbounded = FilterOp::NumberRange {
+            min: None,
+            max: None,
+        };
+        assert!(!matches_value(CellValue::Float(f64::NAN), &unbounded));
+        assert!(matches_value(CellValue::Float(f64::INFINITY), &unbounded));
+    }
+
+    #[test]
+    fn unicode_lowercase_matching_handles_expansion_and_overlapping_prefixes() {
+        for (text, needle, contained, equal) in [
+            ("Éclair", "ÉcL", true, false),
+            ("Éclair", "éCLAIR", true, true),
+            ("XİY", "i\u{307}y", true, false),
+            ("İ", "i\u{307}", true, true),
+            ("İ", "i", true, false),
+            ("abc", "", true, false),
+            ("", "", true, true),
+            ("", "é", false, false),
+        ] {
+            let value = CellValue::Text(text);
+            assert_eq!(
+                matches_value(value, &FilterOp::ContainsUnicodeLowercase(needle.into())),
+                contained
+            );
+            assert_eq!(
+                matches_value(value, &FilterOp::EqualsUnicodeLowercase(needle.into())),
+                equal
+            );
+        }
+        let mut text = "a".repeat(50_000);
+        let mut needle = "A".repeat(25_000);
+        needle.push('B');
+        let op = FilterOp::ContainsUnicodeLowercase(needle.into_boxed_str());
+        assert!(!matches_value(CellValue::Text(&text), &op));
+        text.push('b');
+        assert!(matches_value(CellValue::Text(&text), &op));
+    }
 
     #[test]
     fn read_cell_order_is_total_for_all_policies() {
@@ -747,7 +853,11 @@ mod tests {
         for direction in [SortDirection::Ascending, SortDirection::Descending] {
             for nulls in [NullOrder::First, NullOrder::Last] {
                 for missing in [MissingOrder::First, MissingOrder::Last] {
-                    for collation in [TextCollation::Binary, TextCollation::AsciiCaseInsensitive] {
+                    for collation in [
+                        TextCollation::Binary,
+                        TextCollation::AsciiCaseInsensitive,
+                        TextCollation::UnicodeLowercaseInsensitive,
+                    ] {
                         let spec = SortKeySpec {
                             direction,
                             nulls,
@@ -756,11 +866,11 @@ mod tests {
                             ..SortKeySpec::default()
                         };
                         let compare = |left, right| compare_read_cells(left, right, &spec);
-                        for (left_index, &left) in cells.iter().enumerate() {
-                            for (right_index, &right) in cells.iter().enumerate() {
+                        for &left in &cells {
+                            assert_eq!(compare(left, left), Ordering::Equal);
+                            for &right in &cells {
                                 let order = compare(left, right);
                                 assert_eq!(order, compare(right, left).reverse());
-                                assert_eq!(order.is_eq(), left_index == right_index);
                                 for &last in &cells {
                                     let next = compare(right, last);
                                     if !order.is_gt() && !next.is_gt() {
@@ -786,9 +896,9 @@ mod tests {
         let expected = [
             Read::Value(CellValue::Null),
             Read::Value(CellValue::Float(f64::NAN)),
-            Read::Value(CellValue::Float(0.0)),
+            Read::Value(CellValue::Float(f64::INFINITY)),
             Read::Value(CellValue::Float(-0.0)),
-            Read::Value(CellValue::Float(-f64::NAN)),
+            Read::Value(CellValue::Float(f64::NEG_INFINITY)),
             Read::Missing,
             Read::Failed(1),
             Read::Failed(2),
@@ -808,7 +918,7 @@ mod tests {
         assert!(compare_read_cells(lower, other, &spec).is_gt());
         spec.collation = TextCollation::AsciiCaseInsensitive;
         assert!(compare_read_cells(lower, other, &spec).is_lt());
-        assert!(compare_read_cells(upper, lower, &spec).is_lt());
+        assert!(compare_read_cells(upper, lower, &spec).is_eq());
     }
 
     struct FilterSource;
@@ -880,7 +990,7 @@ mod tests {
             [True, Unknown, Unknown, Unknown],
             [True, Unknown, Unknown, Unknown],
         ];
-        let test = |field| predicate(field, FilterOp::Equals(OwnedValue::Bool(true)));
+        let test = |field| predicate(field, FilterOp::Equals(TypedValueKey::Bool(true)));
         let evaluate = |expr| eval_filter(&FilterSource, RowId(0), &expr);
         for (left, negated) in [False, True, Unknown, Unknown].into_iter().enumerate() {
             assert_eq!(
@@ -905,13 +1015,13 @@ mod tests {
         use TriMatch::{False, True, Unknown};
 
         let range = FilterOp::NumberRange {
-            min: Some(-1.5),
-            max: Some(42.0),
+            min: Some(NumericBound::Float((-1.5).into())),
+            max: Some(NumericBound::Float((42.0).into())),
         };
         let cases = [
             (2, FilterOp::NotNull, Unknown),
             (3, FilterOp::IsNull, Unknown),
-            (3, FilterOp::NotEquals(OwnedValue::Null), Unknown),
+            (3, FilterOp::NotEquals(TypedValueKey::Null), Unknown),
             (5, FilterOp::IsNull, True),
             (5, FilterOp::NotNull, False),
             (4, FilterOp::Contains("alpha".into()), True),
@@ -930,10 +1040,14 @@ mod tests {
             (8, range, False),
             (
                 6,
-                FilterOp::OneOf(vec![OwnedValue::Int(42), OwnedValue::Null]),
+                FilterOp::OneOf(vec![TypedValueKey::Int(42), TypedValueKey::Null]),
                 True,
             ),
-            (6, FilterOp::OneOf(vec![OwnedValue::Float(42.0)]), False),
+            (
+                6,
+                FilterOp::OneOf(vec![TypedValueKey::Float(42.0.into())]),
+                False,
+            ),
         ];
         for (field, op, expected) in cases {
             assert_eq!(
@@ -970,7 +1084,6 @@ mod tests {
         let query = QuerySpec {
             sort: SortSpec::single(SortKeySpec::default()),
             filter: Some((FilterId(1), predicate(0, FilterOp::NotNull))),
-            group_by: vec![FieldId(0)],
             seek_ordinal: Some(5),
             ..QuerySpec::default()
         };
@@ -980,7 +1093,7 @@ mod tests {
                 filter: Local,
                 sort: Local,
                 tree: Local,
-                grouping: StageExecutor::Remote,
+                grouping: Bypass,
                 seek: Local,
                 export_complete: true,
             }
@@ -1071,7 +1184,6 @@ mod tests {
         let query = QuerySpec {
             sort: SortSpec::single(SortKeySpec::default()),
             filter: Some((FilterId(1), predicate(0, FilterOp::NotNull))),
-            group_by: vec![FieldId(0)],
             seek_ordinal: Some(5),
             ..QuerySpec::default()
         };
@@ -1099,7 +1211,7 @@ mod tests {
                 filter: Remote,
                 sort: Remote,
                 tree: StageExecutor::Bypass,
-                grouping: Remote,
+                grouping: StageExecutor::Bypass,
                 seek: Remote,
                 export_complete: false,
             }
@@ -1108,7 +1220,7 @@ mod tests {
 
     #[test]
     fn deep_filter_expr_evaluates_clones_compares_and_drops_iteratively_without_stack_overflow() {
-        let mut expr = predicate(6, FilterOp::Equals(OwnedValue::Int(42)));
+        let mut expr = predicate(6, FilterOp::Equals(TypedValueKey::Int(42)));
         for _ in 0..20_000 {
             expr = FilterExpr::Not(Box::new(expr));
         }
@@ -1127,42 +1239,42 @@ mod tests {
             CellValue::Int(two_53 + 1),
             &FilterOp::NumberRange {
                 min: None,
-                max: Some(two_53 as f64),
+                max: Some(NumericBound::Float((two_53 as f64).into())),
             }
         ));
         assert!(matches_value(
             CellValue::Int(two_53),
             &FilterOp::NumberRange {
                 min: None,
-                max: Some(two_53 as f64),
+                max: Some(NumericBound::Float((two_53 as f64).into())),
             }
         ));
         assert!(!matches_value(
             CellValue::Int(i64::MAX),
             &FilterOp::NumberRange {
-                min: Some(9_223_372_036_854_775_808.0), // 2^63
+                min: Some(NumericBound::Float((9_223_372_036_854_775_808.0).into())), // 2^63
                 max: None,
             }
         ));
         assert!(matches_value(
             CellValue::Int(i64::MIN),
             &FilterOp::NumberRange {
-                min: Some(-9_223_372_036_854_775_808.0), // -2^63
-                max: Some(-9_223_372_036_854_775_808.0),
+                min: Some(NumericBound::Float((-9_223_372_036_854_775_808.0).into())), // -2^63
+                max: Some(NumericBound::Float((-9_223_372_036_854_775_808.0).into())),
             }
         ));
         assert!(!matches_value(
             CellValue::Int(1),
             &FilterOp::NumberRange {
-                min: Some(1.5),
+                min: Some(NumericBound::Float((1.5).into())),
                 max: None,
             }
         ));
         assert!(matches_value(
             CellValue::Int(-1),
             &FilterOp::NumberRange {
-                min: Some(-1.5),
-                max: Some(-0.5),
+                min: Some(NumericBound::Float((-1.5).into())),
+                max: Some(NumericBound::Float((-0.5).into())),
             }
         ));
     }
@@ -1171,7 +1283,7 @@ mod tests {
         source: SourceId(1),
         query_epoch: 2,
         snapshot_rev: 3,
-        route: RouteId(4),
+        route: PageRoute::TreeRoots,
         projection_hash: 5,
         start: 6,
         limit: 7,
@@ -1182,7 +1294,7 @@ mod tests {
     fn page_retries_replace_in_place_and_replies_are_consumed_once() {
         let mut tracker = PageRequestTracker::new(1);
         let other = PageKey {
-            route: RouteId(9),
+            route: PageRoute::TreeChildren(OccurrenceId(0)),
             request_id: RequestId(9),
             ..PAGE
         };
@@ -1224,6 +1336,24 @@ mod tests {
         assert!(tracker.accept(retry, PAGE.source, PAGE.query_epoch, PAGE.snapshot_rev));
         assert!(!tracker.accept(retry, PAGE.source, PAGE.query_epoch, PAGE.snapshot_rev));
         tracker.register(other).unwrap();
+    }
+
+    #[test]
+    fn page_routes_keep_flat_roots_and_occurrence_zero_independent() {
+        let mut tracker = PageRequestTracker::new(3);
+        let keys = [
+            PageRoute::Flat,
+            PageRoute::TreeRoots,
+            PageRoute::TreeChildren(OccurrenceId(0)),
+        ]
+        .map(|route| PageKey { route, ..PAGE });
+        for key in keys {
+            tracker.register(key).unwrap();
+        }
+        assert_eq!(tracker.len(), 3);
+        for key in keys {
+            assert!(tracker.accept(key, PAGE.source, PAGE.query_epoch, PAGE.snapshot_rev));
+        }
     }
 
     #[test]

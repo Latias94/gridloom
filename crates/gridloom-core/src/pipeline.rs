@@ -1,19 +1,18 @@
 //! Client-side sort/filter/tree view materialization and immutable `PreparedView`.
 
+use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::error::{GridError, OverflowError, PlanError};
-use crate::id::{DisplayKey, FrameToken, OccurrenceId, RouteId, RowId, Slot, SourceId, ViewRank};
+use crate::id::{DisplayKey, FrameToken, OccurrenceId, PageRoute, RowId, Slot, SourceId, ViewRank};
 use crate::plan::{
-    ExecutionPlan, QuerySpec, SortKeySpec, SortSpec, StageExecutor, TriMatch, compare_read_cells,
-    eval_filter,
+    CompiledFilter, ExecutionPlan, QuerySpec, SortKeySpec, SortSpec, StageExecutor, TriMatch,
+    compare_read_cells,
 };
 use crate::source::{CellValue, DataSource, Read, TreeTopologySource};
 use crate::tree::{Keep, TreeExpansionState, TreeIndex, VisibleTreeNode, flatten_tree};
-
-const FLAT_ROUTE: RouteId = RouteId(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ViewEpochs {
@@ -83,6 +82,10 @@ impl PreparedView {
         self.token
     }
 
+    pub(crate) fn set_view_epoch(&mut self, view_epoch: u64) {
+        self.token.view_epoch = view_epoch;
+    }
+
     pub const fn plan(&self) -> ExecutionPlan {
         self.plan
     }
@@ -100,27 +103,13 @@ impl PreparedView {
         matches!(self.rows, PreparedRows::IdentityFlat { .. })
     }
 
-    /// Validates that `source` matches this prepared view's dataset identity, data revision,
-    /// and (when hierarchical) topology revision.
+    /// Validates the lease's dataset identity and its data, topology, and semantic revisions.
     pub fn validate_lease(&self, source: &dyn DataSource) -> Result<(), PlanError> {
-        let actual = source.source_id();
-        if actual != self.token.source {
-            return Err(PlanError::SourceMismatch {
-                expected: self.token.source,
-                actual,
-            });
-        }
-        let topo_rev = source
-            .topology()
-            .map_or(0, TreeTopologySource::topology_revision);
-        if source.revision() != self.token.data_rev || topo_rev != self.token.topology_rev {
-            return Err(PlanError::StaleFrameToken);
-        }
-        Ok(())
+        validate_frame_lease(self.token, source)
     }
 
     /// Reads identity-flat rows only through a lease matching this frame's source
-    /// and data revision. Without a lease or a readable row, the rank is a gap.
+    /// and revisions. Without a lease or a readable row, the rank is a gap.
     pub fn row_info(
         &self,
         rank: ViewRank,
@@ -133,9 +122,7 @@ impl PreparedView {
             PreparedRows::IdentityFlat {
                 source: expected, ..
             } => {
-                if source.is_some_and(|source| {
-                    source.source_id() != *expected || source.revision() != self.token.data_rev
-                }) {
+                if source.is_some_and(|source| self.validate_lease(source).is_err()) {
                     return None;
                 }
                 let row = source.and_then(|source| source.row_at(rank.0).value());
@@ -143,7 +130,7 @@ impl PreparedView {
                     || DisplayKey::Gap {
                         source: *expected,
                         query_epoch: self.token.view_epoch,
-                        route: FLAT_ROUTE,
+                        route: PageRoute::Flat,
                         ordinal: rank.0,
                     },
                     |row| DisplayKey::Data(OccurrenceId::from_flat_row(row)),
@@ -198,7 +185,7 @@ impl PreparedView {
                 DisplayKey::Gap {
                     source: key_source,
                     query_epoch,
-                    route: FLAT_ROUTE,
+                    route: PageRoute::Flat,
                     ordinal,
                 },
             ) if key_source == *source
@@ -238,55 +225,40 @@ impl PreparedView {
     }
 }
 
+pub(crate) fn validate_frame_lease(
+    token: FrameToken,
+    source: &dyn DataSource,
+) -> Result<(), PlanError> {
+    let actual = source.source_id();
+    if actual != token.source {
+        return Err(PlanError::SourceMismatch {
+            expected: token.source,
+            actual,
+        });
+    }
+    let topo_rev = source
+        .topology()
+        .map_or(0, TreeTopologySource::topology_revision);
+    if source.revision() != token.data_rev
+        || topo_rev != token.topology_rev
+        || source.semantic_revision() != token.semantic_rev
+    {
+        return Err(PlanError::StaleFrameToken);
+    }
+    Ok(())
+}
+
 /// Materializes local row ordering and visibility without retaining source borrows.
-/// Remote stages are served by the host's lease; grouping and seek are negotiated
-/// but do not insert or move rows in this view.
+/// Remote stages are served by the host's lease.
 pub fn prepare_view(
     source: &dyn DataSource,
     query: &QuerySpec,
     tree_expansion: Option<&TreeExpansionState>,
     epochs: ViewEpochs,
 ) -> Result<PreparedView, GridError> {
-    let topology = source.topology();
-    let count = source.count();
-    let plan = ExecutionPlan::negotiate(source.capabilities(), count, topology.is_some(), query)?;
-    let token = FrameToken {
-        instance_id: epochs.instance_id,
-        source: source.source_id(),
-        data_rev: source.revision(),
-        topology_rev: topology.map_or(0, TreeTopologySource::topology_revision),
-        view_epoch: epochs.view_epoch,
-        layout_epoch: epochs.layout_epoch,
-        frame_id: epochs.frame_id,
-    };
-
-    let rows = if let Some(topology) = topology
-        && plan.tree == StageExecutor::Local
-    {
-        if let Some(exp) = tree_expansion
-            && exp.has_pending_toggles()
-        {
-            let mut resolved = exp.clone();
-            prepare_tree(source, topology, query, Some(&mut resolved))?
-        } else {
-            prepare_tree_ref(source, topology, query, tree_expansion)?
-        }
-    } else {
-        prepare_flat(source, count.known_floor(), query, plan, token.source)?
-    };
-
-    let (row_count, is_tree) = match &rows {
-        PreparedRows::IdentityFlat { count, .. } => (*count, false),
-        PreparedRows::MappedFlat { order, .. } => (order.len() as u64, false),
-        PreparedRows::Tree { nodes, .. } => (nodes.len() as u64, true),
-    };
-    Ok(PreparedView {
-        token,
-        plan,
-        row_count,
-        is_tree,
-        rows,
-    })
+    let default_expansion = TreeExpansionState::default();
+    let expansion = tree_expansion.unwrap_or(&default_expansion);
+    prepare_view_impl(source, query, Expansion::Shared(expansion), epochs)
 }
 
 /// Internal variant used by `GridEngine::prepare` that resolves any queued tree toggles
@@ -294,17 +266,32 @@ pub fn prepare_view(
 pub(crate) fn prepare_view_mut(
     source: &dyn DataSource,
     query: &QuerySpec,
-    tree_expansion: Option<&mut TreeExpansionState>,
+    tree_expansion: &mut TreeExpansionState,
+    epochs: ViewEpochs,
+) -> Result<PreparedView, GridError> {
+    prepare_view_impl(source, query, Expansion::Mutable(tree_expansion), epochs)
+}
+
+enum Expansion<'a> {
+    Shared(&'a TreeExpansionState),
+    Mutable(&'a mut TreeExpansionState),
+}
+
+fn prepare_view_impl(
+    source: &dyn DataSource,
+    query: &QuerySpec,
+    expansion: Expansion<'_>,
     epochs: ViewEpochs,
 ) -> Result<PreparedView, GridError> {
     let topology = source.topology();
     let count = source.count();
-    let plan = ExecutionPlan::negotiate(source.capabilities(), count, topology.is_some(), query)?;
+    let plan = ExecutionPlan::negotiate_for_source(source, count, query)?;
     let token = FrameToken {
         instance_id: epochs.instance_id,
         source: source.source_id(),
         data_rev: source.revision(),
         topology_rev: topology.map_or(0, TreeTopologySource::topology_revision),
+        semantic_rev: source.semantic_revision(),
         view_epoch: epochs.view_epoch,
         layout_epoch: epochs.layout_epoch,
         frame_id: epochs.frame_id,
@@ -313,7 +300,7 @@ pub(crate) fn prepare_view_mut(
     let rows = if let Some(topology) = topology
         && plan.tree == StageExecutor::Local
     {
-        prepare_tree(source, topology, query, tree_expansion)?
+        prepare_tree(source, topology, query, expansion)?
     } else {
         prepare_flat(source, count.known_floor(), query, plan, token.source)?
     };
@@ -348,36 +335,23 @@ fn prepare_flat(
         });
     }
 
-    let filter = query.filter.as_ref().filter(|_| local_filter);
+    let mut filter = query
+        .filter
+        .as_ref()
+        .filter(|_| local_filter)
+        .map(|(_, expr)| CompiledFilter::new(expr));
     let count = u32::try_from(count).map_err(|_| OverflowError::RowCountLimit)?;
     let row_ids = (0..u64::from(count))
         .filter_map(|ordinal| source.row_at(ordinal).value())
         .filter(|&row| {
-            filter.is_none_or(|(_, expr)| eval_filter(source, row, expr) == TriMatch::True)
+            filter
+                .as_mut()
+                .is_none_or(|filter| filter.evaluate(source, row) == TriMatch::True)
         })
         .collect::<Vec<_>>();
     let mut order = (0..row_ids.len() as u32).collect::<Vec<_>>();
-    if local_sort && let Some((primary_key, rest_keys)) = query.sort.keys.split_first() {
-        let primary_values = row_ids
-            .iter()
-            .map(|&row| source.cell(row, primary_key.field))
-            .collect::<Vec<Read<CellValue<'_>>>>();
-        order.sort_unstable_by(|&left, &right| {
-            compare_read_cells(
-                primary_values[left as usize],
-                primary_values[right as usize],
-                primary_key,
-            )
-            .then_with(|| {
-                compare_rows_keys(
-                    source,
-                    row_ids[left as usize],
-                    row_ids[right as usize],
-                    rest_keys,
-                )
-            })
-            .then_with(|| left.cmp(&right))
-        });
+    if local_sort && let Some(sort) = RowSort::new(source, &query.sort, row_ids.iter().copied()) {
+        sort.sort_slots(&mut order, |slot| row_ids[slot as usize]);
     }
     let mut row_to_rank = Vec::with_capacity(order.len());
     for (rank, &slot) in order.iter().enumerate() {
@@ -391,26 +365,40 @@ fn prepare_flat(
     })
 }
 
-fn prepare_tree_ref(
+fn prepare_tree(
     source: &dyn DataSource,
     topology: &dyn TreeTopologySource,
     query: &QuerySpec,
-    tree_expansion: Option<&TreeExpansionState>,
+    expansion: Expansion<'_>,
 ) -> Result<PreparedRows, GridError> {
     u32::try_from(topology.occurrence_count().known_floor())
         .map_err(|_| OverflowError::RowCountLimit)?;
     let index = TreeIndex::from_topology(topology)?;
     let matched = query.filter.as_ref().map(|(_, expr)| {
+        let mut filter = CompiledFilter::new(expr);
         (0..index.len() as u32)
-            .map(|slot| eval_filter(source, index.row_unchecked(Slot(slot)), expr))
+            .map(|slot| filter.evaluate(source, index.row_unchecked(Slot(slot))))
             .collect::<Vec<_>>()
     });
     let sibling_order =
         (!query.sort.is_empty()).then(|| tree_sibling_order(&index, source, &query.sort));
-    let default_expansion = TreeExpansionState::default();
-    let expansion = tree_expansion
-        .unwrap_or(&default_expansion)
-        .for_filter(query.filter.as_ref().map(|(id, _)| *id));
+    let filter_id = query.filter.as_ref().map(|(id, _)| *id);
+    let resolve_toggles = |exp: &mut TreeExpansionState| {
+        exp.sync_filter(filter_id);
+        exp.resolve_pending_toggles(&index, matched.as_deref(), query.parent_match_policy);
+    };
+    let expansion = match expansion {
+        Expansion::Shared(exp) if exp.has_pending_toggles() => {
+            let mut owned = exp.clone();
+            resolve_toggles(&mut owned);
+            Cow::Owned(owned)
+        }
+        Expansion::Shared(exp) => exp.for_filter(filter_id),
+        Expansion::Mutable(exp) => {
+            resolve_toggles(exp);
+            Cow::Borrowed(&*exp)
+        }
+    };
     let nodes = flatten_tree(
         &index,
         &expansion,
@@ -426,106 +414,102 @@ fn prepare_tree_ref(
     Ok(PreparedRows::Tree { nodes, occ_to_rank })
 }
 
-fn prepare_tree(
-    source: &dyn DataSource,
-    topology: &dyn TreeTopologySource,
-    query: &QuerySpec,
-    tree_expansion: Option<&mut TreeExpansionState>,
-) -> Result<PreparedRows, GridError> {
-    u32::try_from(topology.occurrence_count().known_floor())
-        .map_err(|_| OverflowError::RowCountLimit)?;
-    let index = TreeIndex::from_topology(topology)?;
-    let matched = query.filter.as_ref().map(|(_, expr)| {
-        (0..index.len() as u32)
-            .map(|slot| eval_filter(source, index.row_unchecked(Slot(slot)), expr))
-            .collect::<Vec<_>>()
-    });
-    let sibling_order =
-        (!query.sort.is_empty()).then(|| tree_sibling_order(&index, source, &query.sort));
-    let filter_id = query.filter.as_ref().map(|(id, _)| *id);
-    let nodes = if let Some(exp) = tree_expansion {
-        exp.sync_filter(filter_id);
-        exp.resolve_pending_toggles(&index, matched.as_deref(), query.parent_match_policy);
-        flatten_tree(
-            &index,
-            exp,
-            matched.as_deref(),
-            query.parent_match_policy,
-            sibling_order.as_deref(),
-        )
-    } else {
-        let default_expansion = TreeExpansionState::default();
-        flatten_tree(
-            &index,
-            &default_expansion,
-            matched.as_deref(),
-            query.parent_match_policy,
-            sibling_order.as_deref(),
-        )
-    };
-    let mut occ_to_rank = Vec::with_capacity(nodes.len());
-    for (rank, node) in nodes.iter().enumerate() {
-        occ_to_rank.push((node.occurrence, ViewRank(rank as u64)));
-    }
-    occ_to_rank.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(PreparedRows::Tree { nodes, occ_to_rank })
-}
-
 fn lookup_sorted_rank<K: Ord + Copy>(entries: &[(K, ViewRank)], target: K) -> Option<ViewRank> {
     let idx = entries.partition_point(|(k, _)| *k <= target);
     let prev = idx.checked_sub(1)?;
     (entries[prev].0 == target).then_some(entries[prev].1)
 }
 
-fn compare_rows_keys(
-    source: &dyn DataSource,
-    left: RowId,
-    right: RowId,
-    keys: &[SortKeySpec],
-) -> Ordering {
-    for key in keys {
-        let order = compare_read_cells(
-            source.cell(left, key.field),
-            source.cell(right, key.field),
-            key,
-        );
-        if order != Ordering::Equal {
-            return order;
+type RowComparator = fn(&dyn DataSource, RowId, RowId, &SortKeySpec) -> Ordering;
+
+struct RowSort<'a> {
+    source: &'a dyn DataSource,
+    primary: &'a SortKeySpec,
+    primary_values: Option<Vec<Read<CellValue<'a>>>>,
+    secondary: Vec<(RowComparator, &'a SortKeySpec)>,
+}
+
+impl<'a> RowSort<'a> {
+    fn new(
+        source: &'a dyn DataSource,
+        sort: &'a SortSpec,
+        rows: impl Iterator<Item = RowId>,
+    ) -> Option<Self> {
+        let (primary, rest) = sort.keys.split_first()?;
+        let primary_values = (primary.compare_id == 0)
+            .then(|| rows.map(|row| source.cell(row, primary.field)).collect());
+        let secondary = rest
+            .iter()
+            .map(|key| {
+                let compare: RowComparator = if key.compare_id == 0 {
+                    compare_default_rows
+                } else {
+                    compare_host_rows
+                };
+                (compare, key)
+            })
+            .collect();
+        Some(Self {
+            source,
+            primary,
+            primary_values,
+            secondary,
+        })
+    }
+
+    fn sort_slots(&self, slots: &mut [u32], row_at: impl Fn(u32) -> RowId) {
+        let compare_ties = |left: u32, right: u32| {
+            if !self.secondary.is_empty() {
+                let (a, b) = (row_at(left), row_at(right));
+                for (compare, key) in &self.secondary {
+                    let order = compare(self.source, a, b, key);
+                    if !order.is_eq() {
+                        return order;
+                    }
+                }
+            }
+            left.cmp(&right)
+        };
+        if let Some(values) = &self.primary_values {
+            slots.sort_unstable_by(|&left, &right| {
+                compare_read_cells(values[left as usize], values[right as usize], self.primary)
+                    .then_with(|| compare_ties(left, right))
+            });
+        } else {
+            slots.sort_unstable_by(|&left, &right| {
+                compare_host_rows(self.source, row_at(left), row_at(right), self.primary)
+                    .then_with(|| compare_ties(left, right))
+            });
         }
     }
-    Ordering::Equal
+}
+
+fn compare_default_rows(
+    source: &dyn DataSource,
+    a: RowId,
+    b: RowId,
+    key: &SortKeySpec,
+) -> Ordering {
+    compare_read_cells(source.cell(a, key.field), source.cell(b, key.field), key)
+}
+
+fn compare_host_rows(source: &dyn DataSource, a: RowId, b: RowId, key: &SortKeySpec) -> Ordering {
+    source.compare_rows(key.compare_id, key.field, a, b, key)
 }
 
 fn tree_sibling_order(index: &TreeIndex, source: &dyn DataSource, sort: &SortSpec) -> Vec<u32> {
     let mut ranks = vec![0; index.len()];
-    let Some((primary_key, rest_keys)) = sort.keys.split_first() else {
+    let row_at = |slot| index.row_unchecked(Slot(slot));
+    let Some(sort) = RowSort::new(source, sort, (0..index.len() as u32).map(row_at)) else {
         return ranks;
     };
-    let primary_values = (0..index.len() as u32)
-        .map(|slot| source.cell(index.row_unchecked(Slot(slot)), primary_key.field))
-        .collect::<Vec<Read<CellValue<'_>>>>();
     let mut ordered = Vec::new();
     let sibling_lists = core::iter::once(index.roots())
         .chain((0..index.len() as u32).map(|parent| index.children_unchecked(Slot(parent))));
     for siblings in sibling_lists.filter(|siblings| siblings.len() > 1) {
         ordered.clear();
         ordered.extend_from_slice(siblings);
-        ordered.sort_unstable_by(|&left, &right| {
-            compare_read_cells(
-                primary_values[left as usize],
-                primary_values[right as usize],
-                primary_key,
-            )
-            .then_with(|| {
-                compare_rows_keys(
-                    source,
-                    index.row_unchecked(Slot(left)),
-                    index.row_unchecked(Slot(right)),
-                    rest_keys,
-                )
-            })
-            .then_with(|| left.cmp(&right))
-        });
+        sort.sort_slots(&mut ordered, row_at);
         for (rank, &slot) in ordered.iter().enumerate() {
             ranks[slot as usize] = rank as u32;
         }
@@ -539,13 +523,15 @@ mod tests {
     use core::cell::Cell;
 
     use crate::error::PlanError;
-    use crate::id::{FieldId, FilterId, RecordVersion};
-    use crate::plan::{FilterExpr, FilterOp, SortKeySpec};
-    use crate::source::{CellValue, Count, OwnedValue, Read, SourceCapabilities};
+    use crate::id::{CustomFilterId, FieldId, FilterId, RecordVersion};
+    use crate::plan::{FilterExpr, FilterOp, SortKeySpec, TextCollation};
+    use crate::source::{CellValue, Count, Read, SourceCapabilities, TypedValueKey};
     use crate::tree::test_support::{TestTopology, node};
     use crate::units::SortDirection;
 
     const SOURCE: SourceId = SourceId(17);
+    const HOST_COMPARE: u16 = 7;
+    const HOST_FILTER: CustomFilterId = CustomFilterId(3);
     const EPOCHS: ViewEpochs = ViewEpochs {
         instance_id: 0,
         view_epoch: 3,
@@ -570,15 +556,18 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
     struct Fixture<'a> {
         records: &'a [Record],
-        topology: Option<TestTopology<'a>>,
+        topology: Option<&'a dyn TreeTopologySource>,
         caps: SourceCapabilities,
         count: Count,
         revision: u64,
+        semantic_rev: u64,
         row_reads: Cell<u64>,
         cell_reads: Cell<u64>,
+        comparator_checks: Cell<u64>,
+        filter_checks: Cell<u64>,
+        filter_calls: Cell<u64>,
     }
 
     impl<'a> Fixture<'a> {
@@ -589,8 +578,12 @@ mod tests {
                 caps: SourceCapabilities::local_complete(),
                 count: Count::Exact(records.len() as u64),
                 revision: 11,
+                semantic_rev: 0,
                 row_reads: Cell::new(0),
                 cell_reads: Cell::new(0),
+                comparator_checks: Cell::new(0),
+                filter_checks: Cell::new(0),
+                filter_calls: Cell::new(0),
             }
         }
     }
@@ -602,6 +595,14 @@ mod tests {
 
         fn revision(&self) -> u64 {
             self.revision
+        }
+
+        fn order_revision(&self) -> Option<u64> {
+            Some(1)
+        }
+
+        fn semantic_revision(&self) -> u64 {
+            self.semantic_rev
         }
 
         fn capabilities(&self) -> SourceCapabilities {
@@ -621,7 +622,7 @@ mod tests {
         }
 
         fn record_version(&self, _row: RowId) -> Read<RecordVersion> {
-            Read::Missing
+            Read::Value(RecordVersion(1))
         }
 
         fn cell(&self, row: RowId, field: FieldId) -> Read<CellValue<'_>> {
@@ -636,8 +637,49 @@ mod tests {
 
         fn topology(&self) -> Option<&dyn TreeTopologySource> {
             self.topology
-                .as_ref()
-                .map(|topology| topology as &dyn TreeTopologySource)
+        }
+
+        fn supports_custom_comparator(&self, id: u16, field: FieldId) -> bool {
+            self.comparator_checks.set(self.comparator_checks.get() + 1);
+            id == HOST_COMPARE && field.0 <= 1
+        }
+
+        fn compare_rows(
+            &self,
+            id: u16,
+            field: FieldId,
+            a: RowId,
+            b: RowId,
+            spec: &SortKeySpec,
+        ) -> Ordering {
+            assert_eq!((id, field), (HOST_COMPARE, spec.field));
+            let ascending = a.cmp(&b);
+            if (self.semantic_rev == 0) ^ (spec.direction == SortDirection::Descending) {
+                ascending.reverse()
+            } else {
+                ascending
+            }
+        }
+
+        fn supports_custom_filter(&self, id: CustomFilterId, field: Option<FieldId>) -> bool {
+            self.filter_checks.set(self.filter_checks.get() + 1);
+            id == HOST_FILTER && field.is_none_or(|field| field == FieldId(2))
+        }
+
+        fn eval_custom_filter(
+            &self,
+            row: RowId,
+            id: CustomFilterId,
+            field: Option<FieldId>,
+        ) -> TriMatch {
+            assert_eq!(id, HOST_FILTER);
+            assert!(field.is_none_or(|field| field == FieldId(2)));
+            self.filter_calls.set(self.filter_calls.get() + 1);
+            match row.0 {
+                10 | 20 => TriMatch::True,
+                30 => TriMatch::Unknown,
+                _ => TriMatch::False,
+            }
         }
     }
 
@@ -647,7 +689,7 @@ mod tests {
     fn matching_rows() -> FilterExpr {
         FilterExpr::Predicate {
             field: FieldId(2),
-            op: FilterOp::Equals(OwnedValue::Bool(true)),
+            op: FilterOp::Equals(TypedValueKey::Bool(true)),
         }
     }
 
@@ -676,6 +718,7 @@ mod tests {
                     source: SOURCE,
                     data_rev: 11,
                     topology_rev: 0,
+                    semantic_rev: 0,
                     view_epoch: 3,
                     layout_epoch: 4,
                     frame_id: 5
@@ -690,7 +733,7 @@ mod tests {
             let gap = DisplayKey::Gap {
                 source: SOURCE,
                 query_epoch: EPOCHS.view_epoch,
-                route: FLAT_ROUTE,
+                route: PageRoute::Flat,
                 ordinal: last.0,
             };
             assert_eq!(view.display_key_at(last), Some(gap));
@@ -719,9 +762,9 @@ mod tests {
         let mut source = Fixture::local(&records);
         let view = prepare_view(&source, &QuerySpec::default(), None, EPOCHS).unwrap();
         for (source, query_epoch, route) in [
-            (SourceId(0), EPOCHS.view_epoch, FLAT_ROUTE),
-            (SOURCE, EPOCHS.view_epoch + 1, FLAT_ROUTE),
-            (SOURCE, EPOCHS.view_epoch, RouteId(1)),
+            (SourceId(0), EPOCHS.view_epoch, PageRoute::Flat),
+            (SOURCE, EPOCHS.view_epoch + 1, PageRoute::Flat),
+            (SOURCE, EPOCHS.view_epoch, PageRoute::TreeRoots),
         ] {
             assert_eq!(
                 view.locate_display_key(DisplayKey::Gap {
@@ -790,6 +833,220 @@ mod tests {
     }
 
     #[test]
+    fn case_insensitive_primary_ties_use_secondary_key_then_source_slot() {
+        for (collation, upper, lower, needle) in [
+            (TextCollation::AsciiCaseInsensitive, "ABC", "abc", "aB"),
+            (
+                TextCollation::UnicodeLowercaseInsensitive,
+                "ÉCLAIR",
+                "éclair",
+                "ÉcL",
+            ),
+        ] {
+            let records = [
+                (30, upper, 2),
+                (20, lower, 1),
+                (10, upper, 1),
+                (40, lower, 2),
+            ]
+            .map(|(id, text, secondary)| {
+                let mut item = record(id, 0, secondary, MATCH);
+                item.cells[0] = Read::Value(CellValue::Text(text));
+                item
+            });
+            let source = Fixture::local(&records);
+            let query = QuerySpec {
+                sort: SortSpec {
+                    keys: vec![
+                        SortKeySpec {
+                            collation,
+                            direction: SortDirection::Descending,
+                            ..SortKeySpec::default()
+                        },
+                        SortKeySpec {
+                            field: FieldId(1),
+                            ..SortKeySpec::default()
+                        },
+                    ],
+                },
+                filter: Some((
+                    FilterId(1),
+                    FilterExpr::Predicate {
+                        field: FieldId(0),
+                        op: FilterOp::ContainsUnicodeLowercase(needle.into()),
+                    },
+                )),
+                ..QuerySpec::default()
+            };
+            let view = prepare_view(&source, &query, None, EPOCHS).unwrap();
+            assert_eq!(view.row_count(), 4);
+            for (rank, id) in [20, 10, 30, 40].into_iter().enumerate() {
+                assert_eq!(view.row_id_at(ViewRank(rank as u64)), Some(RowId(id)));
+            }
+        }
+    }
+
+    #[test]
+    fn host_keys_drive_flat_primary_secondary_and_tree_sibling_sorts() {
+        let records = [10, 20, 30].map(|id| record(id, 0, id as i64, MATCH));
+        let topology = [
+            node(1, 10, None, 0),
+            node(2, 20, Some(1), 0),
+            node(3, 30, Some(1), 1),
+        ];
+        let topology = TestTopology(&topology);
+        let mut expansion = TreeExpansionState::default();
+        expansion.set_expanded(OccurrenceId(1), true);
+        let host = SortKeySpec {
+            field: FieldId(1),
+            compare_id: HOST_COMPARE,
+            ..SortKeySpec::default()
+        };
+        for (keys, expected_reads) in [(vec![host], 0), (vec![SortKeySpec::default(), host], 3)] {
+            let query = QuerySpec {
+                sort: SortSpec { keys },
+                ..QuerySpec::default()
+            };
+            let mut source = Fixture::local(&records);
+            let view = prepare_view(&source, &query, None, EPOCHS).unwrap();
+            for (rank, id) in [30, 20, 10].into_iter().enumerate() {
+                assert_eq!(view.row_id_at(ViewRank(rank as u64)), Some(RowId(id)));
+            }
+            assert_eq!(source.comparator_checks.replace(0), 1);
+            assert_eq!(source.cell_reads.replace(0), expected_reads);
+            source.topology = Some(&topology);
+            let view = prepare_view(&source, &query, Some(&expansion), EPOCHS).unwrap();
+            let occurrences: Vec<_> = view
+                .tree_nodes()
+                .iter()
+                .map(|node| node.occurrence.0)
+                .collect();
+            assert_eq!(occurrences, [1, 3, 2]);
+            assert_eq!(source.comparator_checks.get(), 1);
+            assert_eq!(source.cell_reads.get(), expected_reads);
+        }
+    }
+
+    #[test]
+    fn negotiation_validates_every_custom_leaf_before_local_or_remote_execution() {
+        let records = [10, 20, 30, 40].map(|id| record(id, 0, 0, MATCH));
+        let mut source = Fixture::local(&records);
+        let custom = FilterExpr::Custom {
+            id: HOST_FILTER,
+            field: Some(FieldId(2)),
+        };
+        let mut query = QuerySpec {
+            sort: SortSpec::single(SortKeySpec {
+                compare_id: HOST_COMPARE,
+                ..SortKeySpec::default()
+            }),
+            filter: Some((
+                FilterId(1),
+                FilterExpr::And(vec![FilterExpr::Not(alloc::boxed::Box::new(
+                    FilterExpr::Not(alloc::boxed::Box::new(custom.clone())),
+                ))]),
+            )),
+            ..QuerySpec::default()
+        };
+        assert_eq!(custom, custom.clone());
+        let view = prepare_view(&source, &query, None, EPOCHS).unwrap();
+        assert_eq!(view.row_count(), 2);
+        assert_eq!(view.row_id_at(ViewRank(0)), Some(RowId(20)));
+        assert_eq!(view.row_id_at(ViewRank(1)), Some(RowId(10)));
+        assert_eq!(source.filter_checks.replace(0), 1);
+        assert_eq!(source.filter_calls.replace(0), 4);
+        source.row_reads.set(0);
+
+        let unknown = CustomFilterId(99);
+        query.filter = Some((
+            FilterId(2),
+            FilterExpr::Or(vec![
+                FilterExpr::And(Vec::new()),
+                FilterExpr::Custom {
+                    id: unknown,
+                    field: None,
+                },
+            ]),
+        ));
+        for caps in [
+            SourceCapabilities::local_complete(),
+            SourceCapabilities::remote_paged(),
+        ] {
+            source.caps = caps;
+            assert_eq!(
+                prepare_view(&source, &query, None, EPOCHS).unwrap_err(),
+                GridError::Plan(PlanError::UnsupportedFilter(unknown))
+            );
+        }
+        query.sort.keys.push(SortKeySpec {
+            compare_id: 99,
+            field: FieldId(1),
+            ..SortKeySpec::default()
+        });
+        assert_eq!(
+            prepare_view(&source, &query, None, EPOCHS).unwrap_err(),
+            GridError::Plan(PlanError::UnsupportedComparator(99))
+        );
+        assert_eq!(source.filter_calls.get(), 0);
+        assert_eq!(source.row_reads.get(), 0);
+        assert_eq!(source.cell_reads.get(), 0);
+    }
+
+    #[test]
+    fn semantic_revision_invalidates_frame_leases_and_reorders_without_data_edits() {
+        use crate::{
+            ColId, ColumnDef, ColumnFlags, EffectQueue, FrameBuffers, GridEngine, PinZone,
+            SUBPX_PER_PX, WidthPolicy,
+        };
+
+        let records = [10, 20].map(|id| record(id, 0, 0, MATCH));
+        let mut source = Fixture::local(&records);
+        let columns = vec![ColumnDef {
+            id: ColId(1),
+            field: FieldId(0),
+            width: WidthPolicy::Fixed(100 * SUBPX_PER_PX),
+            min_subpx: 1,
+            max_subpx: 100 * SUBPX_PER_PX,
+            pin: PinZone::Center,
+            visible: true,
+            pin_priority: 0,
+            flags: ColumnFlags::SORTABLE,
+            format_id: 0,
+            compare_id: HOST_COMPARE,
+            editor_id: None,
+        }];
+        let mut engine = GridEngine::new(columns, 24 * SUBPX_PER_PX).unwrap();
+        engine.toggle_sort(ColId(1), false);
+        assert_eq!(engine.query().sort.keys[0].compare_id, HOST_COMPARE);
+        let mut effects = EffectQueue::new(8);
+        let view = engine.prepare(&source, &mut effects).unwrap();
+        assert_eq!(view.row_id_at(ViewRank(0)), Some(RowId(20)));
+        let token = view.token();
+        let mut buffers = FrameBuffers::with_requirements(engine.frame_requirements().unwrap());
+        let snapshot = engine.project_into(&mut buffers).unwrap();
+        let hit = engine.hit_test(&snapshot, 10, 35);
+        assert_eq!(
+            engine.resolve_hit(&source, hit).unwrap().unwrap().row_id,
+            RowId(20)
+        );
+        source.semantic_rev += 1;
+        assert_eq!(
+            engine.resolve_hit(&source, hit),
+            Err(PlanError::StaleFrameToken)
+        );
+        assert_eq!(
+            engine.hit_hint_for(&source, &snapshot, 10, 35),
+            Err(PlanError::StaleFrameToken)
+        );
+
+        let view = engine.prepare(&source, &mut effects).unwrap();
+        assert_eq!(view.token().semantic_rev, 1);
+        assert_eq!(view.token().data_rev, token.data_rev);
+        assert!(view.token().view_epoch > token.view_epoch);
+        assert_eq!(view.row_id_at(ViewRank(0)), Some(RowId(10)));
+    }
+
+    #[test]
     fn remote_stages_never_reapply_sort_or_filter_to_the_window() {
         let mut source = Fixture {
             caps: SourceCapabilities::remote_paged(),
@@ -816,6 +1073,78 @@ mod tests {
     }
 
     #[test]
+    fn grouping_is_rejected_with_or_without_remote_grouping_capability() {
+        let query = QuerySpec {
+            group_by: vec![FieldId(1)],
+            ..QuerySpec::default()
+        };
+        for caps in [
+            SourceCapabilities::local_complete(),
+            SourceCapabilities {
+                remote_grouping: true,
+                ..SourceCapabilities::remote_paged()
+            },
+        ] {
+            let source = Fixture {
+                caps,
+                ..Fixture::local(&[])
+            };
+            assert_eq!(
+                ExecutionPlan::negotiate(caps, source.count(), false, &query),
+                Err(PlanError::UnsupportedGrouping)
+            );
+            assert_eq!(
+                prepare_view(&source, &query, None, EPOCHS).unwrap_err(),
+                GridError::Plan(PlanError::UnsupportedGrouping)
+            );
+        }
+    }
+
+    #[test]
+    fn complete_cell_coverage_does_not_imply_complete_topology() {
+        struct Incomplete;
+        impl TreeTopologySource for Incomplete {
+            fn topology_revision(&self) -> u64 {
+                1
+            }
+            fn is_complete(&self) -> bool {
+                false
+            }
+            fn occurrence_count(&self) -> Count {
+                Count::Exact(1)
+            }
+            fn occurrence_at(&self, _: u32) -> Read<crate::TreeNodeMeta> {
+                panic!("incomplete topology must be rejected before indexing")
+            }
+            fn root_count(&self) -> Count {
+                Count::Exact(1)
+            }
+            fn root_at(&self, _: u64) -> Read<crate::TreeNodeMeta> {
+                Read::Missing
+            }
+            fn child_count(&self, _: OccurrenceId) -> Count {
+                Count::Unknown
+            }
+            fn child_at(&self, _: OccurrenceId, _: u64) -> Read<crate::TreeNodeMeta> {
+                Read::Missing
+            }
+            fn node(&self, _: OccurrenceId) -> Read<crate::TreeNodeMeta> {
+                Read::Missing
+            }
+        }
+        let records = [record(10, 0, 0, MATCH)];
+        let source = Fixture {
+            topology: Some(&Incomplete),
+            ..Fixture::local(&records)
+        };
+        assert_eq!(
+            prepare_view(&source, &QuerySpec::default(), None, EPOCHS).unwrap_err(),
+            GridError::Plan(PlanError::UnsupportedTreeClosure)
+        );
+        assert_eq!(source.row_reads.get(), 0);
+    }
+
+    #[test]
     fn tree_view_sorts_siblings_and_revalidates_filter_scope() {
         let topology = [
             node(12, 42, Some(10), 0),
@@ -831,8 +1160,9 @@ mod tests {
             record(90, 3, 0, NO_MATCH),
             record(80, 1, 0, NO_MATCH),
         ];
+        let topology = TestTopology(&topology);
         let source = Fixture {
-            topology: Some(TestTopology(&topology)),
+            topology: Some(&topology),
             ..Fixture::local(&records)
         };
         let mut query = QuerySpec {

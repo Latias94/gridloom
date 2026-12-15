@@ -1,4 +1,4 @@
-#![cfg_attr(not(feature = "std"), no_std)]
+#![no_std]
 #![forbid(unsafe_code)]
 //! Pure-Rust headless Data Grid & `TreeGrid` engine.
 //!
@@ -16,7 +16,6 @@
 //!
 //! | Feature | Default | Description |
 //! | :--- | :---: | :--- |
-//! | `std` | Yes | Standard library support (disable with `default-features = false` for `#![no_std] + alloc`). |
 //! | `serde` | No | Enables versioned `LayoutSnapshot` serialization in the `layout_config` module. |
 //!
 //! # Choosing an Entry Point
@@ -120,12 +119,13 @@ pub mod prelude {
     pub use crate::sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
     pub use gridloom_core::{
         AnchorMode, CellPatch, CellRange, CellValue, ColId, ColumnDef, ColumnFlags, ColumnGroup,
-        ColumnGroupChild, DataSource, DisplayKey, DuplicateTargetPolicy, Effect, EffectQueue,
-        ExpandDepth, FieldId, FilterExpr, FilterId, FilterOp, FrameBuffers, GridEngine, GridError,
-        GridViewSnapshot, HeaderId, HistoryBudget, HistoryOwner, HitHint, HitTarget, Input,
-        KeyCode, Modifiers, OccurrenceId, OwnedValue, ParentMatchPolicy, PinZone, PointerButton,
-        PointerId, QuerySpec, Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection,
-        SortKeySpec, SortSpec, SourceId, SubPx, TableView, TreeTopologySource, TsvDialect, TxId,
+        ColumnGroupChild, CustomFilterId, DataSource, DisplayKey, DuplicateTargetPolicy, Effect,
+        EffectQueue, ExpandDepth, FieldId, FilterExpr, FilterId, FilterOp, FrameBuffers,
+        GridEngine, GridError, GridViewSnapshot, HeaderId, HeightMutationStatus, HistoryBudget,
+        HistoryOwner, HitHint, HitTarget, Input, KeyCode, LayoutDirection, Modifiers, NumericBound,
+        OccurrenceId, OwnedValue, ParentMatchPolicy, PinZone, PointerButton, PointerId, QuerySpec,
+        Read, RecordVersion, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection, SortKeySpec, SortSpec,
+        SourceId, SubPx, TableView, TreeTopologySource, TsvDialect, TxId, TypedValueKey,
         VersionScope, ViewRank, Viewport, WidthPolicy, WriteOutcome,
     };
 }
@@ -312,10 +312,13 @@ mod tests {
             direction: SortDirection::Descending,
             nulls: NullOrder::First,
             missing: MissingOrder::First,
-            collation: TextCollation::AsciiCaseInsensitive,
+            collation: TextCollation::UnicodeLowercaseInsensitive,
+            compare_id: 7,
         }));
 
         let snap = capture_layout(&engine);
+        let encoded = serde_json::to_string(&snap).unwrap();
+        let snap: LayoutSnapshot = serde_json::from_str(&encoded).unwrap();
         assert_eq!(snap.columns[1].manual_width_subpx, None);
         assert_eq!(snap.columns[0].manual_width_subpx, Some(180 * SUBPX_PER_PX));
 
@@ -330,10 +333,11 @@ mod tests {
         assert_eq!(k.direction, SortDirection::Descending);
         assert_eq!(k.nulls, NullOrder::First);
         assert_eq!(k.missing, MissingOrder::First);
-        assert_eq!(k.collation, TextCollation::AsciiCaseInsensitive);
+        assert_eq!(k.collation, TextCollation::UnicodeLowercaseInsensitive);
+        assert_eq!(k.compare_id, 7);
 
         let mut bad = snap;
-        bad.version = 1;
+        bad.version = 2;
         assert!(apply_layout(&mut restored, &bad).is_err());
 
         // P2-C & P1-H: empty OwnedTreeSource writes do NOT advance combined_rev, and

@@ -44,7 +44,7 @@ use gridloom_core::{
 };
 
 /// Current layout snapshot schema version.
-pub const LAYOUT_SNAPSHOT_VERSION: u32 = 2;
+pub const LAYOUT_SNAPSHOT_VERSION: u32 = 3;
 
 /// Serializable horizontal pin zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +158,7 @@ pub enum SerializedTextCollation {
     #[default]
     Binary,
     AsciiCaseInsensitive,
+    UnicodeLowercaseInsensitive,
 }
 
 impl From<TextCollation> for SerializedTextCollation {
@@ -165,6 +166,7 @@ impl From<TextCollation> for SerializedTextCollation {
         match value {
             TextCollation::Binary => Self::Binary,
             TextCollation::AsciiCaseInsensitive => Self::AsciiCaseInsensitive,
+            TextCollation::UnicodeLowercaseInsensitive => Self::UnicodeLowercaseInsensitive,
         }
     }
 }
@@ -174,6 +176,9 @@ impl From<SerializedTextCollation> for TextCollation {
         match value {
             SerializedTextCollation::Binary => Self::Binary,
             SerializedTextCollation::AsciiCaseInsensitive => Self::AsciiCaseInsensitive,
+            SerializedTextCollation::UnicodeLowercaseInsensitive => {
+                Self::UnicodeLowercaseInsensitive
+            }
         }
     }
 }
@@ -200,6 +205,7 @@ pub struct SortLayoutEntry {
     pub missing: SerializedMissingOrder,
     #[serde(default)]
     pub collation: SerializedTextCollation,
+    pub compare_id: u16,
 }
 
 /// Persistent user-facing column and sort configuration snapshot.
@@ -233,6 +239,7 @@ pub fn capture_layout(engine: &GridEngine) -> LayoutSnapshot {
             nulls: k.nulls.into(),
             missing: k.missing.into(),
             collation: k.collation.into(),
+            compare_id: k.compare_id,
         })
         .collect();
     LayoutSnapshot {
@@ -285,6 +292,7 @@ pub fn apply_layout(engine: &mut GridEngine, snapshot: &LayoutSnapshot) -> Resul
             nulls: s.nulls.into(),
             missing: s.missing.into(),
             collation: s.collation.into(),
+            compare_id: s.compare_id,
         })
         .collect();
     engine.set_sort(SortSpec { keys });

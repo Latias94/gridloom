@@ -22,7 +22,7 @@ use crate::geometry::{HitTarget, RowIdentityMode};
 use crate::id::ColId;
 use crate::pipeline::PreparedView;
 use crate::plan::{QuerySpec, SortKeySpec};
-use crate::units::{PinZone, SortDirection, SubPx};
+use crate::units::{LayoutDirection, PinZone, SortDirection, SubPx};
 
 pub(crate) const DEFAULT_MIN_CENTER_SUBPX: u64 = 120 * crate::units::SUBPX_PER_PX as u64;
 
@@ -118,6 +118,7 @@ pub(crate) fn toggle_sort_in_query(
         query.sort.keys.push(SortKeySpec {
             field,
             direction: SortDirection::Ascending,
+            compare_id: col.compare_id,
             ..SortKeySpec::default()
         });
     }
@@ -681,6 +682,44 @@ impl ColumnLayoutState {
         )?;
         self.columns = candidate;
         Ok(self.apply_committed(solved, compiled, true))
+    }
+
+    pub(crate) fn move_column_relative(
+        &mut self,
+        source: ColId,
+        target: ColId,
+        before_visual: bool,
+        direction: LayoutDirection,
+        viewport_width_subpx: u32,
+    ) -> Result<LayoutMutation, GridError> {
+        let solved = &self.committed_solved;
+        let pin = |id| {
+            solved
+                .col_index_by_id(id)
+                .map(|i| solved.cols[i].effective_pin)
+        };
+        let zone = pin(source).ok_or(GridError::InvalidInput)?;
+        if pin(target) != Some(zone) {
+            return Err(GridError::InvalidInput);
+        }
+        if source == target {
+            return Ok(LayoutMutation::default());
+        }
+        let schema_index = |id| {
+            self.columns
+                .iter()
+                .position(|col| col.id == id)
+                .ok_or(GridError::InvalidInput)
+        };
+        let old_index = schema_index(source)?;
+        let target_index = schema_index(target)?;
+        let before = before_visual ^ (direction == LayoutDirection::Rtl && zone == PinZone::Center);
+        let target_after_removal = target_index - usize::from(old_index < target_index);
+        self.reorder(
+            source,
+            target_after_removal + usize::from(!before),
+            viewport_width_subpx,
+        )
     }
 
     pub(crate) fn reorder(

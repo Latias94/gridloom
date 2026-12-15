@@ -7,12 +7,13 @@ use gridloom_core::{
     CellPatch, CellValue, ColId, ColumnDef, ColumnFlags, Count, DataSource, DisplayKey,
     DuplicateTargetPolicy, EditPhase, EditSession, EditSessionId, Effect, EffectQueue, ExpandDepth,
     FieldId, FilterExpr, FilterId, FilterOp, FocusTarget, FrameBuffers, FrameToken, GridEngine,
-    GridError, HistoryBudget, HistoryOwner, HitHint, Input, InteractionState, KeyCode,
-    MAX_RESIDENT_ROWS, MeasurementKey, Modifiers, OccurrenceId, OverflowError, OwnedValue, PageKey,
-    ParentMatchPolicy, PinZone, PlanError, PointerButton, PointerId, Read, RecordVersion,
-    ReduceContext, RequestId, RouteId, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities, SourceId,
-    SubPx, SubtreeCoverage, TreeNodeMeta, TreeTopologySource, TxId, UndoStack, VersionScope,
-    ViewRank, Viewport, VisualOrigin, WidthPolicy, WriteOutcome, WriteTarget, dedup_batch_patches,
+    GridError, HeightMutationStatus, HistoryBudget, HistoryOwner, HitHint, Input, InteractionState,
+    KeyCode, MeasureTarget, MeasurementKey, Modifiers, OccurrenceId, OwnedValue, PageKey,
+    PageRoute, ParentMatchPolicy, PinZone, PlanError, PointerButton, PointerId, Read,
+    RecordVersion, ReduceContext, RequestId, RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities,
+    SourceId, SubPx, SubtreeCoverage, TreeNodeMeta, TreeTopologySource, TxId, UndoStack,
+    VersionScope, ViewRank, Viewport, VisualOrigin, WidthPolicy, WriteOutcome, WriteTarget,
+    dedup_batch_patches,
 };
 
 fn target(row: u64, field: u32, version: u64) -> WriteTarget {
@@ -161,6 +162,7 @@ fn partial_commit_records_prefix_clears_stale_redo_serializes_writes_and_rejects
         source: SourceId(1),
         data_rev: 1,
         topology_rev: 0,
+        semantic_rev: 0,
         view_epoch: 1,
         layout_epoch: 1,
         frame_id: 1,
@@ -432,10 +434,19 @@ fn second_pass_audit_engine_invariants() {
             SourceCapabilities::remote_paged()
         }
         fn count(&self) -> Count {
-            Count::Exact((MAX_RESIDENT_ROWS as u64) + 1)
+            Count::Exact(300_000_000)
         }
         fn row_at(&self, ordinal: u64) -> Read<RowId> {
+            assert!(
+                ordinal < 2,
+                "preparing sparse heights must not scan source rows"
+            );
             Read::Value(RowId(ordinal + 1))
+        }
+        fn locate_row(&self, row: RowId) -> Option<u64> {
+            row.0
+                .checked_sub(1)
+                .filter(|rank| *rank < self.count().known_floor())
         }
         fn record_version(&self, _: RowId) -> Read<RecordVersion> {
             Read::Value(RecordVersion(1))
@@ -554,7 +565,7 @@ fn second_pass_audit_engine_invariants() {
     let mut fresh = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
     let foreign_key = MeasurementKey {
         source: SourceId(99),
-        occurrence: OccurrenceId(1),
+        target: MeasureTarget::Data(OccurrenceId(1)),
         content_rev: 1,
         width_sig: 1,
         indent_level: 0,
@@ -564,10 +575,11 @@ fn second_pass_audit_engine_invariants() {
         request_gen: 1,
     };
     assert!(fresh.register_measurement_key(foreign_key));
-    assert!(
+    assert_eq!(
         fresh
             .record_row_measurement(foreign_key, 90 * SUBPX_PER_PX, true)
-            .unwrap()
+            .unwrap(),
+        Some(HeightMutationStatus::PendingUnlocated)
     );
     fresh.prepare(&src, &mut effects).unwrap();
     assert_eq!(fresh.row_axis().height_at(0), Some(24 * SUBPX_PER_PX));
@@ -591,7 +603,7 @@ fn second_pass_audit_engine_invariants() {
                 source: SourceId(7),
                 query_epoch: ve,
                 snapshot_rev: 1,
-                route: RouteId(0),
+                route: PageRoute::Flat,
                 projection_hash: 0,
                 start: i * 100,
                 limit: 100,
@@ -655,14 +667,38 @@ fn second_pass_audit_engine_invariants() {
     assert_eq!(col1_width(&fresh), 100 * SUBPX_PER_PX);
     assert!(fresh.interaction().selection.ranges.current.is_some());
 
-    // Height override on >MAX_RESIDENT_ROWS IdentityFlat fails cleanly without polluting store.
+    // Sparse height overrides on a huge identity view remain bounded through prepare.
     let mut huge_eng = GridEngine::new(sample_cols(), 24 * SUBPX_PER_PX).unwrap();
     huge_eng.prepare(&HugeIdentitySource, &mut effects).unwrap();
     assert_eq!(
         huge_eng.set_row_height_override(OccurrenceId(1), 40 * SUBPX_PER_PX),
-        Err(GridError::Overflow(OverflowError::RowCountLimit))
+        Ok(HeightMutationStatus::PendingUnlocated)
+    );
+    assert_eq!(huge_eng.row_axis().height_at(0), Some(24 * SUBPX_PER_PX));
+    huge_eng.prepare(&HugeIdentitySource, &mut effects).unwrap();
+    assert_eq!(huge_eng.row_axis().height_at(0), Some(40 * SUBPX_PER_PX));
+    assert_eq!(huge_eng.row_axis().len(), 300_000_000);
+    let last = MeasurementKey {
+        source: HugeIdentitySource.source_id(),
+        target: MeasureTarget::Data(OccurrenceId(300_000_000)),
+        ..foreign_key
+    };
+    assert!(huge_eng.register_measurement_key(last));
+    assert_eq!(
+        huge_eng
+            .record_row_measurement_with_source(&HugeIdentitySource, last, u32::MAX, true)
+            .unwrap(),
+        Some(HeightMutationStatus::Applied)
     );
     huge_eng.prepare(&HugeIdentitySource, &mut effects).unwrap();
+    let last_rank = 299_999_999;
+    assert_eq!(huge_eng.row_axis().height_at(last_rank), Some(u32::MAX));
+    let start = huge_eng.row_axis().prefix(last_rank).unwrap();
+    assert_eq!(
+        huge_eng.row_axis().locate(start),
+        Some((last_rank, SubPx::ZERO))
+    );
+    assert!(huge_eng.row_axis().logical_index_bytes() < 1024);
 }
 
 struct DeclaredScopeSource {
@@ -690,6 +726,11 @@ impl DataSource for DeclaredScopeSource {
         } else {
             Read::Missing
         }
+    }
+    fn locate_row(&self, row: RowId) -> Option<u64> {
+        row.0
+            .checked_sub(1)
+            .filter(|rank| *rank < self.count().known_floor())
     }
     fn record_version(&self, _: RowId) -> Read<RecordVersion> {
         Read::Value(RecordVersion(1))
@@ -729,7 +770,7 @@ impl TreeTopologySource for DeepChainTree {
     fn root_count(&self) -> Count {
         Count::Exact(1)
     }
-    fn root_at(&self, index: u32) -> Read<TreeNodeMeta> {
+    fn root_at(&self, index: u64) -> Read<TreeNodeMeta> {
         if index == 0 {
             self.occurrence_at(0)
         } else {
@@ -739,7 +780,7 @@ impl TreeTopologySource for DeepChainTree {
     fn child_count(&self, parent: OccurrenceId) -> Count {
         Count::Exact(u64::from(parent.0 >= 1 && parent.0 < u64::from(self.len)))
     }
-    fn child_at(&self, parent: OccurrenceId, index: u32) -> Read<TreeNodeMeta> {
+    fn child_at(&self, parent: OccurrenceId, index: u64) -> Read<TreeNodeMeta> {
         if index == 0 && parent.0 >= 1 && parent.0 < u64::from(self.len) {
             self.occurrence_at(parent.0 as u32)
         } else {
@@ -1113,7 +1154,7 @@ fn final_convergence_invariants() {
         FilterId(1),
         FilterExpr::Predicate {
             field: FieldId(0),
-            op: FilterOp::Equals(OwnedValue::Int(1)),
+            op: FilterOp::Equals(gridloom_core::TypedValueKey::Int(1)),
         },
     )));
     policy_eng.prepare(&tiny, &mut effects).unwrap();

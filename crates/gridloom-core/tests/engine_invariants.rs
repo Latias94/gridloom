@@ -3,8 +3,8 @@
 use gridloom_core::{
     CellPatch, CellValue, ColId, ColumnDef, ColumnFlags, Count, DataSource, DirtyFlags, DisplayKey,
     Effect, EffectQueue, ExpandDepth, FieldId, FilterExpr, FilterId, FilterOp, FocusTarget,
-    FrameBuffers, GridEngine, GridError, HistoryBudget, HistoryOwner, HitHint, Input, KeyCode,
-    MAX_CHUNKED_ROW_HEIGHT_SUBPX, MeasurementKey, Modifiers, OccurrenceId, OverflowError,
+    FrameBuffers, GridEngine, GridError, HeightMutationStatus, HistoryBudget, HistoryOwner,
+    HitHint, Input, KeyCode, MeasureTarget, MeasurementKey, Modifiers, OccurrenceId, OverflowError,
     OwnedValue, PinZone, PlanError, PointerButton, PointerId, Read, RecordVersion, ReduceContext,
     RowId, SUBPX_PER_PX, ScaleQ16, SourceCapabilities, SourceId, SubPx, SubtreeCoverage,
     TreeNodeMeta, TreeTopologySource, VersionScope, ViewRank, Viewport, WidthPolicy, WriteTarget,
@@ -68,6 +68,12 @@ impl DataSource for ScopedSource {
         self.rows
             .get(ordinal as usize)
             .map_or(Read::Missing, |r| Read::Value(r.0))
+    }
+    fn locate_row(&self, row: RowId) -> Option<u64> {
+        self.rows
+            .iter()
+            .position(|entry| entry.0 == row)
+            .map(|index| index as u64)
     }
     fn record_version(&self, row: RowId) -> Read<RecordVersion> {
         self.rows
@@ -275,18 +281,12 @@ fn sealed_binding_blocks_scope_bypass_and_unbound_or_cross_source_writes() {
 }
 
 #[test]
-fn constructor_validates_max_default_row_height_immediately() {
-    // P1-1: u32::MAX and MAX_CHUNKED_ROW_HEIGHT_SUBPX + 1 fail at construction, never panic later.
+fn constructor_validates_positive_default_row_height() {
     assert_eq!(
-        GridEngine::new(editable_cols(), u32::MAX).err(),
-        Some(GridError::Overflow(OverflowError::RowHeightLimit))
-    );
-    assert_eq!(
-        GridEngine::new(editable_cols(), MAX_CHUNKED_ROW_HEIGHT_SUBPX + 1).err(),
-        Some(GridError::Overflow(OverflowError::RowHeightLimit))
+        GridEngine::new(editable_cols(), 0).err(),
+        Some(GridError::Overflow(OverflowError::RowHeightZero))
     );
 
-    // Exact maximum limit constructs and prepares cleanly without panic.
     let src = ScopedSource {
         id: SourceId(110),
         rev: 1,
@@ -295,12 +295,9 @@ fn constructor_validates_max_default_row_height_immediately() {
         rows: vec![(RowId(1), 1, "ok")],
     };
     let mut effects = EffectQueue::new(16);
-    let mut max_eng = GridEngine::new(editable_cols(), MAX_CHUNKED_ROW_HEIGHT_SUBPX).unwrap();
+    let mut max_eng = GridEngine::new(editable_cols(), u32::MAX).unwrap();
     max_eng.prepare(&src, &mut effects).unwrap();
-    assert_eq!(
-        max_eng.row_axis().height_at(0),
-        Some(MAX_CHUNKED_ROW_HEIGHT_SUBPX)
-    );
+    assert_eq!(max_eng.row_axis().height_at(0), Some(u32::MAX));
 }
 
 #[test]
@@ -474,7 +471,7 @@ fn prebind_height_precedence_and_clear_symmetry() {
         .unwrap();
     let key_a = MeasurementKey {
         source: SourceId(130),
-        occurrence: occ1,
+        target: MeasureTarget::Data(occ1),
         content_rev: 1,
         width_sig: 1,
         indent_level: 0,
@@ -484,9 +481,10 @@ fn prebind_height_precedence_and_clear_symmetry() {
         request_gen: 1,
     };
     assert!(eng1.register_measurement_key(key_a));
-    assert!(
+    assert_eq!(
         eng1.record_row_measurement(key_a, 60 * SUBPX_PER_PX, true)
-            .unwrap()
+            .unwrap(),
+        Some(HeightMutationStatus::PendingUnlocated)
     );
     eng1.prepare(&src_a, &mut effects).unwrap();
     assert_eq!(eng1.row_axis().height_at(0), Some(90 * SUBPX_PER_PX));
@@ -603,7 +601,7 @@ impl TreeTopologySource for MutableTree {
     fn root_count(&self) -> Count {
         Count::Exact(self.nodes.iter().filter(|n| n.2.is_none()).count() as u64)
     }
-    fn root_at(&self, index: u32) -> Read<TreeNodeMeta> {
+    fn root_at(&self, index: u64) -> Read<TreeNodeMeta> {
         self.nodes
             .iter()
             .enumerate()
@@ -614,7 +612,7 @@ impl TreeTopologySource for MutableTree {
     fn child_count(&self, parent: OccurrenceId) -> Count {
         Count::Exact(self.nodes.iter().filter(|n| n.2 == Some(parent)).count() as u64)
     }
-    fn child_at(&self, parent: OccurrenceId, index: u32) -> Read<TreeNodeMeta> {
+    fn child_at(&self, parent: OccurrenceId, index: u64) -> Read<TreeNodeMeta> {
         self.nodes
             .iter()
             .enumerate()

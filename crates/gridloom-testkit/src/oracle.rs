@@ -54,12 +54,12 @@ impl LinearAxisOracle {
         None
     }
 
-    pub fn set_height(&mut self, index: u64, height: u32) -> i64 {
+    pub fn set_height(&mut self, index: u64, height: u32) -> i128 {
         let idx = usize::try_from(index).expect("oracle index fits usize");
         let slot = self.heights.get_mut(idx).expect("oracle index in bounds");
         let old = *slot;
         *slot = height;
-        i64::from(height) - i64::from(old)
+        i128::from(height) - i128::from(old)
     }
 
     /// Asserts full parity between `axis` and this linear oracle across all rows and boundary offsets.

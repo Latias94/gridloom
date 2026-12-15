@@ -40,6 +40,10 @@ impl OccurrenceId {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GroupId(pub u64);
 
+/// Identifies a host-supplied synthetic summary row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SummaryId(pub u64);
+
 /// Identifies a display column (multiple columns may project the same [`FieldId`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ColId(pub u32);
@@ -82,13 +86,22 @@ pub struct TxId(pub u64);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestId(pub u64);
 
-/// Identifies a tree branch / group path route for scoped remote paging.
+/// Identifies the ordinal space of a remote page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RouteId(pub u64);
+pub enum PageRoute {
+    #[default]
+    Flat,
+    TreeRoots,
+    TreeChildren(OccurrenceId),
+}
 
 /// Identifies a filter configuration epoch to scope query-local tree overrides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FilterId(pub u64);
+
+/// Identifies a host-implemented filter operation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CustomFilterId(pub u32);
 
 /// Presentation-layer row key used for scroll anchoring and focus recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -97,17 +110,19 @@ pub enum DisplayKey {
     Data(OccurrenceId),
     /// A synthetic group summary row.
     Group(GroupId),
+    /// A host-supplied synthetic summary row.
+    Summary(SummaryId),
     /// An unloaded remote placeholder scoped to a source, query, and branch route.
     Gap {
         source: SourceId,
         query_epoch: u64,
-        route: RouteId,
+        route: PageRoute,
         ordinal: u64,
     },
 }
 
 impl DisplayKey {
-    /// Returns `true` only for real data rows; synthetic groups and gaps are never writable.
+    /// Returns `true` for real data rows only.
     #[inline]
     pub const fn is_writable(self) -> bool {
         matches!(self, Self::Data(_))
@@ -118,13 +133,31 @@ impl DisplayKey {
     pub const fn occurrence(self) -> Option<OccurrenceId> {
         match self {
             Self::Data(occ) => Some(occ),
-            Self::Group(_) | Self::Gap { .. } => None,
+            Self::Group(_) | Self::Summary(_) | Self::Gap { .. } => None,
+        }
+    }
+}
+
+/// Stable identity of a measurable display row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MeasureTarget {
+    Data(OccurrenceId),
+    Group(GroupId),
+    Summary(SummaryId),
+}
+
+impl From<MeasureTarget> for DisplayKey {
+    fn from(target: MeasureTarget) -> Self {
+        match target {
+            MeasureTarget::Data(id) => Self::Data(id),
+            MeasureTarget::Group(id) => Self::Group(id),
+            MeasureTarget::Summary(id) => Self::Summary(id),
         }
     }
 }
 
 /// Immutable version stamp tying a published [`GridViewSnapshot`](crate::geometry::GridViewSnapshot)
-/// to the exact engine instance, data, topology, view, and layout state that produced it.
+/// to the exact engine instance, data, topology, query semantics, view, and layout state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FrameToken {
     /// Engine-instance discriminator preventing snapshots from one view/engine from being
@@ -133,6 +166,7 @@ pub struct FrameToken {
     pub source: SourceId,
     pub data_rev: u64,
     pub topology_rev: u64,
+    pub semantic_rev: u64,
     pub view_epoch: u64,
     pub layout_epoch: u64,
     pub frame_id: u64,
@@ -159,7 +193,7 @@ pub struct VisualOrigin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MeasurementKey {
     pub source: SourceId,
-    pub occurrence: OccurrenceId,
+    pub target: MeasureTarget,
     pub content_rev: u64,
     pub width_sig: u64,
     pub indent_level: u16,

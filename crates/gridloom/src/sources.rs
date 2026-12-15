@@ -707,9 +707,12 @@ impl TreeTopologySource for OwnedTreeSource {
         Count::Exact(self.roots.len() as u64)
     }
 
-    fn root_at(&self, index: u32) -> Read<TreeNodeMeta> {
+    fn root_at(&self, index: u64) -> Read<TreeNodeMeta> {
+        let Ok(index) = usize::try_from(index) else {
+            return Read::Missing;
+        };
         self.roots
-            .get(index as usize)
+            .get(index)
             .and_then(|&slot| self.nodes.get(slot))
             .copied()
             .map_or(Read::Missing, Read::Value)
@@ -720,10 +723,13 @@ impl TreeTopologySource for OwnedTreeSource {
         Count::Exact(len as u64)
     }
 
-    fn child_at(&self, parent: OccurrenceId, index: u32) -> Read<TreeNodeMeta> {
+    fn child_at(&self, parent: OccurrenceId, index: u64) -> Read<TreeNodeMeta> {
+        let Ok(index) = usize::try_from(index) else {
+            return Read::Missing;
+        };
         self.children
             .get(&parent)
-            .and_then(|list| list.get(index as usize))
+            .and_then(|list| list.get(index))
             .and_then(|&slot| self.nodes.get(slot))
             .copied()
             .map_or(Read::Missing, Read::Value)

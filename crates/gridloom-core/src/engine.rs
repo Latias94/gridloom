@@ -6,7 +6,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::axis::{AnchorMode, RowAxis};
+use crate::axis::{AnchorMode, HeightMutationStatus, RowAxis};
 use crate::clipboard::{
     ClipboardSink, TsvDialect, encode_csv_row, encode_tsv_row, export_view_range,
     plan_view_paste_patches,
@@ -23,8 +23,8 @@ use crate::geometry::{
     project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
 };
 use crate::id::{
-    ColId, DisplayKey, EditSessionId, FilterId, FrameToken, MeasurementKey, OccurrenceId, RowId,
-    TxId, ViewRank, WriteTarget,
+    ColId, DisplayKey, EditSessionId, FilterId, FrameToken, MeasureTarget, MeasurementKey,
+    OccurrenceId, RowId, TxId, ViewRank, WriteTarget,
 };
 use crate::interaction::{
     DirtyFlags, Effect, EffectQueue, HitHint, Input, InteractionState, ReduceContext,
@@ -38,7 +38,7 @@ use crate::plan::{FilterExpr, PageRequestTracker, ParentMatchPolicy, QuerySpec, 
 use crate::selection::{CellRange, FocusTarget};
 use crate::source::{DataSource, OwnedValue, Read};
 use crate::tree::{ExpandDepth, TreeExpansionState};
-use crate::units::{PinZone, SUBPX_PER_PX, SubPx};
+use crate::units::{LayoutDirection, PinZone, SUBPX_PER_PX, SubPx};
 
 const DEFAULT_HANDLE_HALF_WIDTH_SUBPX: u32 = 4 * SUBPX_PER_PX;
 const DEFAULT_CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -588,6 +588,27 @@ impl GridEngine {
         Ok(())
     }
 
+    /// Moves a visible column relative to another column in its effective pin zone.
+    pub fn move_column_relative(
+        &mut self,
+        source: ColId,
+        target: ColId,
+        before_visual: bool,
+        direction: LayoutDirection,
+    ) -> Result<(), GridError> {
+        let mutation = self.layout.move_column_relative(
+            source,
+            target,
+            before_visual,
+            direction,
+            self.viewport.width_subpx,
+        )?;
+        if mutation.layout_changed {
+            self.finish_layout_mutation(mutation);
+        }
+        Ok(())
+    }
+
     /// Replaces the active [`SortSpec`]. Call [`Self::prepare`] to materialize.
     pub fn set_sort(&mut self, sort: SortSpec) {
         if self.query.sort != sort {
@@ -681,26 +702,19 @@ impl GridEngine {
         self.view_dirty = true;
     }
 
-    /// Sets an explicit user height override transactionally (never pollutes measurement cache on failure).
+    /// Sets an explicit height override. An unlocated row receives it during preparation.
     pub fn set_row_height_override(
         &mut self,
         occurrence: OccurrenceId,
         height_subpx: u32,
-    ) -> Result<(), GridError> {
-        let body_h = self.viewport_body_height_subpx();
-        if self.dataset.mutate_row_height(
+    ) -> Result<HeightMutationStatus, GridError> {
+        self.override_row_height(
             None,
             RowHeightOp::SetOverride {
-                occurrence,
+                target: MeasureTarget::Data(occurrence),
                 height_subpx,
             },
-            self.anchor_mode,
-            body_h,
-            &mut self.viewport.scroll_y,
-        )? {
-            self.frame_id = self.frame_id.saturating_add(1);
-        }
-        Ok(())
+        )
     }
 
     /// Sets an explicit user height override using a live read lease so `IdentityFlat` rows update immediately too.
@@ -709,36 +723,27 @@ impl GridEngine {
         source: &dyn DataSource,
         occurrence: OccurrenceId,
         height_subpx: u32,
-    ) -> Result<(), GridError> {
-        let body_h = self.viewport_body_height_subpx();
-        if self.dataset.mutate_row_height(
+    ) -> Result<HeightMutationStatus, GridError> {
+        self.override_row_height(
             Some(source),
             RowHeightOp::SetOverride {
-                occurrence,
+                target: MeasureTarget::Data(occurrence),
                 height_subpx,
             },
-            self.anchor_mode,
-            body_h,
-            &mut self.viewport.scroll_y,
-        )? {
-            self.frame_id = self.frame_id.saturating_add(1);
-        }
-        Ok(())
+        )
     }
 
     /// Clears an explicit user height override transactionally.
-    pub fn clear_row_height_override(&mut self, occurrence: OccurrenceId) -> Result<(), GridError> {
-        let body_h = self.viewport_body_height_subpx();
-        if self.dataset.mutate_row_height(
+    pub fn clear_row_height_override(
+        &mut self,
+        occurrence: OccurrenceId,
+    ) -> Result<HeightMutationStatus, GridError> {
+        self.override_row_height(
             None,
-            RowHeightOp::ClearOverride { occurrence },
-            self.anchor_mode,
-            body_h,
-            &mut self.viewport.scroll_y,
-        )? {
-            self.frame_id = self.frame_id.saturating_add(1);
-        }
-        Ok(())
+            RowHeightOp::ClearOverride {
+                target: MeasureTarget::Data(occurrence),
+            },
+        )
     }
 
     /// Clears an explicit user height override using a live read lease so `IdentityFlat` rows and
@@ -747,49 +752,46 @@ impl GridEngine {
         &mut self,
         source: &dyn DataSource,
         occurrence: OccurrenceId,
-    ) -> Result<(), GridError> {
-        let body_h = self.viewport_body_height_subpx();
-        if self.dataset.mutate_row_height(
+    ) -> Result<HeightMutationStatus, GridError> {
+        self.override_row_height(
             Some(source),
-            RowHeightOp::ClearOverride { occurrence },
-            self.anchor_mode,
-            body_h,
-            &mut self.viewport.scroll_y,
-        )? {
-            self.frame_id = self.frame_id.saturating_add(1);
-        }
-        Ok(())
+            RowHeightOp::ClearOverride {
+                target: MeasureTarget::Data(occurrence),
+            },
+        )
     }
 
-    /// Registers the active layout key for an occurrence prior to host row measurement.
+    fn override_row_height(
+        &mut self,
+        source: Option<&dyn DataSource>,
+        op: RowHeightOp,
+    ) -> Result<HeightMutationStatus, GridError> {
+        Ok(self
+            .mutate_row_height(source, op)?
+            .expect("a valid override is always accepted"))
+    }
+
+    /// Registers the active layout key for a target prior to host row measurement.
     pub fn register_measurement_key(&mut self, key: MeasurementKey) -> bool {
         self.dataset.register_measurement_key(key)
     }
 
-    /// Ingests a host row measurement, rejecting unregistered/stale/out-of-bounds values
-    /// without polluting the measurement cache.
+    /// Ingests a host row measurement. Returns `None` if the key is stale, unregistered,
+    /// or the height is zero.
     pub fn record_row_measurement(
         &mut self,
         key: MeasurementKey,
         height_subpx: u32,
         reported: bool,
-    ) -> Result<bool, GridError> {
-        let body_h = self.viewport_body_height_subpx();
-        let changed = self.dataset.mutate_row_height(
+    ) -> Result<Option<HeightMutationStatus>, GridError> {
+        self.mutate_row_height(
             None,
             RowHeightOp::RecordMeasurement {
                 key,
                 height_subpx,
                 reported,
             },
-            self.anchor_mode,
-            body_h,
-            &mut self.viewport.scroll_y,
-        )?;
-        if changed {
-            self.frame_id = self.frame_id.saturating_add(1);
-        }
-        Ok(changed)
+        )
     }
 
     /// Ingests a host row measurement under a validated read lease so `IdentityFlat` rows and
@@ -800,23 +802,34 @@ impl GridEngine {
         key: MeasurementKey,
         height_subpx: u32,
         reported: bool,
-    ) -> Result<bool, GridError> {
-        let body_h = self.viewport_body_height_subpx();
-        let changed = self.dataset.mutate_row_height(
+    ) -> Result<Option<HeightMutationStatus>, GridError> {
+        self.mutate_row_height(
             Some(source),
             RowHeightOp::RecordMeasurement {
                 key,
                 height_subpx,
                 reported,
             },
+        )
+    }
+
+    fn mutate_row_height(
+        &mut self,
+        source: Option<&dyn DataSource>,
+        op: RowHeightOp,
+    ) -> Result<Option<HeightMutationStatus>, GridError> {
+        let body_h = self.viewport_body_height_subpx();
+        let status = self.dataset.mutate_row_height(
+            source,
+            op,
             self.anchor_mode,
             body_h,
             &mut self.viewport.scroll_y,
         )?;
-        if changed {
+        if status.is_some() {
             self.frame_id = self.frame_id.saturating_add(1);
         }
-        Ok(changed)
+        Ok(status)
     }
 
     /// Synchronizes source identity, materializes [`PreparedView`], updates [`RowAxis`], and

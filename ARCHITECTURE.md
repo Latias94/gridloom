@@ -8,7 +8,7 @@ Gridloom is a pure-Rust (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`), rende
   Host / UI Renderer (Fret, GPUI, egui, Dear ImGui, WASM Canvas)
          │  short read lease (&dyn DataSource) & normalized Input
          ▼
-  gridloom (facade: std convenience sources, optional serde)
+  gridloom (facade: no_std convenience sources, optional serde)
          │
          ▼
   gridloom-core (#![no_std] + alloc, #![forbid(unsafe_code)], 0 runtime deps)
@@ -32,7 +32,8 @@ Gridloom is a pure-Rust (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`), rende
 ## v0.1 Scope vs v0.2 Roadmap
 
 - **Implemented in v0.1**: Flat tables (`IdentityFlat` 0 B permutation + `MappedFlat` local sort/filter), DAG-safe complete `TreeGrid` (`TreeIndex`, explicit boolean overrides, reversible filter scope), `Fixed` & `Chunked256` `RowAxis`, scroll anchoring, 3-pane `Left`/`Center`/`Right` geometry, watertight Q16.16 DPI snapping, multi-level headers, midpoint-split `RESIZABLE` handles, Body `SelectionFragment`s, low-level `StickyGroupFragment` projection, atomic `InteractionState` + OCC `UndoStack` (`HistoryOwner::Host` default), streaming RFC-4180 CSV/TSV codecs, and `gridloom` ergonomic sources + optional `serde` `LayoutSnapshot`.
-- **Planned for v0.2**: Pinned top/bottom data row bands in `GridEngine`, local `group_by` synthetic row materialization & high-level sticky group wiring, remote windowed tree occurrence paging, and sparse variable-height axis representation for `> MAX_RESIDENT_ROWS` remote views.
+- **v0.2 Wave 1** adds exact numeric ordering, Unicode lowercase filters, negotiated host comparators and predicates, and adaptive row heights for both resident and large remote views. Frame tokens stamp the host semantic revision. Identity-flat height overrides become effective when their row IDs can be located through the source lease.
+- **Remaining v0.2 work** includes local `group_by` materialization, analytics, segmented remote trees, RTL geometry, pinned row bands, and stamped paste.
 
 ## Non-Goals
 

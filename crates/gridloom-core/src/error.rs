@@ -3,7 +3,8 @@
 use core::fmt;
 
 use crate::id::{
-    ColId, FieldId, HeaderId, OccurrenceId, RecordVersion, RowId, SourceId, WriteTarget,
+    ColId, CustomFilterId, FieldId, HeaderId, OccurrenceId, RecordVersion, RowId, SourceId,
+    WriteTarget,
 };
 
 /// Identifies which bounded buffer or budget was exhausted.
@@ -156,7 +157,11 @@ pub enum PlanError {
     UnsupportedExactSeek,
     UnsupportedTreeClosure,
     UnsupportedGrouping,
+    UnsupportedComparator(u16),
+    UnsupportedFilter(CustomFilterId),
     UnsupportedAtomicBatchWrite,
+    IncompleteData,
+    DirtyView,
     StaleFrameToken,
     SourceMismatch {
         expected: SourceId,
@@ -179,12 +184,14 @@ impl fmt::Display for PlanError {
             Self::UnsupportedTreeClosure => f.write_str(
                 "tree ancestor closure cannot be evaluated without complete or remote support",
             ),
-            Self::UnsupportedGrouping => {
-                f.write_str("client grouping is unsupported on an incomplete data source")
-            }
+            Self::UnsupportedGrouping => f.write_str("grouping is unavailable for this query"),
+            Self::UnsupportedComparator(id) => write!(f, "unsupported host comparator {id}"),
+            Self::UnsupportedFilter(id) => write!(f, "unsupported host filter {}", id.0),
             Self::UnsupportedAtomicBatchWrite => {
                 f.write_str("data source does not advertise atomic batch write capability")
             }
+            Self::IncompleteData => f.write_str("operation requires complete data coverage"),
+            Self::DirtyView => f.write_str("operation requires preparing the current view"),
             Self::StaleFrameToken => {
                 f.write_str("frame token no longer matches the current prepared view")
             }

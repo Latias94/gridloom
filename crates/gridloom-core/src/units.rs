@@ -228,3 +228,17 @@ impl Default for ScaleQ16 {
         Self::ONE
     }
 }
+/// Physical reading direction of the center pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LayoutDirection {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
+/// Physical side of a column's resize handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResizeEdge {
+    Left,
+    Right,
+}

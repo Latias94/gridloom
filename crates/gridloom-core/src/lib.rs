@@ -115,8 +115,8 @@ pub mod tree;
 pub mod units;
 
 pub use axis::{
-    AnchorMode, BLOCK_LEN, MAX_CHUNKED_ROW_HEIGHT_SUBPX, MAX_RESIDENT_ROWS, RowAxis,
-    RowMeasurementStore, ScrollAnchorState, reconcile_scroll_anchor,
+    AnchorMode, BLOCK_LEN, HeightMutationStatus, MAX_CHUNKED_ROW_HEIGHT_SUBPX, MAX_RESIDENT_ROWS,
+    RowAxis, RowMeasurementStore, ScrollAnchorState, reconcile_scroll_anchor,
 };
 pub use clipboard::{
     BoundedStringSink, ClipboardSink, ParseLimits, TsvDialect, encode_csv_row, encode_tsv_row,
@@ -142,9 +142,9 @@ pub use geometry::{
     project_into_with_view_and_selections, resolve_hit,
 };
 pub use id::{
-    ColId, DisplayKey, EditSessionId, FieldId, FilterId, FrameToken, GroupId, HeaderId,
-    MeasurementKey, OccurrenceId, PointerId, RecordVersion, RequestId, RouteId, RowId, Slot,
-    SourceId, TxId, ViewRank, VisualOrigin, WriteTarget,
+    ColId, CustomFilterId, DisplayKey, EditSessionId, FieldId, FilterId, FrameToken, GroupId,
+    HeaderId, MeasureTarget, MeasurementKey, OccurrenceId, PageRoute, PointerId, RecordVersion,
+    RequestId, RowId, Slot, SourceId, SummaryId, TxId, ViewRank, VisualOrigin, WriteTarget,
 };
 pub use interaction::{
     CursorHint, DirtyFlags, Effect, EffectQueue, GestureFsm, HitHint, Input, InteractionState,
@@ -154,21 +154,22 @@ pub use pipeline::{PreparedRowInfo, PreparedView, ViewEpochs, prepare_view};
 pub use plan::{
     ExecutionPlan, FilterExpr, FilterOp, MissingOrder, NullOrder, PageKey, PageRequestTracker,
     ParentMatchPolicy, QuerySpec, SortKeySpec, SortSpec, StageExecutor, TextCollation, TriMatch,
-    compare_read_cells, eval_filter,
+    cmp_numeric, compare_read_cells, eval_filter,
 };
 pub use selection::{
     AllMatchingSelection, CellRange, CompactSelection, FocusTarget, SelectionModel,
     TreeSelectionScope, VisualRangeSelection,
 };
 pub use source::{
-    BatchSink, BatchSource, CellValue, ColumnSlice, Count, DataCoverage, DataSource, OwnedValue,
-    Read, SourceCapabilities, SubtreeCoverage, TreeNodeMeta, TreeTopologySource,
+    BatchSink, BatchSource, CanonicalFloatBits, CellValue, ColumnSlice, Count, DataCoverage,
+    DataSource, GroupValue, NumericBound, OwnedValue, Read, SourceCapabilities, SubtreeCoverage,
+    TreeNodeMeta, TreeTopologySource, TypedValueKey,
 };
 pub use table_view::TableView;
 pub use tree::{ExpandDepth, Keep, TreeExpansionState, TreeIndex, VisibleTreeNode, flatten_tree};
 pub use units::{
-    BorderEdges, LocalRect, PhysicalRect, PinZone, SUBPX_PER_PX, ScaleQ16, SortDirection, SubPx,
-    VerticalBand,
+    BorderEdges, LayoutDirection, LocalRect, PhysicalRect, PinZone, ResizeEdge, SUBPX_PER_PX,
+    ScaleQ16, SortDirection, SubPx, VerticalBand,
 };
 
 #[cfg(test)]

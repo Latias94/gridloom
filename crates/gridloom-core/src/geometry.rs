@@ -7,7 +7,7 @@ use crate::axis::RowAxis;
 use crate::column::{CompiledHeaders, HeaderKind, HeaderSpan, SolvedColumns};
 use crate::error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError};
 use crate::id::{ColId, DisplayKey, FrameToken, RecordVersion, RowId, ViewRank};
-use crate::pipeline::PreparedView;
+use crate::pipeline::{PreparedView, validate_frame_lease};
 use crate::selection::CellRange;
 use crate::source::DataSource;
 use crate::units::{
@@ -822,6 +822,7 @@ pub fn project_into_with_view_and_selections<'b>(
             || vt.source != input.token.source
             || vt.data_rev != input.token.data_rev
             || vt.topology_rev != input.token.topology_rev
+            || vt.semantic_rev != input.token.semantic_rev
             || vt.view_epoch != input.token.view_epoch
             || view.row_count() != input.rows.len()
         {
@@ -1171,19 +1172,7 @@ pub fn resolve_hit(
     if token != current_token {
         return Err(PlanError::StaleFrameToken);
     }
-    let actual = source.source_id();
-    if actual != token.source {
-        return Err(PlanError::SourceMismatch {
-            expected: token.source,
-            actual,
-        });
-    }
-    let topo_rev = source
-        .topology()
-        .map_or(0, crate::source::TreeTopologySource::topology_revision);
-    if source.revision() != token.data_rev || topo_rev != token.topology_rev {
-        return Err(PlanError::StaleFrameToken);
-    }
+    validate_frame_lease(token, source)?;
     let row = match key {
         Some(DisplayKey::Data(occurrence)) => match source.topology() {
             Some(topology) => topology.node(occurrence).value().map(|node| node.row),
@@ -1192,7 +1181,7 @@ pub fn resolve_hit(
         None if identity_mode == RowIdentityMode::IdentityFlat && source.topology().is_none() => {
             source.row_at(rank.0).value()
         }
-        Some(DisplayKey::Group(_) | DisplayKey::Gap { .. }) | None => None,
+        Some(DisplayKey::Group(_) | DisplayKey::Summary(_) | DisplayKey::Gap { .. }) | None => None,
     };
     Ok(row.and_then(|row_id| {
         let version = source.record_version(row_id).value()?;
@@ -1213,7 +1202,7 @@ mod tests {
         ColumnDef, ColumnFlags, ColumnGroup, ColumnGroupChild, WidthPolicy, compile_headers,
         solve_column_widths,
     };
-    use crate::id::{FieldId, GroupId, HeaderId, OccurrenceId, RouteId, SourceId};
+    use crate::id::{FieldId, GroupId, HeaderId, OccurrenceId, PageRoute, SourceId};
     use crate::source::{
         CellValue, Count, Read, SourceCapabilities, SubtreeCoverage, TreeNodeMeta,
         TreeTopologySource,
@@ -1224,6 +1213,7 @@ mod tests {
         source: SourceId(7),
         data_rev: 12,
         topology_rev: 0,
+        semantic_rev: 0,
         view_epoch: 3,
         layout_epoch: 5,
         frame_id: 9,
@@ -1752,13 +1742,13 @@ mod tests {
         fn root_count(&self) -> Count {
             Count::Exact(1)
         }
-        fn root_at(&self, index: u32) -> Read<TreeNodeMeta> {
-            self.occurrence_at(index)
+        fn root_at(&self, index: u64) -> Read<TreeNodeMeta> {
+            u32::try_from(index).map_or(Read::Missing, |slot| self.occurrence_at(slot))
         }
         fn child_count(&self, _: OccurrenceId) -> Count {
             Count::Exact(0)
         }
-        fn child_at(&self, _: OccurrenceId, _: u32) -> Read<TreeNodeMeta> {
+        fn child_at(&self, _: OccurrenceId, _: u64) -> Read<TreeNodeMeta> {
             Read::Missing
         }
         fn node(&self, occurrence: OccurrenceId) -> Read<TreeNodeMeta> {
@@ -1831,7 +1821,7 @@ mod tests {
         let gap = DisplayKey::Gap {
             source: TOKEN.source,
             query_epoch: 0,
-            route: RouteId(1),
+            route: PageRoute::TreeRoots,
             ordinal: 0,
         };
         assert_eq!(resolve_hit(&lease, body_hit(Some(gap), 0), TOKEN), Ok(None));

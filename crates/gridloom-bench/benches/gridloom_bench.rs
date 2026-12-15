@@ -33,6 +33,7 @@ fn bench_projection_and_hit_1m_x_200(c: &mut Criterion) {
         source: SourceId(1),
         data_rev: 1,
         topology_rev: 0,
+        semantic_rev: 0,
         view_epoch: 1,
         layout_epoch: 1,
         frame_id: 1,

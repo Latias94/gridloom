@@ -7,7 +7,7 @@ use core::ops::BitOr;
 
 use crate::error::{GridError, OverflowError, TopologyError};
 use crate::id::{ColId, FieldId, HeaderId};
-use crate::units::{PinZone, SubPx};
+use crate::units::{LayoutDirection, PinZone, SubPx};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WidthPolicy {
@@ -260,6 +260,33 @@ pub struct SolvedColumns {
 impl SolvedColumns {
     pub fn col_index_by_id(&self, id: ColId) -> Option<usize> {
         self.cols.iter().position(|column| column.col_id == id)
+    }
+
+    /// Maps logical pane order to physical left-to-right order in constant time.
+    pub fn display_to_visual(
+        &self,
+        display_col: usize,
+        direction: LayoutDirection,
+    ) -> Option<usize> {
+        if display_col >= self.cols.len() {
+            return None;
+        }
+        if direction == LayoutDirection::Rtl
+            && (self.left_count..self.center_end).contains(&display_col)
+        {
+            Some(self.left_count + (self.center_end - 1 - display_col))
+        } else {
+            Some(display_col)
+        }
+    }
+
+    /// Maps physical left-to-right order to logical pane order in constant time.
+    pub fn visual_to_display(
+        &self,
+        visual_col: usize,
+        direction: LayoutDirection,
+    ) -> Option<usize> {
+        self.display_to_visual(visual_col, direction)
     }
 }
 
@@ -550,6 +577,91 @@ mod tests {
 
     fn widths(layout: &SolvedColumns) -> Vec<u32> {
         layout.cols.iter().map(|col| col.width_subpx).collect()
+    }
+
+    #[test]
+    fn visual_indices_mirror_only_the_effective_center_pane() {
+        let pins = [
+            PinZone::Center,
+            PinZone::Left,
+            PinZone::Right,
+            PinZone::Center,
+            PinZone::Left,
+        ];
+        let columns: Vec<_> = pins
+            .into_iter()
+            .enumerate()
+            .map(|(id, pin)| ColumnDef {
+                pin,
+                pin_priority: u16::from(pin == PinZone::Left),
+                width: WidthPolicy::Fixed(20),
+                ..flex(id as u32, 1, 10, 50)
+            })
+            .collect();
+        let solved = solve_column_widths(&columns, 100, 50, &[]).unwrap();
+        // The right pin is demoted and joins the two logical center columns.
+        assert_eq!((solved.left_count, solved.center_end), (2, 5));
+        for (display, visual) in [0, 1, 4, 3, 2].into_iter().enumerate() {
+            assert_eq!(
+                solved.display_to_visual(display, LayoutDirection::Rtl),
+                Some(visual)
+            );
+            assert_eq!(
+                solved.visual_to_display(visual, LayoutDirection::Rtl),
+                Some(display)
+            );
+            assert_eq!(
+                solved.display_to_visual(display, LayoutDirection::Ltr),
+                Some(display)
+            );
+        }
+        assert_eq!(solved.display_to_visual(5, LayoutDirection::Rtl), None);
+        assert_eq!(
+            solved.visual_to_display(usize::MAX, LayoutDirection::Ltr),
+            None
+        );
+    }
+
+    #[test]
+    fn relative_moves_translate_visual_slots_into_schema_order() {
+        let mut columns: Vec<_> = (0..6)
+            .map(|id| ColumnDef {
+                width: WidthPolicy::Fixed(100),
+                ..flex(id, 1, 1, 100)
+            })
+            .collect();
+        columns[1].pin = PinZone::Left;
+        columns[4].pin = PinZone::Left;
+        columns[3].pin = PinZone::Right;
+        columns[2].visible = false;
+        let mut grid = crate::GridEngine::new(columns, 10).unwrap();
+        let order = |grid: &crate::GridEngine, direction| {
+            let solved = grid.solved_columns();
+            (0..solved.cols.len())
+                .map(|visual| {
+                    let display = solved.visual_to_display(visual, direction).unwrap();
+                    solved.cols[display].col_id.0
+                })
+                .collect::<Vec<_>>()
+        };
+
+        grid.move_column_relative(ColId(0), ColId(5), true, LayoutDirection::Rtl)
+            .unwrap();
+        assert_eq!(order(&grid, LayoutDirection::Rtl), [1, 4, 0, 5, 3]);
+        grid.move_column_relative(ColId(0), ColId(5), true, LayoutDirection::Ltr)
+            .unwrap();
+        assert_eq!(order(&grid, LayoutDirection::Ltr), [1, 4, 0, 5, 3]);
+        grid.move_column_relative(ColId(1), ColId(4), false, LayoutDirection::Rtl)
+            .unwrap();
+        assert_eq!(order(&grid, LayoutDirection::Rtl), [4, 1, 5, 0, 3]);
+        let before = grid.epochs();
+        for target in [ColId(2), ColId(3), ColId(99)] {
+            assert_eq!(
+                grid.move_column_relative(ColId(0), target, true, LayoutDirection::Rtl),
+                Err(GridError::InvalidInput)
+            );
+        }
+        assert_eq!(grid.epochs(), before);
     }
 
     #[test]
