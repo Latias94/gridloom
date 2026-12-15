@@ -246,13 +246,24 @@ impl PreparedView {
     }
 
     /// Reports membership in the committed direct-match set, independent of folding.
-    /// Unmaterialized identity-flat rows require a read lease to establish membership.
+    /// Unmaterialized identity-flat rows and non-resident remote-tree rows return
+    /// [`MatchMembership::Unknown`] rather than [`MatchMembership::NotMatched`].
     pub fn row_membership(&self, row: RowId) -> MatchMembership {
-        let matches = match &self.rows {
-            PreparedRows::RemoteTree(tree) => Some(tree.direct_match_rows.as_slice()),
-            _ => self.direct_match_rows.as_deref(),
-        };
-        if let Some(rows) = matches {
+        if let PreparedRows::RemoteTree(tree) = &self.rows {
+            return if tree.direct_match_rows.binary_search(&row).is_ok()
+                || self
+                    .body
+                    .top
+                    .iter()
+                    .chain(&self.body.bottom)
+                    .any(|info| info.direct_match && info.row == Some(row))
+            {
+                MatchMembership::Matched
+            } else {
+                MatchMembership::Unknown
+            };
+        }
+        if let Some(rows) = self.direct_match_rows.as_deref() {
             return if rows.binary_search(&row).is_ok() {
                 MatchMembership::Matched
             } else {

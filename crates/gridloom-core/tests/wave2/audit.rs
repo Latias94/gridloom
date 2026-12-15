@@ -231,6 +231,103 @@ fn remote_tree_residency_shift_invalidates_ranges_without_changing_paging_scope(
 }
 
 #[test]
+fn remote_tree_non_resident_row_toggle_refuses_unknown_membership_under_select_all() {
+    let first_page = Topology::new(
+        false,
+        Count::Exact(2),
+        vec![node(0, 10, 1, None), node(0, 11, 2, Some(10))],
+    );
+    let second_page = Topology::new(
+        false,
+        Count::Exact(2),
+        vec![node(1, 20, 3, None), node(0, 21, 4, Some(20))],
+    );
+    let mut source = FixtureSource::local((1..=4).map(|value| vec![CellValue::Int(value)]));
+    source.caps = SourceCapabilities::remote_paged();
+    source.topology = Some(&first_page);
+    let columns = vec![ColumnDef {
+        id: ColId(1),
+        field: GROUP,
+        width: WidthPolicy::Fixed(100 * SUBPX_PER_PX),
+        min_subpx: 1,
+        max_subpx: 200 * SUBPX_PER_PX,
+        pin: PinZone::Center,
+        visible: true,
+        pin_priority: 0,
+        flags: ColumnFlags::NONE,
+        format_id: 0,
+        compare_id: 0,
+        editor_id: None,
+    }];
+    let mut grid = GridEngine::new(columns, 20 * SUBPX_PER_PX)
+        .unwrap()
+        .with_tree_expand_depth(ExpandDepth::All);
+    let mut effects = EffectQueue::new(8);
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    let query_epoch = view.query_epoch();
+    let _ = grid
+        .reduce(
+            Input::KeyDown {
+                key: KeyCode::SelectAll,
+                modifiers: Modifiers::default(),
+                ime_composing: false,
+            },
+            HitHint::Empty,
+            &mut effects,
+        )
+        .unwrap();
+    assert!(grid.is_row_selected(RowId(1)));
+
+    // Shift to the second resident window with identical backend revisions (query_epoch preserved).
+    source.topology = Some(&second_page);
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(view.query_epoch(), query_epoch);
+    assert_eq!(
+        view.row_membership(RowId(1)),
+        gridloom_core::MatchMembership::Unknown
+    );
+    assert_eq!(
+        view.row_membership(RowId(3)),
+        gridloom_core::MatchMembership::Matched
+    );
+
+    // Non-resident RowId(1) must be refused by both toggle APIs without mutating selection state.
+    assert!(!grid.toggle_row_selection(RowId(1)));
+    assert!(
+        !grid
+            .toggle_row_selection_with_source(&source, RowId(1))
+            .unwrap()
+    );
+    assert!(grid.interaction().selection.selected_rows.is_empty());
+    assert!(
+        grid.interaction()
+            .selection
+            .all_matching
+            .as_ref()
+            .unwrap()
+            .exclusions
+            .is_empty()
+    );
+
+    // Resident RowId(3) can still be excluded cleanly.
+    assert!(
+        grid.toggle_row_selection_with_source(&source, RowId(3))
+            .unwrap()
+    );
+    assert!(!grid.is_row_selected(RowId(3)));
+    assert!(grid.interaction().selection.selected_rows.is_empty());
+
+    // Returning to the first window keeps RowId(1) selected (never leaked into selected_rows)
+    // and now allows excluding it cleanly.
+    source.topology = Some(&first_page);
+    grid.prepare(&source, &mut effects).unwrap();
+    assert!(grid.is_row_selected(RowId(1)));
+    assert!(grid.toggle_row_selection(RowId(1)));
+    assert!(!grid.is_row_selected(RowId(1)));
+    assert!(grid.interaction().selection.selected_rows.is_empty());
+}
+
+#[test]
 fn remote_select_all_uses_committed_direct_marks_even_for_hidden_residents() {
     let mut topology = Topology::new(
         false,

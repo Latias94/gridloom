@@ -346,6 +346,12 @@ impl SelectionModel {
         }
     }
 
+    pub(crate) fn has_active_all_matching(&self, source: SourceId, query_epoch: u64) -> bool {
+        self.all_matching
+            .as_ref()
+            .is_some_and(|all| all.source == source && all.query_epoch == query_epoch)
+    }
+
     pub(crate) fn toggle_row_membership(
         &mut self,
         row: RowId,
@@ -353,7 +359,9 @@ impl SelectionModel {
         query_epoch: u64,
         membership: MatchMembership,
     ) -> bool {
-        if membership == MatchMembership::Unknown && self.all_matching.is_some() {
+        if membership == MatchMembership::Unknown
+            && self.has_active_all_matching(source, query_epoch)
+        {
             return false;
         }
         self.toggle_row_selection(

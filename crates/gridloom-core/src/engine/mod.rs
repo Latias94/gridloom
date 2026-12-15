@@ -422,18 +422,24 @@ impl GridEngine {
         let Some(row) = info.row else {
             return Ok(false);
         };
-        self.interaction.selection.toggle_row_selection(
+        let membership = if info.direct_match {
+            MatchMembership::Matched
+        } else {
+            view.row_membership(row)
+        };
+        Ok(self.interaction.selection.toggle_row_membership(
             row,
             view.token().source,
             view.query_epoch(),
-            info.direct_match || view.is_direct_match_row(row),
-        );
-        Ok(true)
+            membership,
+        ))
     }
 
     /// Toggles selection by row identity under the committed read lease.
     /// For an unmaterialized identity-flat row, returns `Ok(false)` unless the lease can
-    /// locate and read that identity. Use [`Self::toggle_row_selection_at`] if the rank is known.
+    /// locate and read that identity. For a non-resident remote-tree row while select-all is
+    /// active, returns `Ok(false)` without mutating selection. Use [`Self::toggle_row_selection_at`]
+    /// if the rank is known.
     pub fn toggle_row_selection_with_source(
         &mut self,
         source: &dyn DataSource,
@@ -445,14 +451,22 @@ impl GridEngine {
         view.validate_lease(source)?;
         let mut membership = view.row_membership(row);
         if membership == MatchMembership::Unknown {
-            let key = DisplayKey::Data(OccurrenceId::from_flat_row(row));
-            let info = view
-                .locate_key_with_source(key, Some(source))
-                .and_then(|rank| view.row_info(rank, Some(source)));
-            if !info.is_some_and(|info| info.row == Some(row) && info.direct_match) {
+            if view.is_identity_flat() {
+                let key = DisplayKey::Data(OccurrenceId::from_flat_row(row));
+                let info = view
+                    .locate_key_with_source(key, Some(source))
+                    .and_then(|rank| view.row_info(rank, Some(source)));
+                if !info.is_some_and(|info| info.row == Some(row) && info.direct_match) {
+                    return Ok(false);
+                }
+                membership = MatchMembership::Matched;
+            } else if self
+                .interaction
+                .selection
+                .has_active_all_matching(view.token().source, view.query_epoch())
+            {
                 return Ok(false);
             }
-            membership = MatchMembership::Matched;
         }
         Ok(self.interaction.selection.toggle_row_membership(
             row,
