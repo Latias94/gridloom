@@ -23,6 +23,7 @@ use crate::id::{
 };
 use crate::pipeline::{
     CandidateExpansion, PinnedRowSpec, PreparedView, ViewEpochs, prepare_view_candidate,
+    remote_tree_segments_equal,
 };
 use crate::plan::{PageRequestTracker, QuerySpec};
 use crate::selection::FocusTarget;
@@ -146,25 +147,21 @@ pub(crate) struct BoundViewState {
     view_epoch: u64,
 }
 
-impl BoundViewState {
-    fn locate_occurrence_rank(
-        &self,
-        source: Option<&dyn DataSource>,
-        occurrence: OccurrenceId,
-    ) -> Option<ViewRank> {
-        locate_height_rank(&self.prepared, source, MeasureTarget::Data(occurrence))
-    }
+#[derive(Clone, Copy, Default)]
+struct ResidentOrdinals {
+    focus: Option<u64>,
+    edit: Option<u64>,
+}
 
+impl BoundViewState {
     fn focus_rank_with_source(
         &self,
         focus: FocusTarget,
         key: DisplayKey,
         source: &dyn DataSource,
     ) -> Option<ViewRank> {
-        self.prepared
-            .locate_key_with_source(key, Some(source))
-            .or_else(|| {
-                let (target, rank) = self.cached_focus_rank?;
+        self.cached_focus_rank
+            .and_then(|(target, rank)| {
                 (target == focus
                     && self.prepared.is_identity_flat()
                     && self
@@ -173,6 +170,7 @@ impl BoundViewState {
                         .is_some_and(|info| info.key == key))
                 .then_some(rank)
             })
+            .or_else(|| self.prepared.locate_key_with_source(key, Some(source)))
     }
 
     fn compute_scroll_anchor(
@@ -199,31 +197,55 @@ impl BoundViewState {
         self.scroll_anchor = self.compute_scroll_anchor(viewport, scroll_y, source);
     }
 
+    fn resident_ordinals(&self, ctx: CommitContext<'_>) -> ResidentOrdinals {
+        ResidentOrdinals {
+            focus: self.cached_focus_rank.and_then(|(target, rank)| {
+                (target == ctx.focus)
+                    .then(|| self.prepared.source_ordinal(rank))
+                    .flatten()
+            }),
+            edit: self.cached_edit_rank.and_then(|(session_id, rank)| {
+                (ctx.edit.is_some_and(|(active, _)| active == session_id))
+                    .then(|| self.prepared.source_ordinal(rank))
+                    .flatten()
+            }),
+        }
+    }
+
     fn refresh_resident_caches(
         &mut self,
         source: &dyn DataSource,
-        focus: FocusTarget,
-        edit: Option<(EditSessionId, OccurrenceId)>,
-    ) {
-        self.cached_edit_rank = None;
-        let focus_occ = match focus {
-            FocusTarget::Row(DisplayKey::Data(occ))
-            | FocusTarget::Cell {
-                key: DisplayKey::Data(occ),
-                ..
+        ctx: CommitContext<'_>,
+        ordinals: ResidentOrdinals,
+    ) -> FocusTarget {
+        let locate = |key, ordinal: Option<u64>| {
+            ordinal
+                .and_then(|ordinal| {
+                    self.prepared
+                        .locate_identity_at_ordinal(key, ordinal, source)
+                })
+                .or_else(|| self.prepared.locate_key_with_source(key, Some(source)))
+        };
+        self.cached_edit_rank = ctx.edit.and_then(|(session_id, occurrence)| {
+            locate(DisplayKey::Data(occurrence), ordinals.edit).map(|rank| (session_id, rank))
+        });
+        self.cached_focus_rank = match ctx.focus.display_key() {
+            Some(gap @ DisplayKey::Gap { .. }) => self
+                .prepared
+                .resolve_loaded_gap(gap, source)
+                .map(|(key, rank)| {
+                    let focus = match ctx.focus {
+                        FocusTarget::Cell { col, .. } => FocusTarget::Cell { key, col },
+                        _ => FocusTarget::Row(key),
+                    };
+                    (focus, rank)
+                }),
+            Some(key @ DisplayKey::Data(_)) => {
+                locate(key, ordinals.focus).map(|rank| (ctx.focus, rank))
             }
-            | FocusTarget::TreeChevron(occ) => Some(occ),
             _ => None,
         };
-        self.cached_focus_rank = focus_occ.and_then(|occ| {
-            self.focus_rank_with_source(focus, DisplayKey::Data(occ), source)
-                .map(|rank| (focus, rank))
-        });
-        if let Some((session_id, occ)) = edit
-            && let Some(rank) = self.locate_occurrence_rank(Some(source), occ)
-        {
-            self.cached_edit_rank = Some((session_id, rank));
-        }
+        self.cached_focus_rank.map_or(ctx.focus, |(focus, _)| focus)
     }
 }
 
@@ -690,17 +712,14 @@ impl BoundDataset {
         prepared.reconcile_epochs(previous);
         prepared.install_pins(source, ctx.pinned_rows[0], ctx.pinned_rows[1])?;
         let row_count = prepared.row_count();
-        let row_count_changed = previous.is_some_and(|prev| prev.row_count() != row_count);
-        let pins_changed = previous.is_some_and(|old| prepared.pin_order_changed(old));
-        let paging_changed =
-            previous.is_some_and(|old| prepared.paging_epoch() != old.paging_epoch());
-        let final_view_epoch = if (row_count_changed || pins_changed || paging_changed)
-            && next_view_epoch == prev_view_epoch
-        {
-            prev_view_epoch.saturating_add(1)
-        } else {
-            next_view_epoch
-        };
+        let visible_order_changed = next_view_epoch == prev_view_epoch
+            && previous.is_some_and(|prev| {
+                prev.row_count() != row_count
+                    || prepared.pin_order_changed(prev)
+                    || prepared.paging_epoch() != prev.paging_epoch()
+                    || !remote_tree_segments_equal(prev, &prepared)
+            });
+        let final_view_epoch = next_view_epoch.saturating_add(u64::from(visible_order_changed));
         prepared.set_view_epoch(final_view_epoch);
 
         let default_h = self.default_row_height_subpx();
@@ -767,15 +786,19 @@ impl BoundDataset {
         })
     }
 
-    /// Commits a pre-validated [`PreparedCandidate`] atomically and reconciles scroll anchoring.
+    /// Commits a pre-validated candidate, restores the scroll anchor, and returns reconciled focus.
     pub(crate) fn commit_prepared(
         &mut self,
         candidate: PreparedCandidate,
         source: &dyn DataSource,
         ctx: CommitContext<'_>,
         scroll_y: &mut SubPx,
-    ) -> &PreparedView {
+    ) -> FocusTarget {
         let default_h = self.default_row_height_subpx();
+        let ordinals = match self {
+            Self::Bound(bound) if !candidate.source_changed => bound.resident_ordinals(ctx),
+            _ => ResidentOrdinals::default(),
+        };
         let bound = if candidate.source_changed {
             // Atomic full replacement: physically impossible to leak any old-source field.
             let Self::Bound(previous) = self else {
@@ -861,11 +884,7 @@ impl BoundDataset {
             candidate.anchor,
         );
         bound.capture_scroll_anchor(ctx.viewport, *scroll_y, Some(source));
-        bound.refresh_resident_caches(source, ctx.focus, ctx.edit);
-        match self {
-            Self::Bound(b) => &b.prepared,
-            Self::Unbound(_) => unreachable!("just bound"),
-        }
+        bound.refresh_resident_caches(source, ctx, ordinals)
     }
 
     /// Collects up to 2 pinned resident ranks (focused row + active edit row) on the stack
@@ -880,12 +899,8 @@ impl BoundDataset {
         let Self::Bound(b) = self else {
             return (buf, 0);
         };
-        let focus_key = match focus {
-            FocusTarget::Row(key) | FocusTarget::Cell { key, .. } => Some(key),
-            FocusTarget::TreeChevron(occ) => Some(DisplayKey::Data(occ)),
-            FocusTarget::None | FocusTarget::Header(_) => None,
-        };
-        let focus_rank = focus_key
+        let focus_rank = focus
+            .display_key()
             .and_then(|key| b.prepared.locate_display_key(key))
             .or_else(|| {
                 b.cached_focus_rank.and_then(|(cached_target, rank)| {
@@ -927,21 +942,11 @@ impl BoundDataset {
         if let Some(src) = source {
             b.prepared.validate_lease(src)?;
         }
-        b.cached_focus_rank = None;
-        let focus_occ = match focus {
-            FocusTarget::Row(DisplayKey::Data(occ))
-            | FocusTarget::Cell {
-                key: DisplayKey::Data(occ),
-                ..
-            }
-            | FocusTarget::TreeChevron(occ) => Some(occ),
-            _ => None,
-        };
-        if let Some(occ) = focus_occ
-            && let Some(rank) = b.locate_occurrence_rank(source, occ)
-        {
-            b.cached_focus_rank = Some((focus, rank));
-        }
+        b.cached_focus_rank = focus
+            .display_key()
+            .filter(|key| key.is_writable())
+            .and_then(|key| b.prepared.locate_key_with_source(key, source))
+            .map(|rank| (focus, rank));
         Ok(())
     }
 

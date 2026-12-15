@@ -22,7 +22,9 @@ use crate::geometry::{
     project_into_with_view_and_selections, resolve_hit_for_field,
 };
 use crate::group::{DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner};
-use crate::id::{ColId, DisplayKey, EditSessionId, FrameToken, RowId, ViewRank, WriteTarget};
+use crate::id::{
+    ColId, DisplayKey, EditSessionId, FrameToken, OccurrenceId, RowId, ViewRank, WriteTarget,
+};
 use crate::interaction::{
     DirtyFlags, Effect, EffectQueue, HitHint, Input, InteractionState, ReduceContext,
 };
@@ -32,7 +34,7 @@ use crate::layout_state::{
 };
 use crate::pipeline::{PinnedRowSpec, PreparedView, RemoteTreeBudgets, ViewEpochs};
 use crate::plan::{PageRequestTracker, QuerySpec};
-use crate::selection::{CellRange, FocusTarget};
+use crate::selection::{CellRange, FocusTarget, MatchMembership};
 use crate::source::{DataSource, OwnedValue};
 use crate::tree::{ExpandDepth, TreeExpansionState};
 use crate::units::{LayoutDirection, PinZone, SUBPX_PER_PX, SubPx, VerticalBand};
@@ -379,7 +381,7 @@ impl GridEngine {
                     row,
                     view.token().source,
                     view.query_epoch(),
-                    view.is_direct_match_row(row) || (view.is_identity_flat() && info.direct_match),
+                    info.direct_match || view.is_direct_match_row(row),
                 )
             })
         }))
@@ -387,20 +389,77 @@ impl GridEngine {
 
     /// Toggles row-identity selection for `row` against the currently bound source.
     ///
-    /// Returns `false` if no source has been prepared yet.
+    /// Returns `false` without changing selection if no source has been prepared or
+    /// select-all is active and the row's membership is unknown. Use
+    /// [`Self::toggle_row_selection_at`] to resolve an unmaterialized row with a lease.
     pub fn toggle_row_selection(&mut self, row: RowId) -> bool {
-        let Some(view) = self.prepared() else {
+        let Some(view) = self.dataset.prepared() else {
             return false;
         };
-        let (source, epoch, direct_match) = (
+        self.interaction.selection.toggle_row_membership(
+            row,
             view.token().source,
             view.query_epoch(),
-            view.is_direct_match_row(row),
+            view.row_membership(row),
+        )
+    }
+
+    /// Toggles the row identity at `rank` under the committed read lease.
+    /// With select-all active, a matching row is toggled in the exclusions instead.
+    /// Returns `Ok(false)` if unbound or the rank has no loaded data row.
+    pub fn toggle_row_selection_at(
+        &mut self,
+        source: &dyn DataSource,
+        rank: ViewRank,
+    ) -> Result<bool, GridError> {
+        let Some(view) = self.dataset.prepared() else {
+            return Ok(false);
+        };
+        view.validate_lease(source)?;
+        let Some(info) = view.row_info(rank, Some(source)) else {
+            return Ok(false);
+        };
+        let Some(row) = info.row else {
+            return Ok(false);
+        };
+        self.interaction.selection.toggle_row_selection(
+            row,
+            view.token().source,
+            view.query_epoch(),
+            info.direct_match || view.is_direct_match_row(row),
         );
-        self.interaction
-            .selection
-            .toggle_row_selection(row, source, epoch, direct_match);
-        true
+        Ok(true)
+    }
+
+    /// Toggles selection by row identity under the committed read lease.
+    /// For an unmaterialized identity-flat row, returns `Ok(false)` unless the lease can
+    /// locate and read that identity. Use [`Self::toggle_row_selection_at`] if the rank is known.
+    pub fn toggle_row_selection_with_source(
+        &mut self,
+        source: &dyn DataSource,
+        row: RowId,
+    ) -> Result<bool, GridError> {
+        let Some(view) = self.dataset.prepared() else {
+            return Ok(false);
+        };
+        view.validate_lease(source)?;
+        let mut membership = view.row_membership(row);
+        if membership == MatchMembership::Unknown {
+            let key = DisplayKey::Data(OccurrenceId::from_flat_row(row));
+            let info = view
+                .locate_key_with_source(key, Some(source))
+                .and_then(|rank| view.row_info(rank, Some(source)));
+            if !info.is_some_and(|info| info.row == Some(row) && info.direct_match) {
+                return Ok(false);
+            }
+            membership = MatchMembership::Matched;
+        }
+        Ok(self.interaction.selection.toggle_row_membership(
+            row,
+            view.token().source,
+            view.query_epoch(),
+            membership,
+        ))
     }
 
     /// Starts a visual cell range selection synchronously against the engine's **current**
@@ -1141,7 +1200,7 @@ impl GridEngine {
                 } => self.prepared().is_some_and(|view| {
                     view.is_direct_match_row(row)
                         || (view.is_identity_flat()
-                            && key == DisplayKey::Data(crate::id::OccurrenceId::from_flat_row(row)))
+                            && key == DisplayKey::Data(OccurrenceId::from_flat_row(row)))
                 }),
                 _ => false,
             },

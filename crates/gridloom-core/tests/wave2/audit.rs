@@ -1,10 +1,11 @@
 use super::{AMOUNT, FixtureSource, GROUP, MATCH, Topology, engine, equals, group_at, node};
 use gridloom_core::{
-    Aggregation, CellValue, Count, CustomFilterId, DataCoverage, DataSource, DisplayKey,
-    EffectQueue, FilterExpr, FilterId, GridEngine, GridError, HitHint, Input, KeyCode,
-    MeasureTarget, MeasurementKey, Modifiers, OccurrenceId, OwnedValue, PageKey, PageRoute,
-    PlanError, RequestId, RowId, SortDirection, SortKeySpec, SortSpec, SourceCapabilities,
-    SourceId, StageExecutor, ViewRank,
+    Aggregation, CellRange, CellValue, ColId, ColumnDef, ColumnFlags, Count, CustomFilterId,
+    DataCoverage, DataSource, DisplayKey, EffectQueue, ExpandDepth, FilterExpr, FilterId,
+    GridEngine, GridError, HitHint, Input, KeyCode, MeasureTarget, MeasurementKey, Modifiers,
+    OccurrenceId, OwnedValue, PageKey, PageRoute, PinZone, PlanError, RequestId, RowId,
+    SUBPX_PER_PX, SortDirection, SortKeySpec, SortSpec, SourceCapabilities, SourceId,
+    StageExecutor, ViewRank, WidthPolicy,
 };
 
 fn select_all(grid: &mut GridEngine, effects: &mut EffectQueue) {
@@ -134,6 +135,98 @@ fn flat_gap_recovers_on_page_fill_but_not_across_remote_sort() {
     assert_eq!(
         view.row_info(rank, Some(&source)).unwrap().key,
         DisplayKey::Data(OccurrenceId(1))
+    );
+}
+
+#[test]
+fn remote_tree_residency_shift_invalidates_ranges_without_changing_paging_scope() {
+    let first_page = Topology::new(
+        false,
+        Count::Exact(2),
+        vec![node(0, 10, 1, None), node(0, 11, 2, Some(10))],
+    );
+    let second_page = Topology::new(
+        false,
+        Count::Exact(2),
+        vec![node(1, 20, 3, None), node(0, 21, 4, Some(20))],
+    );
+    let mut source = FixtureSource::local((1..=4).map(|value| vec![CellValue::Int(value)]));
+    source.caps = SourceCapabilities::remote_paged();
+    source.topology = Some(&first_page);
+    let columns = vec![ColumnDef {
+        id: ColId(1),
+        field: GROUP,
+        width: WidthPolicy::Fixed(100 * SUBPX_PER_PX),
+        min_subpx: 1,
+        max_subpx: 200 * SUBPX_PER_PX,
+        pin: PinZone::Center,
+        visible: true,
+        pin_priority: 0,
+        flags: ColumnFlags::NONE,
+        format_id: 0,
+        compare_id: 0,
+        editor_id: None,
+    }];
+    let mut grid = GridEngine::new(columns, 20 * SUBPX_PER_PX)
+        .unwrap()
+        .with_tree_expand_depth(ExpandDepth::All);
+    let mut effects = EffectQueue::new(4);
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    let before = view.token();
+    let gap = DisplayKey::Gap {
+        source: source.source,
+        paging_epoch: before.paging_epoch,
+        route: PageRoute::TreeRoots,
+        ordinal: 1,
+    };
+    assert_eq!(view.row_count(), 3);
+    assert_eq!(
+        view.display_key_at(ViewRank(0)),
+        Some(DisplayKey::Data(OccurrenceId(10)))
+    );
+    assert_eq!(
+        view.display_key_at(ViewRank(1)),
+        Some(DisplayKey::Data(OccurrenceId(11)))
+    );
+    assert_eq!(view.display_key_at(ViewRank(2)), Some(gap));
+    assert!(grid.begin_selection_range(0, 0, false));
+    assert!(grid.extend_selection_range(2, 0));
+    assert_eq!(
+        grid.interaction().selection.ranges.current,
+        Some(CellRange::from_corners(0, 0, 2, 0))
+    );
+
+    source.topology = Some(&second_page);
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(view.row_count(), 3);
+    assert_eq!(view.token().data_rev, before.data_rev);
+    assert_eq!(view.token().topology_rev, before.topology_rev);
+    assert_eq!(view.paging_epoch(), before.paging_epoch);
+    assert!(view.view_epoch() > before.view_epoch);
+    assert_eq!(
+        view.display_key_at(ViewRank(0)),
+        Some(DisplayKey::Gap {
+            source: source.source,
+            paging_epoch: before.paging_epoch,
+            route: PageRoute::TreeRoots,
+            ordinal: 0,
+        })
+    );
+    assert_eq!(view.locate_display_key(gap), Some(ViewRank(1)));
+    assert_eq!(
+        view.display_key_at(ViewRank(1)),
+        Some(DisplayKey::Data(OccurrenceId(20)))
+    );
+    assert_eq!(
+        view.display_key_at(ViewRank(2)),
+        Some(DisplayKey::Data(OccurrenceId(21)))
+    );
+    let view_epoch = view.view_epoch();
+    assert_eq!(grid.interaction().selection.ranges.current, None);
+    assert!(!grid.extend_selection_range(2, 0));
+    assert_eq!(
+        grid.prepare(&source, &mut effects).unwrap().view_epoch(),
+        view_epoch
     );
 }
 

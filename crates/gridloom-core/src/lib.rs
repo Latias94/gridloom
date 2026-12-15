@@ -168,8 +168,8 @@ pub use plan::{
     cmp_numeric, compare_read_cells, eval_filter,
 };
 pub use selection::{
-    AllMatchingSelection, CellRange, CompactSelection, FocusTarget, SelectionModel,
-    TreeSelectionScope, VisualRangeSelection,
+    AllMatchingSelection, CellRange, CompactSelection, FocusTarget, MatchMembership,
+    SelectionModel, TreeSelectionScope, VisualRangeSelection,
 };
 pub use source::{
     BatchSink, BatchSource, CanonicalFloatBits, CellValue, ColumnSlice, Count, DataCoverage,

@@ -426,7 +426,7 @@ impl GridEngine {
             .edit
             .as_ref()
             .map(|e| (e.session_id, e.origin.occurrence));
-        let _ = self.dataset.commit_prepared(
+        self.interaction.selection.focus = self.dataset.commit_prepared(
             candidate,
             source,
             CommitContext {

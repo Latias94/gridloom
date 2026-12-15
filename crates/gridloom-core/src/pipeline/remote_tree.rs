@@ -2,6 +2,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::PreparedView;
 use crate::error::{GridError, OverflowError, TopologyError};
 use crate::id::{OccurrenceId, PageRoute, RowId, Slot, ViewRank};
 use crate::source::{Count, TreeNodeMeta, TreeTopologySource};
@@ -37,6 +38,28 @@ pub enum RemoteTreeSegment {
         next_ordinal: u64,
         depth: u16,
     },
+}
+
+pub(crate) fn remote_tree_segments_equal(previous: &PreparedView, next: &PreparedView) -> bool {
+    use RemoteTreeSegment::Node;
+
+    match (previous.remote_tree_segments(), next.remote_tree_segments()) {
+        (Some(before), Some(after)) => {
+            before.len() == after.len()
+                && before
+                    .iter()
+                    .zip(after)
+                    .all(|(before, after)| match (before, after) {
+                        (Node(before), Node(after)) => {
+                            (before.occurrence, before.row, before.parent, before.depth)
+                                == (after.occurrence, after.row, after.parent, after.depth)
+                        }
+                        _ => before == after,
+                    })
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Default)]

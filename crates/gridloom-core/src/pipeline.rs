@@ -11,6 +11,7 @@ use core::cmp::Ordering;
 use body_map::BodyMap;
 pub use body_map::PinnedRowSpec;
 use grouping::{GroupInput, GroupRoot, GroupedRows, group_rows};
+pub(crate) use remote_tree::remote_tree_segments_equal;
 pub use remote_tree::{RemoteTreeBudgets, RemoteTreeSegment};
 use remote_tree::{RemoteTreeRows, prepare_remote_tree};
 
@@ -24,6 +25,7 @@ use crate::plan::{
     CompiledFilter, ExecutionPlan, FilterExpr, QuerySpec, SortKeySpec, SortSpec, StageExecutor,
     TriMatch, compare_read_cells,
 };
+use crate::selection::MatchMembership;
 use crate::source::{
     CellValue, Count, DataCoverage, DataSource, GroupValue, Read, TreeTopologySource,
 };
@@ -183,6 +185,7 @@ impl PreparedView {
         let semantic_changed = prev.token.semantic_rev != self.token.semantic_rev;
         let topology_changed = prev.token.topology_rev != self.token.topology_rev;
         let order_changed = prev.token.order_rev != self.token.order_rev;
+        let data_changed = prev.token.data_rev != self.token.data_rev;
         let source_changed = prev.token.source != self.token.source;
         let filter_changed = prev.query.filter != self.query.filter;
         let count_changed = count_proves_membership_change(prev.source_count, self.source_count);
@@ -192,9 +195,7 @@ impl PreparedView {
                 membership_rev_changed
                     || count_changed
                     || ((self.query.filter.is_some() || self.token.membership_rev.is_none())
-                        && (prev.token.data_rev != self.token.data_rev
-                            || topology_changed
-                            || order_changed))
+                        && (data_changed || topology_changed || order_changed))
             }
         };
         let changed = source_changed
@@ -214,6 +215,7 @@ impl PreparedView {
             || topology_changed
             || semantic_changed
             || order_changed
+            || (data_changed && (prev.token.order_rev.is_none() || self.token.order_rev.is_none()))
             || self.remote_routes_changed(prev);
         self.token.paging_epoch = prev
             .paging_epoch()
@@ -238,20 +240,36 @@ impl PreparedView {
         self.direct_matches.as_deref()
     }
 
-    /// Tests committed row membership, independent of folding. For identity-flat
-    /// views only materialized pins can be checked without the source lease.
+    /// Returns whether the row is confirmed as a direct match without a source lease.
     pub fn is_direct_match_row(&self, row: RowId) -> bool {
-        if let Some(rows) = &self.direct_match_rows {
-            return rows.binary_search(&row).is_ok();
+        self.row_membership(row) == MatchMembership::Matched
+    }
+
+    /// Reports membership in the committed direct-match set, independent of folding.
+    /// Unmaterialized identity-flat rows require a read lease to establish membership.
+    pub fn row_membership(&self, row: RowId) -> MatchMembership {
+        let matches = match &self.rows {
+            PreparedRows::RemoteTree(tree) => Some(tree.direct_match_rows.as_slice()),
+            _ => self.direct_match_rows.as_deref(),
+        };
+        if let Some(rows) = matches {
+            return if rows.binary_search(&row).is_ok() {
+                MatchMembership::Matched
+            } else {
+                MatchMembership::NotMatched
+            };
         }
-        if let PreparedRows::RemoteTree(tree) = &self.rows {
-            return tree.direct_match_rows.binary_search(&row).is_ok();
-        }
-        self.body
+        if self
+            .body
             .top
             .iter()
             .chain(&self.body.bottom)
             .any(|info| info.direct_match && info.row == Some(row))
+        {
+            MatchMembership::Matched
+        } else {
+            MatchMembership::Unknown
+        }
     }
 
     pub(crate) fn has_complete_analytics_membership(&self) -> bool {
@@ -515,6 +533,25 @@ impl PreparedView {
     ) -> Option<ViewRank> {
         self.body
             .visual_rank(key, || self.locate_raw_key(key, source))
+    }
+
+    pub(crate) fn resolve_loaded_gap(
+        &self,
+        gap: DisplayKey,
+        source: &dyn DataSource,
+    ) -> Option<(DisplayKey, ViewRank)> {
+        if !matches!(gap, DisplayKey::Gap { .. }) {
+            return None;
+        }
+        self.validate_lease(source).ok()?;
+        let raw_rank = self.locate_raw_key(gap, None)?;
+        let key = self.raw_row_info(raw_rank, Some(source))?.key;
+        if !key.is_writable() {
+            return None;
+        }
+        self.body
+            .visual_rank(key, || Some(raw_rank))
+            .map(|rank| (key, rank))
     }
 
     fn locate_raw_key(&self, key: DisplayKey, lease: Option<&dyn DataSource>) -> Option<ViewRank> {

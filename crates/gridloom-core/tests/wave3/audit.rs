@@ -4,14 +4,17 @@ use gridloom_core::{
     DuplicateTargetPolicy, Effect, EffectQueue, FieldId, FocusTarget, GestureFsm, GridEngine,
     GridError, HitHint, HitTarget, Input, KeyCode, LayoutDirection, Modifiers, OccurrenceId,
     PinnedRowSpec, PlanError, Read, RecordVersion, RowId, SUBPX_PER_PX, SourceCapabilities,
-    SourceId, SubPx, SyntheticRowPastePolicy, TsvDialect, VerticalBand, ViewRank, Viewport,
+    SourceId, SubPx, SummaryId, SyntheticRowPastePolicy, TsvDialect, VerticalBand, ViewRank,
+    Viewport,
 };
 use std::cell::Cell;
 
 struct FlatLease {
     rows: [RowId; 4],
-    order_rev: u64,
+    revision: u64,
+    order_rev: Option<u64>,
     membership_rev: u64,
+    unloaded: Option<u64>,
     reverse_lookup: bool,
     row_reads: Cell<usize>,
     version_reads: Cell<usize>,
@@ -21,8 +24,10 @@ impl Default for FlatLease {
     fn default() -> Self {
         Self {
             rows: [RowId(100), RowId(1), RowId(2), RowId(3)],
-            order_rev: 1,
+            revision: 1,
+            order_rev: Some(1),
             membership_rev: 1,
+            unloaded: None,
             reverse_lookup: false,
             row_reads: Cell::new(0),
             version_reads: Cell::new(0),
@@ -36,11 +41,11 @@ impl DataSource for FlatLease {
     }
 
     fn revision(&self) -> u64 {
-        1
+        self.revision
     }
 
     fn order_revision(&self) -> Option<u64> {
-        Some(self.order_rev)
+        self.order_rev
     }
 
     fn membership_revision(&self) -> Option<u64> {
@@ -60,6 +65,9 @@ impl DataSource for FlatLease {
 
     fn row_at(&self, ordinal: u64) -> Read<RowId> {
         self.row_reads.set(self.row_reads.get() + 1);
+        if self.unloaded == Some(ordinal) {
+            return Read::Missing;
+        }
         self.rows
             .get(ordinal as usize)
             .copied()
@@ -123,7 +131,7 @@ fn independent_structure_drift_rejects_identity_reads_before_resolving_the_row()
         source.version_reads.set(0);
         if order_changed {
             source.rows.swap(0, 1);
-            source.order_rev += 1;
+            source.order_rev = Some(2);
         } else {
             source.rows[0] = RowId(200);
             source.membership_rev += 1;
@@ -169,6 +177,39 @@ fn independent_structure_drift_rejects_identity_reads_before_resolving_the_row()
         assert_eq!(source.row_reads.get(), 0);
         assert_eq!(source.version_reads.get(), 0);
     }
+}
+
+#[test]
+fn same_count_reorder_without_order_revision_rejects_the_old_gap() {
+    let mut source = FlatLease {
+        order_rev: None,
+        unloaded: Some(0),
+        ..FlatLease::default()
+    };
+    let mut grid = engine(LayoutDirection::Ltr);
+    let mut effects = EffectQueue::new(8);
+    let rank = ViewRank(0);
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    let before = view.token();
+    let count = view.row_count();
+    let gap = view.row_info(rank, Some(&source)).unwrap().key;
+    assert!(matches!(gap, DisplayKey::Gap { .. }));
+    assert_eq!(view.locate_display_key(gap), Some(rank));
+    assert_eq!(before.order_rev, None);
+
+    source.rows.swap(0, 1);
+    source.unloaded = None;
+    source.revision += 1;
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(view.token().order_rev, None);
+    assert_eq!(view.row_count(), count);
+    assert_eq!(view.query_epoch(), before.query_epoch);
+    assert!(view.paging_epoch() > before.paging_epoch);
+    assert_eq!(view.locate_display_key(gap), None);
+    assert_eq!(
+        view.row_info(rank, Some(&source)).unwrap().row,
+        Some(RowId(1))
+    );
 }
 
 #[test]
@@ -242,6 +283,154 @@ fn identity_keyboard_focus_works_without_reverse_lookup() {
             assert_eq!(edit.target.field, FieldId(1));
             assert_eq!(edit.target.expected_version, RecordVersion(101));
         }
+    }
+}
+
+#[test]
+fn loaded_gap_upgrades_focus_for_keyboard_actions_only_in_the_same_paging_epoch() {
+    for (row_focus, reorder) in [(false, false), (true, false), (false, true)] {
+        let mut source = FlatLease {
+            unloaded: Some(0),
+            ..FlatLease::default()
+        };
+        let mut grid = engine(LayoutDirection::Ltr);
+        let mut effects = EffectQueue::new(8);
+        let paging_epoch = grid.prepare(&source, &mut effects).unwrap().paging_epoch();
+        let click = hint_at(&grid, &source, 120, 21);
+        let HitHint::Cell {
+            key: gap @ DisplayKey::Gap { .. },
+            row: None,
+            col_id,
+            ..
+        } = click
+        else {
+            panic!("expected an unloaded cell, got {click:?}");
+        };
+        grid.reduce(down(120), click, &mut effects).unwrap();
+        grid.reduce(up(120), click, &mut effects).unwrap();
+        assert_eq!(
+            grid.interaction().selection.focus,
+            FocusTarget::Cell {
+                key: gap,
+                col: col_id
+            }
+        );
+        if row_focus {
+            grid.set_focus(FocusTarget::Row(gap));
+        }
+        source.unloaded = None;
+        source.revision += 1;
+        if reorder {
+            source.rows.swap(0, 1);
+            source.order_rev = Some(2);
+        }
+        let view = grid.prepare(&source, &mut effects).unwrap();
+        if reorder {
+            assert!(view.paging_epoch() > paging_epoch);
+            assert_eq!(
+                grid.interaction().selection.focus,
+                FocusTarget::Cell {
+                    key: gap,
+                    col: col_id
+                }
+            );
+            assert_eq!(grid.focus_hit_hint(&source), Ok(HitHint::Empty));
+            continue;
+        }
+
+        assert_eq!(view.paging_epoch(), paging_epoch);
+        let key = DisplayKey::Data(OccurrenceId(100));
+        let expected = if row_focus {
+            FocusTarget::Row(key)
+        } else {
+            FocusTarget::Cell { key, col: col_id }
+        };
+        assert_eq!(grid.interaction().selection.focus, expected);
+        let hit = grid.focus_hit_hint(&source).unwrap();
+        assert!(matches!(
+            hit,
+            HitHint::Cell {
+                row: Some(RowId(100)),
+                rank: ViewRank(0),
+                editable: true,
+                ..
+            }
+        ));
+        effects.clear();
+        grid.reduce(key_down(KeyCode::Space, Modifiers::NONE), hit, &mut effects)
+            .unwrap();
+        assert!(grid.is_row_selected(RowId(100)));
+        if !row_focus {
+            grid.reduce(key_down(KeyCode::F2, Modifiers::NONE), hit, &mut effects)
+                .unwrap();
+            let edit = grid.interaction().edit.as_ref().unwrap();
+            assert_eq!(edit.target.row, RowId(100));
+            assert_eq!(edit.target.field, FieldId(1));
+            assert_eq!(edit.target.expected_version, RecordVersion(101));
+        }
+    }
+}
+
+#[test]
+fn identity_focus_and_edit_residents_follow_source_ordinal_across_a_new_top_pin() {
+    let source = FlatLease::default();
+    assert_eq!(source.locate_row(RowId(100)), None);
+    for edit_active in [false, true] {
+        let mut grid = engine(LayoutDirection::Ltr);
+        let mut effects = EffectQueue::new(8);
+        grid.prepare(&source, &mut effects).unwrap();
+        let click = hint_at(&grid, &source, 120, 21);
+        assert!(matches!(
+            click,
+            HitHint::Cell {
+                rank: ViewRank(0),
+                row: Some(RowId(100)),
+                ..
+            }
+        ));
+        grid.reduce(down(120), click, &mut effects).unwrap();
+        grid.reduce(up(120), click, &mut effects).unwrap();
+        if edit_active {
+            grid.reduce(key_down(KeyCode::F2, Modifiers::NONE), click, &mut effects)
+                .unwrap();
+            assert_eq!(
+                grid.interaction().edit.as_ref().unwrap().target.row,
+                RowId(100)
+            );
+            grid.set_focus(FocusTarget::None);
+        }
+
+        let summary = SummaryId(90);
+        grid.set_pinned_top_rows(vec![PinnedRowSpec::Summary(summary)]);
+        let view = grid.prepare(&source, &mut effects).unwrap();
+        assert_eq!(
+            view.display_key_at(ViewRank(0)),
+            Some(DisplayKey::Summary(summary))
+        );
+        let mut buffers = frame_buffers(&grid);
+        let snapshot = grid.project_into(&mut buffers).unwrap();
+        assert!(
+            snapshot
+                .rows
+                .iter()
+                .any(|row| row.rank == ViewRank(1) && row.pinned_resident)
+        );
+        if !edit_active {
+            let focus = grid.focus_hit_hint(&source).unwrap();
+            assert!(matches!(
+                focus,
+                HitHint::Cell {
+                    rank: ViewRank(1),
+                    row: Some(RowId(100)),
+                    ..
+                }
+            ));
+            grid.reduce(key_down(KeyCode::F2, Modifiers::NONE), focus, &mut effects)
+                .unwrap();
+        }
+        let edit = grid.interaction().edit.as_ref().unwrap();
+        assert_eq!(edit.target.row, RowId(100));
+        assert_eq!(edit.target.expected_version, RecordVersion(101));
     }
 }
 

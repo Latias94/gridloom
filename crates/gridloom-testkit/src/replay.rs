@@ -15,9 +15,9 @@ use gridloom::{OwnedTableSource, OwnedTreeSource};
 use gridloom_core::{
     CellPatch, CellValue, ColId, ColumnDef, DataSource, DisplayKey, EditPhase, EditSessionId,
     Effect, EffectQueue, FilterExpr, FilterId, FocusTarget, FrameBuffers, GridEngine,
-    GridViewSnapshot, HistoryOwner, HitHint, Input, KeyCode, Modifiers, OccurrenceId, OwnedValue,
-    PageRoute, PointerButton, PointerId, RequestId, RowBand, SortSpec, TxId, Viewport, WheelUnit,
-    WriteOutcome,
+    GridViewSnapshot, HeaderKind, HistoryOwner, HitHint, Input, KeyCode, Modifiers, OccurrenceId,
+    OwnedValue, PageRoute, PointerButton, PointerId, RequestId, RowBand, SortSpec, TxId, Viewport,
+    WheelUnit, WriteOutcome,
 };
 
 /// Host adapter simulation strategy.
@@ -173,25 +173,38 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
         + hasher.write_rows(snapshot.rows)
         + hasher.write_rows(snapshot.pinned_bottom_rows);
     let mut visible_cols = 0;
+    for split in snapshot.col_splits {
+        hasher.write_u64(split as u64);
+    }
     hasher.write_u64(snapshot.cols.len() as u64);
-    for c in snapshot.cols {
-        hasher.write_u64(u64::from(c.display_col));
-        hasher.write_u64(u64::from(c.visual_col));
-        hasher.write_u64(u64::from(c.col_id.0));
-        hasher.write_i32(c.phys_x0);
-        hasher.write_i32(c.phys_x1);
-        hasher.write_u64(u64::from(c.visible));
-        if c.visible {
+    for col in snapshot.cols {
+        hasher.write_u64(u64::from(col.display_col));
+        hasher.write_u64(u64::from(col.visual_col));
+        hasher.write_u64(u64::from(col.col_id.0));
+        hasher.write_u64(col.pin as u64);
+        hasher.write_i32(col.phys_x0);
+        hasher.write_i32(col.phys_x1);
+        hasher.write_u64(u64::from(col.visible));
+        if col.visible {
             visible_cols += 1;
         }
     }
     hasher.write_u64(snapshot.headers.len() as u64);
-    for h in snapshot.headers {
-        hasher.write_i32(h.phys_rect.x0);
-        hasher.write_i32(h.phys_rect.y0);
-        hasher.write_i32(h.phys_rect.x1);
-        hasher.write_i32(h.phys_rect.y1);
-        hasher.write_i64(h.sticky_label_x_subpx);
+    for header in snapshot.headers {
+        let (kind, id) = match header.kind {
+            HeaderKind::Group(id) => (0, id.0),
+            HeaderKind::Leaf(id) => (1, id.0),
+            HeaderKind::Placeholder(id) => (2, id.0),
+        };
+        hasher.write_u64(kind);
+        hasher.write_u64(u64::from(id));
+        hasher.write_u64(u64::from(header.depth));
+        hasher.write_u64(u64::from(header.row_span));
+        hasher.write_i32(header.phys_rect.x0);
+        hasher.write_i32(header.phys_rect.y0);
+        hasher.write_i32(header.phys_rect.x1);
+        hasher.write_i32(header.phys_rect.y1);
+        hasher.write_i64(header.sticky_label_x_subpx);
     }
     hasher.write_u64(snapshot.handles.len() as u64);
     for handle in snapshot.handles {
@@ -203,6 +216,8 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
     hasher.write_u64(snapshot.sticky.len() as u64);
     for sticky in snapshot.sticky {
         hasher.write_u64(sticky.group_id.0);
+        hasher.write_u64(sticky.rank.0);
+        hasher.write_u64(u64::from(sticky.depth));
         hasher.write_i32(sticky.phys_y0);
         hasher.write_i32(sticky.phys_y1);
     }

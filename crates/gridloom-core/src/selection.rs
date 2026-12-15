@@ -236,12 +236,30 @@ pub enum FocusTarget {
     TreeChevron(OccurrenceId),
 }
 
+impl FocusTarget {
+    pub(crate) const fn display_key(self) -> Option<DisplayKey> {
+        match self {
+            Self::Row(key) | Self::Cell { key, .. } => Some(key),
+            Self::TreeChevron(occ) => Some(DisplayKey::Data(occ)),
+            Self::None | Self::Header(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeSelectionScope {
     SelfOnly,
     AllDescendants,
     FilteredDescendants,
     VisibleDescendants,
+}
+
+/// Knowledge of a row's membership in the committed direct-match selection domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchMembership {
+    Matched,
+    NotMatched,
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,6 +344,25 @@ impl SelectionModel {
         } else if !self.selected_rows.remove(&row) {
             self.selected_rows.insert(row);
         }
+    }
+
+    pub(crate) fn toggle_row_membership(
+        &mut self,
+        row: RowId,
+        source: SourceId,
+        query_epoch: u64,
+        membership: MatchMembership,
+    ) -> bool {
+        if membership == MatchMembership::Unknown && self.all_matching.is_some() {
+            return false;
+        }
+        self.toggle_row_selection(
+            row,
+            source,
+            query_epoch,
+            membership == MatchMembership::Matched,
+        );
+        true
     }
 }
 
