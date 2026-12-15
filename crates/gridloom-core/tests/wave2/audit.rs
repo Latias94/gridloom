@@ -1,0 +1,511 @@
+use super::{AMOUNT, FixtureSource, GROUP, MATCH, Topology, engine, equals, group_at, node};
+use gridloom_core::{
+    Aggregation, CellValue, Count, CustomFilterId, DataCoverage, DataSource, DisplayKey,
+    EffectQueue, FilterExpr, FilterId, GridEngine, GridError, HitHint, Input, KeyCode,
+    MeasureTarget, MeasurementKey, Modifiers, OccurrenceId, OwnedValue, PageKey, PageRoute,
+    PlanError, RequestId, RowId, SortDirection, SortKeySpec, SortSpec, SourceCapabilities,
+    SourceId, StageExecutor, ViewRank,
+};
+
+fn select_all(grid: &mut GridEngine, effects: &mut EffectQueue) {
+    grid.reduce(
+        Input::KeyDown {
+            key: KeyCode::SelectAll,
+            modifiers: Modifiers::CTRL,
+            ime_composing: false,
+        },
+        HitHint::Empty,
+        effects,
+    )
+    .unwrap();
+    effects.clear();
+}
+
+fn measurement_key(source: SourceId, target: MeasureTarget) -> MeasurementKey {
+    MeasurementKey {
+        source,
+        target,
+        content_rev: 1,
+        width_sig: 0,
+        indent_level: 0,
+        font_rev: 0,
+        wrap_mode: 0,
+        scale_rev: 0,
+        request_gen: 1,
+    }
+}
+
+#[test]
+fn remote_tree_paging_context_rejects_replies_and_gaps_after_semantic_or_topology_drift() {
+    let topology = Topology::new(false, Count::Exact(2), vec![node(0, 10, 1, None)]);
+    let mut source = FixtureSource::local([vec![CellValue::Int(1)], vec![CellValue::Int(2)]]);
+    source.caps = SourceCapabilities::remote_paged();
+    source.topology = Some(&topology);
+    let mut grid = engine(20);
+    let mut effects = EffectQueue::new(4);
+    grid.set_sort(SortSpec::single(SortKeySpec {
+        compare_id: 1,
+        ..SortKeySpec::default()
+    }));
+    grid.prepare(&source, &mut effects).unwrap();
+    let mut changed_topology = topology.clone();
+    changed_topology.revision += 1;
+    for semantic_only in [true, false] {
+        let before = grid.epochs();
+        let gap = grid
+            .prepared()
+            .unwrap()
+            .display_key_at(ViewRank(1))
+            .unwrap();
+        let request = PageKey {
+            source: source.source,
+            paging_epoch: before.paging_epoch,
+            snapshot_rev: source.revision,
+            route: PageRoute::TreeRoots,
+            projection_hash: 1,
+            start: 1,
+            limit: 1,
+            request_id: RequestId(before.paging_epoch),
+        };
+        assert_eq!(
+            grid.prepared().unwrap().locate_display_key(gap),
+            Some(ViewRank(1))
+        );
+        grid.page_tracker_mut().register(request).unwrap();
+        if semantic_only {
+            source.semantic_revision += 1;
+        } else {
+            source.topology = Some(&changed_topology);
+        }
+        let view = grid.prepare(&source, &mut effects).unwrap();
+        assert_eq!(view.query_epoch(), before.query_epoch);
+        assert_eq!(view.plan().sort, StageExecutor::Remote);
+        assert_eq!(view.locate_display_key(gap), None);
+        let paging_epoch = view.paging_epoch();
+        assert!(paging_epoch > before.paging_epoch);
+        assert!(grid.page_tracker().is_empty());
+        assert!(!grid.page_tracker_mut().accept(
+            request,
+            source.source,
+            paging_epoch,
+            source.revision
+        ));
+    }
+}
+
+#[test]
+fn flat_gap_recovers_on_page_fill_but_not_across_remote_sort() {
+    let mut source = FixtureSource::local([vec![CellValue::Int(1)], vec![CellValue::Int(2)]]);
+    source.caps = SourceCapabilities::remote_paged();
+    source.unloaded = Some(1);
+    let mut grid = engine(20);
+    let mut effects = EffectQueue::new(4);
+    let rank = ViewRank(1);
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    let gap = view.row_info(rank, Some(&source)).unwrap().key;
+    let paging_epoch = view.paging_epoch();
+    let query_epoch = view.query_epoch();
+    assert!(matches!(
+        gap,
+        DisplayKey::Gap {
+            route: PageRoute::Flat,
+            ordinal: 1,
+            ..
+        }
+    ));
+    source.unloaded = None;
+    source.revision += 1;
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(view.paging_epoch(), paging_epoch);
+    assert_eq!(view.locate_display_key(gap), Some(rank));
+    assert_eq!(
+        view.row_info(rank, Some(&source)).unwrap().key,
+        DisplayKey::Data(OccurrenceId(2))
+    );
+    grid.set_sort(SortSpec::single(SortKeySpec {
+        direction: SortDirection::Descending,
+        ..SortKeySpec::default()
+    }));
+    source.rows.swap(0, 1);
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(view.query_epoch(), query_epoch);
+    assert!(view.paging_epoch() > paging_epoch);
+    assert_eq!(view.locate_display_key(gap), None);
+    assert_eq!(
+        view.row_info(rank, Some(&source)).unwrap().key,
+        DisplayKey::Data(OccurrenceId(1))
+    );
+}
+
+#[test]
+fn remote_select_all_uses_committed_direct_marks_even_for_hidden_residents() {
+    let mut topology = Topology::new(
+        false,
+        Count::Exact(1),
+        vec![node(0, 10, 1, None), node(0, 20, 2, Some(10))],
+    );
+    topology.direct_matches.push(OccurrenceId(20));
+    let mut source =
+        FixtureSource::local([vec![CellValue::Bool(false)], vec![CellValue::Bool(true)]]);
+    source.topology = Some(&topology);
+    source.caps = SourceCapabilities {
+        ancestor_closure: true,
+        ..SourceCapabilities::remote_paged()
+    };
+    let mut grid = engine(20);
+    let mut effects = EffectQueue::new(4);
+    grid.set_filter(Some((FilterId(1), equals(GROUP, CellValue::Bool(true)))));
+    grid.set_expanded(OccurrenceId(10), false);
+    let view = grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(view.row_count(), 1);
+    assert!(view.is_direct_match_row(RowId(2)));
+    select_all(&mut grid, &mut effects);
+    assert!(!grid.is_row_selected(RowId(1)));
+    assert!(grid.is_row_selected(RowId(2)));
+    assert!(!grid.is_row_selected(RowId(3)));
+}
+
+#[test]
+fn comparator_semantics_preserve_builtin_filter_selection_but_custom_filter_changes_invalidate_it()
+{
+    let mut source = FixtureSource::local(vec![vec![CellValue::Bool(true)]; 2]);
+    let mut grid = engine(20);
+    let mut effects = EffectQueue::new(4);
+    grid.set_sort(SortSpec::single(SortKeySpec {
+        compare_id: 1,
+        ..SortKeySpec::default()
+    }));
+    grid.set_filter(Some((FilterId(1), equals(GROUP, CellValue::Bool(true)))));
+    assert_eq!(
+        grid.prepare(&source, &mut effects)
+            .unwrap()
+            .row_id_at(ViewRank(0)),
+        Some(RowId(1))
+    );
+    select_all(&mut grid, &mut effects);
+    assert!(grid.toggle_row_selection(RowId(1)));
+    let epoch = grid.epochs().query_epoch;
+    source.semantic_revision += 1;
+    assert_eq!(
+        grid.prepare(&source, &mut effects)
+            .unwrap()
+            .row_id_at(ViewRank(0)),
+        Some(RowId(2))
+    );
+    assert_eq!(grid.epochs().query_epoch, epoch);
+    assert!(!grid.is_row_selected(RowId(1)));
+    assert!(grid.is_row_selected(RowId(2)));
+
+    grid.set_filter(Some((
+        FilterId(2),
+        FilterExpr::Not(Box::new(FilterExpr::Not(Box::new(FilterExpr::Custom {
+            id: CustomFilterId(1),
+            field: None,
+        })))),
+    )));
+    grid.prepare(&source, &mut effects).unwrap();
+    select_all(&mut grid, &mut effects);
+    let epoch = grid.epochs().query_epoch;
+    source.semantic_revision += 1;
+    grid.prepare(&source, &mut effects).unwrap();
+    assert!(grid.epochs().query_epoch > epoch);
+    assert!(grid.interaction().selection.all_matching.is_none());
+}
+
+#[test]
+fn duplicate_dag_occurrences_preserve_select_all_and_exclusions() {
+    let topology = Topology::new(
+        true,
+        Count::Exact(2),
+        vec![
+            node(0, 10, 1, None),
+            node(1, 20, 2, None),
+            node(0, 30, 3, Some(10)),
+        ],
+    );
+    let mut next_topology = topology.clone();
+    next_topology.nodes.push(node(0, 31, 3, Some(20)));
+    next_topology.revision += 1;
+    let mut source = FixtureSource::local(vec![vec![CellValue::Bool(true)]; 3]);
+    source.topology = Some(&topology);
+    let mut grid = engine(20);
+    let mut effects = EffectQueue::new(4);
+    grid.set_filter(Some((FilterId(1), equals(GROUP, CellValue::Bool(true)))));
+    assert_eq!(
+        grid.prepare(&source, &mut effects)
+            .unwrap()
+            .direct_matches()
+            .unwrap()
+            .len(),
+        3
+    );
+    select_all(&mut grid, &mut effects);
+    assert!(grid.toggle_row_selection(RowId(3)));
+    let epoch = grid.epochs().query_epoch;
+    source.topology = Some(&next_topology);
+    source.revision += 1;
+    assert_eq!(
+        grid.prepare(&source, &mut effects)
+            .unwrap()
+            .direct_matches()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(grid.epochs().query_epoch, epoch);
+    assert!(grid.is_row_selected(RowId(1)));
+    assert!(!grid.is_row_selected(RowId(3)));
+    source.rows[2].1[0] = CellValue::Bool(false);
+    source.revision += 1;
+    grid.prepare(&source, &mut effects).unwrap();
+    assert!(grid.epochs().query_epoch > epoch);
+    assert!(grid.interaction().selection.all_matching.is_none());
+}
+
+fn assert_incomplete_analytics(
+    grid: &GridEngine,
+    source: &dyn DataSource,
+    group: gridloom_core::GroupId,
+) {
+    let requests = [(GROUP, Aggregation::CountRows)];
+    assert_eq!(
+        grid.group_aggregates(source, group, &requests),
+        Err(PlanError::IncompleteData)
+    );
+    assert_eq!(
+        grid.footer_aggregates(source, &requests),
+        Err(PlanError::IncompleteData)
+    );
+    assert_eq!(
+        grid.column_facets(source, GROUP),
+        Err(PlanError::IncompleteData)
+    );
+}
+
+#[test]
+fn analytics_reject_unknown_committed_filter_results_in_flat_and_tree_views() {
+    let topology = Topology::new(
+        true,
+        Count::Exact(2),
+        vec![node(0, 10, 1, None), node(1, 20, 2, None)],
+    );
+    for tree in [None, Some(&topology)] {
+        let mut source = FixtureSource::local(vec![vec![CellValue::Bool(true)]; 2]);
+        source.topology = tree;
+        let mut grid = engine(20);
+        grid.set_group_by(vec![GROUP]).unwrap();
+        grid.set_filter(Some((
+            FilterId(1),
+            FilterExpr::Custom {
+                id: CustomFilterId(2),
+                field: None,
+            },
+        )));
+        let view = grid.prepare(&source, &mut EffectQueue::new(4)).unwrap();
+        assert_eq!(view.direct_matches().unwrap().len(), 1);
+        assert_incomplete_analytics(&grid, &source, group_at(&grid, 0));
+    }
+}
+
+#[test]
+fn facets_reject_unknown_exposed_by_removing_the_target_conjunct() {
+    let source = FixtureSource::local(vec![vec![CellValue::Bool(true)]; 2]);
+    let mut grid = engine(20);
+    let mut effects = EffectQueue::new(4);
+    let unknown = FilterExpr::Custom {
+        id: CustomFilterId(2),
+        field: None,
+    };
+    let excluded = equals(GROUP, CellValue::Bool(false));
+    let false_for_second = FilterExpr::Custom {
+        id: CustomFilterId(1),
+        field: Some(MATCH),
+    };
+    grid.set_filter(Some((
+        FilterId(1),
+        FilterExpr::And(vec![unknown.clone(), excluded.clone()]),
+    )));
+    grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(
+        grid.footer_aggregates(&source, &[(GROUP, Aggregation::CountRows)])
+            .unwrap(),
+        [OwnedValue::UInt(0)]
+    );
+    assert_eq!(
+        grid.column_facets(&source, GROUP),
+        Err(PlanError::IncompleteData)
+    );
+    grid.set_filter(Some((
+        FilterId(2),
+        FilterExpr::And(vec![unknown, excluded, false_for_second]),
+    )));
+    grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(
+        grid.column_facets(&source, GROUP).unwrap().unique_counts,
+        [(
+            gridloom_core::TypedValueKey::Bool(true),
+            OwnedValue::Bool(true),
+            1
+        )]
+    );
+}
+
+#[test]
+fn analytics_require_live_coverage_and_topology_even_with_a_valid_lease() {
+    let topology = Topology::new(true, Count::Exact(1), vec![node(0, 10, 1, None)]);
+    let mut incomplete = topology.clone();
+    incomplete.complete = false;
+    let mut source = FixtureSource::local([vec![CellValue::Int(1)]]);
+    source.topology = Some(&topology);
+    let mut grid = engine(20);
+    let mut effects = EffectQueue::new(4);
+    grid.set_group_by(vec![GROUP]).unwrap();
+    grid.prepare(&source, &mut effects).unwrap();
+    let group = group_at(&grid, 0);
+    assert_eq!(
+        grid.group_aggregates(&source, group, &[(GROUP, Aggregation::CountRows)])
+            .unwrap(),
+        [OwnedValue::UInt(1)]
+    );
+    source.caps.coverage = DataCoverage::Windowed;
+    assert_eq!(grid.prepared().unwrap().validate_lease(&source), Ok(()));
+    assert_incomplete_analytics(&grid, &source, group);
+    source.caps.coverage = DataCoverage::Complete;
+    source.topology = Some(&incomplete);
+    assert_eq!(grid.prepared().unwrap().validate_lease(&source), Ok(()));
+    assert_incomplete_analytics(&grid, &source, group);
+}
+
+#[test]
+fn mixed_sum_cancels_exact_integer_and_float_parts_without_losing_low_bits() {
+    use CellValue::{Float, Int, UInt};
+    let source = FixtureSource::local([
+        vec![
+            UInt(9_007_199_254_740_993),
+            UInt(9_007_199_254_740_993),
+            Int(-9_007_199_254_740_993),
+        ],
+        vec![
+            Int(-9_007_199_254_740_992),
+            Float(-9_007_199_254_740_992.0),
+            Float(9_007_199_254_740_992.0),
+        ],
+        vec![Float(0.0); 3],
+    ]);
+    let mut grid = engine(20);
+    grid.prepare(&source, &mut EffectQueue::new(4)).unwrap();
+    assert_eq!(
+        grid.footer_aggregates(
+            &source,
+            &[
+                (GROUP, Aggregation::Sum),
+                (super::SUBGROUP, Aggregation::Sum),
+                (AMOUNT, Aggregation::Sum)
+            ]
+        )
+        .unwrap(),
+        [
+            OwnedValue::Float(1.0),
+            OwnedValue::Float(1.0),
+            OwnedValue::Float(-1.0)
+        ]
+    );
+}
+
+#[test]
+fn group_budget_is_reclaimed_after_all_ways_to_restore_the_default_expansion() {
+    for method in 0..3 {
+        let mut source = FixtureSource::local([vec![CellValue::Text("A")]]);
+        let mut grid = engine(20);
+        grid.set_group_budget(1);
+        grid.set_group_by(vec![GROUP]).unwrap();
+        let mut effects = EffectQueue::new(4);
+        grid.prepare(&source, &mut effects).unwrap();
+        let first = group_at(&grid, 0);
+        assert!(grid.set_group_expanded(first, false));
+        assert_eq!(grid.prepare(&source, &mut effects).unwrap().row_count(), 1);
+        source.rows[0].1[0] = CellValue::Text("B");
+        source.revision += 1;
+        assert_eq!(
+            grid.prepare(&source, &mut effects).unwrap_err(),
+            GridError::Plan(PlanError::GroupBudgetExceeded)
+        );
+        match method {
+            0 => assert!(grid.set_group_expanded(first, true)),
+            1 => assert!(grid.clear_override(first)),
+            _ => assert!(grid.clear_overrides()),
+        }
+        assert!(grid.group_expansion().is_expanded(first));
+        assert_eq!(grid.prepare(&source, &mut effects).unwrap().row_count(), 2);
+        assert_ne!(group_at(&grid, 0), first);
+        assert!(grid.group_path(first).is_none());
+    }
+}
+
+#[test]
+fn measurement_cap_applies_before_and_after_bind_and_resets_evicted_axis_heights() {
+    let mut source = FixtureSource::local(vec![vec![CellValue::Int(1)]; 4]);
+    let mut grid = engine(20).with_max_measured_entries(Some(2));
+    let key = |source, row| measurement_key(source, MeasureTarget::Data(OccurrenceId(row)));
+    let first = key(source.source, 1);
+    let second = key(source.source, 2);
+    assert!(grid.register_measurement_key(first));
+    assert!(grid.register_measurement_key(second));
+    assert!(!grid.register_measurement_key(key(source.source, 3)));
+    assert!(
+        grid.record_row_measurement(first, 30, true)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        grid.record_row_measurement(second, 40, true)
+            .unwrap()
+            .is_some()
+    );
+    let mut effects = EffectQueue::new(4);
+    grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(grid.row_axis().height_at(0), Some(30));
+    assert_eq!(grid.row_axis().height_at(1), Some(40));
+    assert!(!grid.register_measurement_key(key(source.source, 3)));
+    grid.set_max_measured_entries(Some(1));
+    assert_eq!(grid.record_row_measurement(second, 50, true).unwrap(), None);
+    grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(grid.row_axis().height_at(0), Some(30));
+    assert_eq!(grid.row_axis().height_at(1), Some(20));
+    source.source = SourceId(2);
+    grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(grid.row_axis().height_at(0), Some(20));
+    assert!(grid.register_measurement_key(key(source.source, 1)));
+    assert!(!grid.register_measurement_key(key(source.source, 2)));
+}
+
+#[test]
+fn evicted_groups_release_measurement_registrations_and_height_overrides() {
+    let mut source = FixtureSource::local([vec![CellValue::Text("A")]]);
+    let mut grid = engine(20).with_max_measured_entries(Some(1));
+    grid.set_group_budget(1);
+    grid.set_group_by(vec![GROUP]).unwrap();
+    let mut effects = EffectQueue::new(4);
+    grid.prepare(&source, &mut effects).unwrap();
+    let old_group = group_at(&grid, 0);
+    let key = |id| measurement_key(SourceId(1), MeasureTarget::Group(id));
+    let old_key = key(old_group);
+    assert!(grid.register_measurement_key(old_key));
+    assert!(
+        grid.record_row_measurement(old_key, 30, true)
+            .unwrap()
+            .is_some()
+    );
+    grid.set_row_height_override(old_key.target, 40).unwrap();
+    assert_eq!(grid.row_axis().height_at(0), Some(40));
+    source.rows[0].1[0] = CellValue::Text("B");
+    source.revision += 1;
+    grid.prepare(&source, &mut effects).unwrap();
+    assert_eq!(
+        grid.record_row_measurement(old_key, 35, true).unwrap(),
+        None
+    );
+    assert!(!grid.register_measurement_key(old_key));
+    assert_eq!(grid.row_axis().height_at(0), Some(20));
+    assert!(grid.register_measurement_key(key(group_at(&grid, 0))));
+}

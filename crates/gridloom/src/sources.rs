@@ -692,6 +692,12 @@ impl OwnedTreeSource {
 }
 
 impl TreeTopologySource for OwnedTreeSource {
+    fn is_complete(&self) -> bool {
+        self.nodes
+            .iter()
+            .all(|node| node.child_coverage == SubtreeCoverage::Complete)
+    }
+
     fn topology_revision(&self) -> u64 {
         self.topology_rev
     }

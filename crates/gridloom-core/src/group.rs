@@ -98,7 +98,7 @@ impl GroupInterner {
         expansion: &GroupExpansionState,
     ) -> Result<BTreeSet<GroupId>, PlanError> {
         let mut retained = BTreeSet::new();
-        for &id in self.pinned.iter().chain(expansion.overrides.keys()) {
+        for &id in self.pinned.iter().chain(&expansion.collapsed) {
             let mut next = Some(id);
             while let Some(id) = next {
                 let Some(node) = self.node(id) else { break };
@@ -179,16 +179,32 @@ pub(crate) fn group_path<'a>(
 
 #[derive(Clone, Debug, Default)]
 pub struct GroupExpansionState {
-    overrides: BTreeMap<GroupId, bool>,
+    collapsed: BTreeSet<GroupId>,
 }
 
 impl GroupExpansionState {
     pub fn is_expanded(&self, id: GroupId) -> bool {
-        self.overrides.get(&id).copied().unwrap_or(true)
+        !self.collapsed.contains(&id)
     }
 
     pub fn set_expanded(&mut self, id: GroupId, expanded: bool) -> bool {
-        self.overrides.insert(id, expanded) != Some(expanded)
+        if expanded {
+            self.clear_override(id)
+        } else {
+            self.collapsed.insert(id)
+        }
+    }
+
+    /// Restores the default expanded state for this group.
+    pub fn clear_override(&mut self, id: GroupId) -> bool {
+        self.collapsed.remove(&id)
+    }
+
+    /// Restores the default expanded state for all groups.
+    pub fn clear_overrides(&mut self) -> bool {
+        let changed = !self.collapsed.is_empty();
+        self.collapsed.clear();
+        changed
     }
 
     pub fn toggle(&mut self, id: GroupId) -> bool {

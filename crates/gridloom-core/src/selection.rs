@@ -297,14 +297,15 @@ impl SelectionModel {
         row: RowId,
         current_source: SourceId,
         current_query_epoch: u64,
+        direct_match: bool,
     ) -> bool {
-        self.all_matching
-            .as_ref()
-            .filter(|all| all.source == current_source && all.query_epoch == current_query_epoch)
-            .map_or_else(
-                || self.selected_rows.contains(&row),
-                |all| !all.exclusions.contains(&row),
-            )
+        self.selected_rows.contains(&row)
+            || (direct_match
+                && self.all_matching.as_ref().is_some_and(|all| {
+                    all.source == current_source
+                        && all.query_epoch == current_query_epoch
+                        && !all.exclusions.contains(&row)
+                }))
     }
 
     pub fn toggle_row_selection(
@@ -312,14 +313,18 @@ impl SelectionModel {
         row: RowId,
         current_source: SourceId,
         current_query_epoch: u64,
+        direct_match: bool,
     ) {
-        let selected_or_excluded = self
-            .all_matching
-            .as_mut()
-            .filter(|all| all.source == current_source && all.query_epoch == current_query_epoch)
-            .map_or(&mut self.selected_rows, |all| &mut all.exclusions);
-        if !selected_or_excluded.remove(&row) {
-            selected_or_excluded.insert(row);
+        if direct_match
+            && let Some(all) = self.all_matching.as_mut().filter(|all| {
+                all.source == current_source && all.query_epoch == current_query_epoch
+            })
+        {
+            if self.selected_rows.remove(&row) || !all.exclusions.remove(&row) {
+                all.exclusions.insert(row);
+            }
+        } else if !self.selected_rows.remove(&row) {
+            self.selected_rows.insert(row);
         }
     }
 }
@@ -443,13 +448,14 @@ mod tests {
         let source = SourceId(1);
         let row = RowId(123);
         model.select_all_matching(source, 5);
-        assert!(model.is_row_selected(row, source, 5));
-        assert!(!model.is_row_selected(row, source, 6));
-        assert!(!model.is_row_selected(row, SourceId(2), 5));
-        model.toggle_row_selection(row, source, 5);
-        assert!(!model.is_row_selected(row, source, 5));
-        model.toggle_row_selection(row, source, 5);
-        assert!(model.is_row_selected(row, source, 5));
+        assert!(model.is_row_selected(row, source, 5, true));
+        assert!(!model.is_row_selected(row, source, 5, false));
+        assert!(!model.is_row_selected(row, source, 6, true));
+        assert!(!model.is_row_selected(row, SourceId(2), 5, true));
+        model.toggle_row_selection(row, source, 5, true);
+        assert!(!model.is_row_selected(row, source, 5, true));
+        model.toggle_row_selection(row, source, 5, true);
+        assert!(model.is_row_selected(row, source, 5, true));
         model.focus = FocusTarget::Header(ColId(10));
         model.on_source_changed();
         assert_eq!(model, SelectionModel::default());

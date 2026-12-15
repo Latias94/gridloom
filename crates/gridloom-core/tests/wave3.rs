@@ -1,5 +1,8 @@
 use std::cell::Cell;
 
+#[path = "wave3/audit.rs"]
+mod audit;
+
 use gridloom_core::{
     AnchorMode, BorderEdges, BoundedStringSink, CellRange, CellValue, ColId, ColumnDef,
     ColumnFlags, Count, DataSource, DisplayKey, DuplicateTargetPolicy, Effect, EffectQueue,

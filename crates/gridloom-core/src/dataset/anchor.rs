@@ -65,7 +65,8 @@ impl AnchorViewport {
             .or_else(|| view.display_key_at(rank))?;
         let key = cached
             .filter(|old| {
-                view.is_identity_flat()
+                source.is_none()
+                    && view.is_identity_flat()
                     && matches!(key, DisplayKey::Gap { .. })
                     && old.rank == rank
                     && old.scroll_y == scroll_y
@@ -212,6 +213,12 @@ pub(super) fn resolve_in_previous(
     anchor: CapturedAnchor,
 ) -> Option<(ViewRank, CapturedAnchor)> {
     let resolve = |key| resolve_key(next, key, Some(source)).map(|rank| (rank, anchor));
+    if let Some(ordinal) = previous.source_ordinal(anchor.rank)
+        && let Some(rank) = next.locate_identity_at_ordinal(anchor.key, ordinal, source)
+        && next.visual_to_body(rank).is_some()
+    {
+        return Some((rank, anchor));
+    }
     if let Some(resolved) = resolve(anchor.key) {
         return Some(resolved);
     }

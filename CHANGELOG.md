@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0]
+
+- Exact mixed numeric comparison, Unicode lowercase text matching, and revisioned host comparators and predicates.
+- Adaptive sparse variable-height axes and bounded measurement registration; sticky group headers preserve scroll anchors as rows are measured or folded.
+- Bounded multi-level grouping, direct-match group and footer aggregates, and self-excluding column facets. Analytics reject incomplete coverage or unresolved filter membership.
+- Segmented remote trees with branch-local gaps and unknown tails. Paging generations fence stale replies and gaps independently of row-identity select-all and its exclusions.
+- RTL center-pane layout, pinned top and bottom data or summary rows, full-width group headers, and mouse and keyboard folding.
+- Field-scoped hit and paste versions, structure-validated frame leases, and explicit paste behavior for synthetic rows. Expanded dual-host, geometry-oracle, and zero-allocation regression coverage.
+
 ## [0.1.0] - 2026-12-15
 
 Initial public release of **Gridloom** (`gridloom-core` and `gridloom`), a pure-Rust `#![no_std] + alloc`, `#![forbid(unsafe_code)]` headless Data Grid and `TreeGrid` engine.
@@ -35,5 +44,6 @@ Initial public release of **Gridloom** (`gridloom-core` and `gridloom`), a pure-
 - **Verification & benchmarking workspace (`gridloom-testkit`, `gridloom-bench`):**
   - Linear and pixel-by-pixel DPI reference oracles, 10,000-frame 0-allocation `GlobalAlloc` gate, deterministic dual-host trace replay harness, `proptest` invariant suites, and Criterion microbenchmarks.
 
-[Unreleased]: https://github.com/Latias94/gridloom/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Latias94/gridloom/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Latias94/gridloom/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/gridloom/releases/tag/v0.1.0

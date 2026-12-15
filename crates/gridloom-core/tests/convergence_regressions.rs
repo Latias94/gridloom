@@ -572,9 +572,12 @@ fn convergence_occ_version_scope_source_ownership_and_linear_rebase() {
             instance_id: 1,
             source: SourceId(1),
             data_rev: 1,
+            order_rev: None,
+            membership_rev: None,
             topology_rev: 0,
             semantic_rev: 0,
             query_epoch: 1,
+            paging_epoch: 1,
             view_epoch: 1,
             layout_epoch: 1,
             frame_id: 1,
@@ -989,11 +992,7 @@ fn convergence_dataset_anchoring_tree_expand_and_gesture_focus() {
             &mut effects,
         )
         .unwrap();
-    assert!(ui_eng.interaction().selection.is_row_selected(
-        RowId(1),
-        src_tall.source_id(),
-        ui_eng.epochs().view_epoch
-    ));
+    assert!(ui_eng.is_row_selected(RowId(1)));
     assert!(matches!(
         ui_eng.interaction().selection.focus,
         FocusTarget::Cell { col: ColId(2), .. }

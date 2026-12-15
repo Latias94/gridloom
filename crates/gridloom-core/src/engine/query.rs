@@ -79,6 +79,20 @@ impl GridEngine {
         self.set_group_expanded(id, !self.group_expansion.is_expanded(id))
     }
 
+    /// Restores one group to its default expanded state on the next prepare.
+    pub fn clear_override(&mut self, id: GroupId) -> bool {
+        let changed = self.group_expansion.clear_override(id);
+        self.view_dirty |= changed;
+        changed
+    }
+
+    /// Restores all groups to their default expanded state on the next prepare.
+    pub fn clear_overrides(&mut self) -> bool {
+        let changed = self.group_expansion.clear_overrides();
+        self.view_dirty |= changed;
+        changed
+    }
+
     /// Replaces the active [`SortSpec`]. Call [`Self::prepare`] to materialize.
     pub fn set_sort(&mut self, sort: SortSpec) {
         if self.query.sort != sort {
@@ -243,7 +257,27 @@ impl GridEngine {
 
     /// Registers the active layout key for a target prior to host row measurement.
     pub fn register_measurement_key(&mut self, key: MeasurementKey) -> bool {
+        if let MeasureTarget::Group(id) = key.target
+            && self.prepared().is_some()
+            && self.group_interner.node(id).is_none()
+        {
+            return false;
+        }
         self.dataset.register_measurement_key(key)
+    }
+
+    /// Limits registered row measurements per source, independently of explicit overrides.
+    /// Heights evicted by a lower cap revert to their fallback on the next [`Self::prepare`].
+    /// `None` leaves the cache unbounded; `Some(0)` disables measurement registration.
+    pub fn set_max_measured_entries(&mut self, max: Option<usize>) {
+        self.dataset.set_max_measured_entries(max);
+    }
+
+    /// Configures the row measurement cache limit, retained across source switches.
+    #[must_use]
+    pub fn with_max_measured_entries(mut self, max: Option<usize>) -> Self {
+        self.set_max_measured_entries(max);
+        self
     }
 
     /// Ingests a host row measurement. Returns `None` if the key is stale, unregistered,
@@ -400,6 +434,7 @@ impl GridEngine {
                 viewport,
                 focus,
                 edit: edit_info,
+                groups: &self.group_interner,
             },
             &mut self.viewport.scroll_y,
         );

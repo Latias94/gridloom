@@ -21,8 +21,8 @@ use crate::id::{
     ViewRank,
 };
 use crate::plan::{
-    CompiledFilter, ExecutionPlan, QuerySpec, SortKeySpec, SortSpec, StageExecutor, TriMatch,
-    compare_read_cells,
+    CompiledFilter, ExecutionPlan, FilterExpr, QuerySpec, SortKeySpec, SortSpec, StageExecutor,
+    TriMatch, compare_read_cells,
 };
 use crate::source::{
     CellValue, Count, DataCoverage, DataSource, GroupValue, Read, TreeTopologySource,
@@ -34,6 +34,7 @@ use crate::units::VerticalBand;
 pub struct ViewEpochs {
     pub instance_id: u64,
     pub query_epoch: u64,
+    pub paging_epoch: u64,
     pub view_epoch: u64,
     pub layout_epoch: u64,
     pub frame_id: u64,
@@ -130,8 +131,9 @@ pub struct PreparedView {
     query: QuerySpec,
     data_coverage: DataCoverage,
     source_count: Count,
-    membership_revision: Option<u64>,
+    has_unknown_filter_matches: bool,
     direct_matches: Option<Vec<DirectMatch>>,
+    direct_match_rows: Option<Vec<RowId>>,
     raw_row_count: u64,
     body: BodyMap,
     is_tree: bool,
@@ -159,6 +161,10 @@ impl PreparedView {
         self.token.query_epoch
     }
 
+    pub const fn paging_epoch(&self) -> u64 {
+        self.token.paging_epoch
+    }
+
     pub const fn view_epoch(&self) -> u64 {
         self.token.view_epoch
     }
@@ -171,37 +177,56 @@ impl PreparedView {
         self.source_count
     }
 
-    pub(crate) fn reconcile_query_epoch(
-        &mut self,
-        prev: Option<&Self>,
-        membership_may_change: bool,
-    ) {
+    pub(crate) fn reconcile_epochs(&mut self, prev: Option<&Self>) {
         let Some(prev) = prev else { return };
-        let membership_changed = prev
-            .membership_revision
-            .zip(self.membership_revision)
-            .is_some_and(|(before, after)| before != after);
-        let same_membership = match (&prev.direct_matches, &self.direct_matches) {
-            (Some(before), Some(after)) => before == after,
-            _ => match (prev.membership_revision, self.membership_revision) {
-                (Some(before), Some(after)) if self.query.filter.is_none() => before == after,
-                _ => !membership_may_change,
-            },
+        let membership_rev_changed = prev.token.membership_rev != self.token.membership_rev;
+        let semantic_changed = prev.token.semantic_rev != self.token.semantic_rev;
+        let topology_changed = prev.token.topology_rev != self.token.topology_rev;
+        let order_changed = prev.token.order_rev != self.token.order_rev;
+        let source_changed = prev.token.source != self.token.source;
+        let filter_changed = prev.query.filter != self.query.filter;
+        let count_changed = count_proves_membership_change(prev.source_count, self.source_count);
+        let membership_changed = match (&prev.direct_match_rows, &self.direct_match_rows) {
+            (Some(before), Some(after)) => before != after,
+            _ => {
+                membership_rev_changed
+                    || count_changed
+                    || ((self.query.filter.is_some() || self.token.membership_rev.is_none())
+                        && (prev.token.data_rev != self.token.data_rev
+                            || topology_changed
+                            || order_changed))
+            }
         };
-        let changed = prev.token.source != self.token.source
-            || prev.query.filter != self.query.filter
-            || (self.query.filter.is_some() && prev.token.semantic_rev != self.token.semantic_rev)
-            || count_proves_membership_change(prev.source_count, self.source_count)
-            || membership_changed
-            || !same_membership;
+        let changed = source_changed
+            || filter_changed
+            || (semantic_changed
+                && self
+                    .query
+                    .filter
+                    .as_ref()
+                    .is_some_and(|(_, filter)| FilterExpr::contains_custom(filter)))
+            || membership_changed;
         self.token.query_epoch = prev.query_epoch().saturating_add(u64::from(changed));
+        let paging_changed = source_changed
+            || filter_changed
+            || membership_rev_changed
+            || count_changed
+            || topology_changed
+            || semantic_changed
+            || order_changed
+            || self.remote_routes_changed(prev);
+        self.token.paging_epoch = prev
+            .paging_epoch()
+            .saturating_add(u64::from(paging_changed));
     }
 
-    pub(crate) fn remote_routes_changed(&self, prev: &Self) -> bool {
+    fn remote_routes_changed(&self, prev: &Self) -> bool {
         use StageExecutor::Remote;
         self.plan.tree != prev.plan.tree
             || self.plan.filter != prev.plan.filter
             || self.plan.sort != prev.plan.sort
+            || self.plan.seek != prev.plan.seek
+            || (self.plan.seek == Remote && self.query.seek_ordinal != prev.query.seek_ordinal)
             || (self.plan.sort == Remote && self.query.sort != prev.query.sort)
             || (self.plan.tree == Remote
                 && self.query.parent_match_policy != prev.query.parent_match_policy)
@@ -211,6 +236,29 @@ impl PreparedView {
     /// use the lease's rows; remote tree leases cannot represent the full match set.
     pub fn direct_matches(&self) -> Option<&[DirectMatch]> {
         self.direct_matches.as_deref()
+    }
+
+    /// Tests committed row membership, independent of folding. For identity-flat
+    /// views only materialized pins can be checked without the source lease.
+    pub fn is_direct_match_row(&self, row: RowId) -> bool {
+        if let Some(rows) = &self.direct_match_rows {
+            return rows.binary_search(&row).is_ok();
+        }
+        if let PreparedRows::RemoteTree(tree) = &self.rows {
+            return tree.direct_match_rows.binary_search(&row).is_ok();
+        }
+        self.body
+            .top
+            .iter()
+            .chain(&self.body.bottom)
+            .any(|info| info.direct_match && info.row == Some(row))
+    }
+
+    pub(crate) fn has_complete_analytics_membership(&self) -> bool {
+        self.data_coverage == DataCoverage::Complete
+            && self.source_count.exact().is_some()
+            && self.plan.tree != StageExecutor::Remote
+            && !self.has_unknown_filter_matches
     }
 
     /// Group intervals in scrolling body coordinates, excluding rows moved into pins.
@@ -299,6 +347,21 @@ impl PreparedView {
             .flatten()
     }
 
+    pub(crate) fn locate_identity_at_ordinal(
+        &self,
+        key: DisplayKey,
+        ordinal: u64,
+        source: &dyn DataSource,
+    ) -> Option<ViewRank> {
+        if !self.is_identity_flat() || !key.is_writable() || self.validate_lease(source).is_err() {
+            return None;
+        }
+        let raw = ViewRank(ordinal);
+        (self.raw_row_info(raw, Some(source))?.key == key)
+            .then(|| self.body.visual_rank(key, || Some(raw)))
+            .flatten()
+    }
+
     pub(crate) fn install_pins(
         &mut self,
         source: &dyn DataSource,
@@ -327,7 +390,7 @@ impl PreparedView {
         matches!(self.rows, PreparedRows::IdentityFlat { .. })
     }
 
-    /// Validates the lease's dataset identity and its data, topology, and semantic revisions.
+    /// Validates the lease's dataset identity and its data, order, membership, topology, and semantic revisions.
     pub fn validate_lease(&self, source: &dyn DataSource) -> Result<(), PlanError> {
         validate_frame_lease(self.token, source)
     }
@@ -339,6 +402,9 @@ impl PreparedView {
         rank: ViewRank,
         source: Option<&dyn DataSource>,
     ) -> Option<PreparedRowInfo> {
+        if source.is_some_and(|source| self.validate_lease(source).is_err()) {
+            return None;
+        }
         match self.row_band(rank)? {
             VerticalBand::PinnedTop => self.body.top.get(rank.0 as usize).copied(),
             VerticalBand::PinnedBottom => self
@@ -367,14 +433,11 @@ impl PreparedView {
             PreparedRows::IdentityFlat {
                 source: expected, ..
             } => {
-                if source.is_some_and(|source| self.validate_lease(source).is_err()) {
-                    return None;
-                }
                 let row = source.and_then(|source| source.row_at(rank.0).value());
                 let key = row.map_or_else(
                     || DisplayKey::Gap {
                         source: *expected,
-                        query_epoch: self.query_epoch(),
+                        paging_epoch: self.paging_epoch(),
                         route: PageRoute::Flat,
                         ordinal: rank.0,
                     },
@@ -414,7 +477,7 @@ impl PreparedView {
                     rank,
                     DisplayKey::Gap {
                         source: self.token.source,
-                        query_epoch: self.query_epoch(),
+                        paging_epoch: self.paging_epoch(),
                         route,
                         ordinal,
                     },
@@ -427,7 +490,7 @@ impl PreparedView {
         }
     }
 
-    /// Identity-flat ranks have source-free gap keys, scoped by `query_epoch`.
+    /// Identity-flat ranks have source-free gap keys, scoped by `paging_epoch`.
     pub fn display_key_at(&self, rank: ViewRank) -> Option<DisplayKey> {
         self.row_info(rank, None).map(|info| info.key)
     }
@@ -469,11 +532,14 @@ impl PreparedView {
                 PreparedRows::IdentityFlat { source, count },
                 DisplayKey::Gap {
                     source: key_source,
-                    query_epoch,
+                    paging_epoch,
                     route: PageRoute::Flat,
                     ordinal,
                 },
-            ) if key_source == *source && query_epoch == self.query_epoch() && ordinal < *count => {
+            ) if key_source == *source
+                && paging_epoch == self.paging_epoch()
+                && ordinal < *count =>
+            {
                 Some(ViewRank(ordinal))
             }
             (PreparedRows::MappedFlat { row_to_rank, .. }, DisplayKey::Data(occurrence)) => {
@@ -488,11 +554,11 @@ impl PreparedView {
                 PreparedRows::RemoteTree(rows),
                 DisplayKey::Gap {
                     source,
-                    query_epoch,
+                    paging_epoch,
                     route,
                     ordinal,
                 },
-            ) if source == self.token.source && query_epoch == self.query_epoch() => {
+            ) if source == self.token.source && paging_epoch == self.paging_epoch() => {
                 rows.locate_page(route, ordinal)
             }
             _ => None,
@@ -540,6 +606,8 @@ pub(crate) fn validate_frame_lease(
         .topology()
         .map_or(0, TreeTopologySource::topology_revision);
     if source.revision() != token.data_rev
+        || source.order_revision() != token.order_rev
+        || source.membership_revision() != token.membership_rev
         || topo_rev != token.topology_rev
         || source.semantic_revision() != token.semantic_rev
     {
@@ -607,9 +675,12 @@ pub(crate) fn prepare_view_candidate(
         instance_id: epochs.instance_id,
         source: source.source_id(),
         data_rev: source.revision(),
+        order_rev: source.order_revision(),
+        membership_rev: source.membership_revision(),
         topology_rev: topology.map_or(0, TreeTopologySource::topology_revision),
         semantic_rev: source.semantic_revision(),
         query_epoch: epochs.query_epoch,
+        paging_epoch: epochs.paging_epoch,
         view_epoch: epochs.view_epoch,
         layout_epoch: epochs.layout_epoch,
         frame_id: epochs.frame_id,
@@ -623,7 +694,7 @@ pub(crate) fn prepare_view_candidate(
             .interner
             .evict(expansion.interner.retention(expansion.groups)?);
     }
-    let (rows, mut direct_matches) = match (topology, plan.tree) {
+    let (rows, mut direct_matches, has_unknown_filter_matches) = match (topology, plan.tree) {
         (Some(topology), StageExecutor::Local) => prepare_tree(source, topology, query, expansion)?,
         (Some(topology), StageExecutor::Remote) => (
             PreparedRows::RemoteTree(prepare_remote_tree(
@@ -633,6 +704,7 @@ pub(crate) fn prepare_view_candidate(
                 expansion.remote_budgets,
             )?),
             None,
+            false,
         ),
         _ => prepare_flat(
             source,
@@ -643,9 +715,13 @@ pub(crate) fn prepare_view_candidate(
             expansion,
         )?,
     };
-    if let Some(matches) = &mut direct_matches {
+    let direct_match_rows = direct_matches.as_mut().map(|matches| {
         matches.sort_unstable();
-    }
+        let mut rows: Vec<_> = matches.iter().map(|entry| entry.row).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    });
 
     let row_count = match &rows {
         PreparedRows::IdentityFlat { count, .. } => *count,
@@ -660,8 +736,9 @@ pub(crate) fn prepare_view_candidate(
         query: query.clone(),
         data_coverage: caps.coverage,
         source_count: count,
-        membership_revision: source.membership_revision(),
+        has_unknown_filter_matches,
         direct_matches,
+        direct_match_rows,
         raw_row_count: row_count,
         body: BodyMap::default(),
         is_tree: topology.is_some(),
@@ -669,7 +746,7 @@ pub(crate) fn prepare_view_candidate(
     })
 }
 
-type CandidateRows = (PreparedRows, Option<Vec<DirectMatch>>);
+type CandidateRows = (PreparedRows, Option<Vec<DirectMatch>>, bool);
 
 fn prepare_flat(
     source: &dyn DataSource,
@@ -688,6 +765,7 @@ fn prepare_flat(
                 count,
             },
             None,
+            false,
         ));
     }
 
@@ -698,16 +776,19 @@ fn prepare_flat(
         .map(|(_, expr)| CompiledFilter::new(expr));
     let count = u32::try_from(count).map_err(|_| OverflowError::RowCountLimit)?;
     let mut row_ids = Vec::new();
+    let mut has_unknown = false;
     for ordinal in 0..u64::from(count) {
         let row = source
             .row_at(ordinal)
             .value()
             .ok_or(PlanError::IncompleteData)?;
-        if filter
+        match filter
             .as_mut()
-            .is_none_or(|filter| filter.evaluate(source, row) == TriMatch::True)
+            .map_or(TriMatch::True, |filter| filter.evaluate(source, row))
         {
-            row_ids.push(row);
+            TriMatch::True => row_ids.push(row),
+            TriMatch::Unknown => has_unknown = true,
+            TriMatch::False => {}
         }
     }
     let mut order = (0..row_ids.len() as u32).collect::<Vec<_>>();
@@ -733,7 +814,7 @@ fn prepare_flat(
             GroupInput::Flat(&matches),
             &matches,
         )?;
-        return Ok((PreparedRows::Grouped(groups), Some(matches)));
+        return Ok((PreparedRows::Grouped(groups), Some(matches), has_unknown));
     }
     let direct = row_ids.iter().copied().map(DirectMatch::flat).collect();
     let mut row_to_rank = Vec::with_capacity(order.len());
@@ -748,6 +829,7 @@ fn prepare_flat(
             row_to_rank,
         },
         Some(direct),
+        has_unknown,
     ))
 }
 
@@ -766,6 +848,9 @@ fn prepare_tree(
             .map(|slot| filter.evaluate(source, index.row_unchecked(Slot(slot))))
             .collect::<Vec<_>>()
     });
+    let has_unknown = matched
+        .as_ref()
+        .is_some_and(|matches| matches.contains(&TriMatch::Unknown));
     let sibling_order =
         (!query.sort.is_empty()).then(|| tree_sibling_order(&index, source, &query.sort));
     expansion
@@ -827,14 +912,18 @@ fn prepare_tree(
             GroupInput::Tree(&nodes),
             &direct,
         )?;
-        return Ok((PreparedRows::Grouped(groups), Some(direct)));
+        return Ok((PreparedRows::Grouped(groups), Some(direct), has_unknown));
     }
     let mut occ_to_rank = Vec::with_capacity(nodes.len());
     for (rank, node) in nodes.iter().enumerate() {
         occ_to_rank.push((node.occurrence, ViewRank(rank as u64)));
     }
     occ_to_rank.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok((PreparedRows::Tree { nodes, occ_to_rank }, Some(direct)))
+    Ok((
+        PreparedRows::Tree { nodes, occ_to_rank },
+        Some(direct),
+        has_unknown,
+    ))
 }
 
 fn lookup_sorted_rank<K: Ord + Copy>(entries: &[(K, ViewRank)], target: K) -> Option<ViewRank> {
@@ -958,6 +1047,7 @@ mod tests {
     const EPOCHS: ViewEpochs = ViewEpochs {
         instance_id: 0,
         query_epoch: 13,
+        paging_epoch: 17,
         view_epoch: 3,
         layout_epoch: 4,
         frame_id: 5,
@@ -1141,9 +1231,12 @@ mod tests {
                     instance_id: 0,
                     source: SOURCE,
                     data_rev: 11,
+                    order_rev: Some(1),
+                    membership_rev: None,
                     topology_rev: 0,
                     semantic_rev: 0,
                     query_epoch: EPOCHS.query_epoch,
+                    paging_epoch: EPOCHS.paging_epoch,
                     view_epoch: 3,
                     layout_epoch: 4,
                     frame_id: 5
@@ -1157,7 +1250,7 @@ mod tests {
             let last = ViewRank(count - 1);
             let gap = DisplayKey::Gap {
                 source: SOURCE,
-                query_epoch: EPOCHS.query_epoch,
+                paging_epoch: EPOCHS.paging_epoch,
                 route: PageRoute::Flat,
                 ordinal: last.0,
             };
@@ -1186,15 +1279,15 @@ mod tests {
         let records = [record(99, 0, 0, MATCH)];
         let mut source = Fixture::local(&records);
         let view = prepare_view(&source, &QuerySpec::default(), None, EPOCHS).unwrap();
-        for (source, query_epoch, route) in [
-            (SourceId(0), EPOCHS.query_epoch, PageRoute::Flat),
-            (SOURCE, EPOCHS.query_epoch + 1, PageRoute::Flat),
-            (SOURCE, EPOCHS.query_epoch, PageRoute::TreeRoots),
+        for (source, paging_epoch, route) in [
+            (SourceId(0), EPOCHS.paging_epoch, PageRoute::Flat),
+            (SOURCE, EPOCHS.paging_epoch + 1, PageRoute::Flat),
+            (SOURCE, EPOCHS.paging_epoch, PageRoute::TreeRoots),
         ] {
             assert_eq!(
                 view.locate_display_key(DisplayKey::Gap {
                     source,
-                    query_epoch,
+                    paging_epoch,
                     route,
                     ordinal: 0
                 }),

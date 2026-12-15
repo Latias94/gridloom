@@ -726,6 +726,19 @@ impl RowMeasurementStore {
         }
     }
 
+    pub(crate) const fn max_measured_entries(&self) -> Option<usize> {
+        self.max_measured_entries
+    }
+
+    pub(crate) fn retain_groups(&mut self, keep: impl Fn(crate::id::GroupId) -> bool) {
+        let retain = |target: &MeasureTarget| match *target {
+            MeasureTarget::Group(id) => keep(id),
+            _ => true,
+        };
+        self.measured.retain(|target, _| retain(target));
+        self.override_height.retain(|target, _| retain(target));
+    }
+
     pub(crate) fn has_override_for(&self, target: MeasureTarget) -> bool {
         self.override_height.contains_key(&target)
     }

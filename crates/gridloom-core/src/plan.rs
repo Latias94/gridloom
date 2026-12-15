@@ -362,6 +362,21 @@ impl PartialEq for FilterExpr {
 
 impl Eq for FilterExpr {}
 
+impl FilterExpr {
+    pub(crate) fn contains_custom(&self) -> bool {
+        let mut pending = Vec::from([self]);
+        while let Some(expr) = pending.pop() {
+            match expr {
+                Self::Custom { .. } => return true,
+                Self::And(terms) | Self::Or(terms) => pending.extend(terms),
+                Self::Not(inner) => pending.push(inner),
+                Self::Predicate { .. } => {}
+            }
+        }
+        false
+    }
+}
+
 impl Drop for FilterExpr {
     fn drop(&mut self) {
         let mut worklist = Vec::new();
@@ -555,7 +570,7 @@ fn negotiate_stage(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PageKey {
     pub source: SourceId,
-    pub query_epoch: u64,
+    pub paging_epoch: u64,
     pub snapshot_rev: u64,
     pub route: PageRoute,
     pub projection_hash: u64,
@@ -598,11 +613,11 @@ impl PageRequestTracker {
         &mut self,
         reply: PageKey,
         current_source: SourceId,
-        current_query_epoch: u64,
+        current_paging_epoch: u64,
         current_snapshot_rev: u64,
     ) -> bool {
         if reply.source != current_source
-            || reply.query_epoch != current_query_epoch
+            || reply.paging_epoch != current_paging_epoch
             || reply.snapshot_rev != current_snapshot_rev
         {
             return false;
@@ -620,17 +635,17 @@ impl PageRequestTracker {
             .retain(|_, key| key.snapshot_rev == new_snapshot_rev);
     }
 
-    /// Drops any in-flight page requests that do not match the current source, query epoch,
+    /// Drops any in-flight page requests that do not match the current source, paging epoch,
     /// and snapshot revision so stale requests cannot permanently occupy capacity.
     pub fn invalidate_context(
         &mut self,
         current_source: SourceId,
-        current_query_epoch: u64,
+        current_paging_epoch: u64,
         current_snapshot_rev: u64,
     ) {
         self.in_flight.retain(|_, key| {
             key.source == current_source
-                && key.query_epoch == current_query_epoch
+                && key.paging_epoch == current_paging_epoch
                 && key.snapshot_rev == current_snapshot_rev
         });
     }
@@ -1298,7 +1313,7 @@ mod tests {
 
     const PAGE: PageKey = PageKey {
         source: SourceId(1),
-        query_epoch: 2,
+        paging_epoch: 2,
         snapshot_rev: 3,
         route: PageRoute::TreeRoots,
         projection_hash: 5,
@@ -1331,7 +1346,7 @@ mod tests {
                 ..retry
             },
             PageKey {
-                query_epoch: 12,
+                paging_epoch: 12,
                 ..retry
             },
             PageKey {
@@ -1345,13 +1360,13 @@ mod tests {
             PageKey { start: 15, ..retry },
             PageKey { limit: 16, ..retry },
         ] {
-            assert!(!tracker.accept(stale, PAGE.source, PAGE.query_epoch, PAGE.snapshot_rev));
+            assert!(!tracker.accept(stale, PAGE.source, PAGE.paging_epoch, PAGE.snapshot_rev));
         }
-        assert!(!tracker.accept(retry, SourceId(99), PAGE.query_epoch, PAGE.snapshot_rev));
+        assert!(!tracker.accept(retry, SourceId(99), PAGE.paging_epoch, PAGE.snapshot_rev));
         assert!(!tracker.accept(retry, PAGE.source, 99, PAGE.snapshot_rev));
-        assert!(!tracker.accept(retry, PAGE.source, PAGE.query_epoch, 99));
-        assert!(tracker.accept(retry, PAGE.source, PAGE.query_epoch, PAGE.snapshot_rev));
-        assert!(!tracker.accept(retry, PAGE.source, PAGE.query_epoch, PAGE.snapshot_rev));
+        assert!(!tracker.accept(retry, PAGE.source, PAGE.paging_epoch, 99));
+        assert!(tracker.accept(retry, PAGE.source, PAGE.paging_epoch, PAGE.snapshot_rev));
+        assert!(!tracker.accept(retry, PAGE.source, PAGE.paging_epoch, PAGE.snapshot_rev));
         tracker.register(other).unwrap();
     }
 
@@ -1369,7 +1384,7 @@ mod tests {
         }
         assert_eq!(tracker.len(), 3);
         for key in keys {
-            assert!(tracker.accept(key, PAGE.source, PAGE.query_epoch, PAGE.snapshot_rev));
+            assert!(tracker.accept(key, PAGE.source, PAGE.paging_epoch, PAGE.snapshot_rev));
         }
     }
 
@@ -1385,7 +1400,7 @@ mod tests {
         tracker.register(PAGE).unwrap();
         tracker.register(current).unwrap();
         tracker.invalidate_snapshot(current.snapshot_rev);
-        assert!(!tracker.accept(PAGE, PAGE.source, PAGE.query_epoch, PAGE.snapshot_rev));
+        assert!(!tracker.accept(PAGE, PAGE.source, PAGE.paging_epoch, PAGE.snapshot_rev));
         let replacement = PageKey {
             snapshot_rev: current.snapshot_rev,
             request_id: RequestId(11),
@@ -1395,13 +1410,13 @@ mod tests {
         assert!(tracker.accept(
             current,
             current.source,
-            current.query_epoch,
+            current.paging_epoch,
             current.snapshot_rev
         ));
         assert!(tracker.accept(
             replacement,
             current.source,
-            current.query_epoch,
+            current.paging_epoch,
             current.snapshot_rev
         ));
     }

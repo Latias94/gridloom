@@ -16,7 +16,7 @@ use gridloom_core::{
     CellPatch, CellValue, ColId, ColumnDef, DataSource, DisplayKey, EditPhase, EditSessionId,
     Effect, EffectQueue, FilterExpr, FilterId, FocusTarget, FrameBuffers, GridEngine,
     GridViewSnapshot, HistoryOwner, HitHint, Input, KeyCode, Modifiers, OccurrenceId, OwnedValue,
-    PageRoute, PointerButton, PointerId, RequestId, SortSpec, TxId, Viewport, WheelUnit,
+    PageRoute, PointerButton, PointerId, RequestId, RowBand, SortSpec, TxId, Viewport, WheelUnit,
     WriteOutcome,
 };
 
@@ -65,6 +65,13 @@ impl Fnv64 {
         self.write_u64(u64::from(value as u32));
     }
 
+    fn write_optional_u64(&mut self, value: Option<u64>) {
+        self.write_u64(u64::from(value.is_some()));
+        if let Some(value) = value {
+            self.write_u64(value);
+        }
+    }
+
     fn write_display_key(&mut self, key: Option<DisplayKey>) {
         match key {
             None => self.write_u64(0),
@@ -78,13 +85,13 @@ impl Fnv64 {
             }
             Some(DisplayKey::Gap {
                 source,
-                query_epoch,
+                paging_epoch,
                 route,
                 ordinal,
             }) => {
                 self.write_u64(3);
                 self.write_u64(source.0);
-                self.write_u64(query_epoch);
+                self.write_u64(paging_epoch);
                 match route {
                     PageRoute::Flat => self.write_u64(0),
                     PageRoute::TreeRoots => self.write_u64(1),
@@ -105,6 +112,27 @@ impl Fnv64 {
     fn finish(self) -> u64 {
         self.0
     }
+
+    fn write_rows(&mut self, rows: &[RowBand]) -> usize {
+        self.write_u64(rows.len() as u64);
+        let mut visible = 0;
+        for row in rows {
+            self.write_u64(row.rank.0);
+            self.write_display_key(row.key);
+            self.write_u64(u64::from(row.group_depth));
+            self.write_optional_u64(row.source_ordinal);
+            self.write_i64(row.local_y0);
+            self.write_i64(row.local_y1);
+            self.write_i64(row.clip_y0);
+            self.write_i64(row.clip_y1);
+            self.write_i32(row.phys_y0);
+            self.write_i32(row.phys_y1);
+            self.write_u64(u64::from(row.visible));
+            self.write_u64(u64::from(row.pinned_resident));
+            visible += usize::from(row.visible);
+        }
+        visible
+    }
 }
 
 /// Computes a canonical platform-independent digest over a projected snapshot and engine state.
@@ -112,37 +140,43 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
     let mut hasher = Fnv64::new();
     hasher.write_u64(snapshot.token.source.0);
     hasher.write_u64(snapshot.token.data_rev);
+    hasher.write_optional_u64(snapshot.token.order_rev);
+    hasher.write_optional_u64(snapshot.token.membership_rev);
     hasher.write_u64(snapshot.token.topology_rev);
     hasher.write_u64(snapshot.token.semantic_rev);
+    hasher.write_u64(snapshot.token.query_epoch);
+    hasher.write_u64(snapshot.token.paging_epoch);
     hasher.write_u64(snapshot.token.view_epoch);
     hasher.write_u64(snapshot.token.layout_epoch);
     hasher.write_u64(snapshot.scroll.0.0);
     hasher.write_u64(snapshot.scroll.1.0);
     hasher.write_u64(snapshot.content_size.0.0);
     hasher.write_u64(snapshot.content_size.1.0);
+    hasher.write_u64(snapshot.direction as u64);
+    hasher.write_u64(snapshot.identity_mode as u64);
     for clip in snapshot.pane_clips {
         hasher.write_i32(clip.x0);
         hasher.write_i32(clip.y0);
         hasher.write_i32(clip.x1);
         hasher.write_i32(clip.y1);
     }
-    let mut visible_rows = 0;
-    for r in snapshot.rows {
-        hasher.write_u64(r.rank.0);
-        hasher.write_display_key(r.key);
-        hasher.write_i64(r.local_y0);
-        hasher.write_i64(r.local_y1);
-        hasher.write_i32(r.phys_y0);
-        hasher.write_i32(r.phys_y1);
-        hasher.write_u64(u64::from(r.visible));
-        hasher.write_u64(u64::from(r.pinned_resident));
-        if r.visible {
-            visible_rows += 1;
-        }
+    for (start, end) in [
+        snapshot.header_clip_y,
+        snapshot.pinned_top_clip_y,
+        snapshot.body_clip_y,
+        snapshot.pinned_bottom_clip_y,
+    ] {
+        hasher.write_i32(start);
+        hasher.write_i32(end);
     }
+    let visible_rows = hasher.write_rows(snapshot.pinned_top_rows)
+        + hasher.write_rows(snapshot.rows)
+        + hasher.write_rows(snapshot.pinned_bottom_rows);
     let mut visible_cols = 0;
+    hasher.write_u64(snapshot.cols.len() as u64);
     for c in snapshot.cols {
         hasher.write_u64(u64::from(c.display_col));
+        hasher.write_u64(u64::from(c.visual_col));
         hasher.write_u64(u64::from(c.col_id.0));
         hasher.write_i32(c.phys_x0);
         hasher.write_i32(c.phys_x1);
@@ -151,6 +185,7 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
             visible_cols += 1;
         }
     }
+    hasher.write_u64(snapshot.headers.len() as u64);
     for h in snapshot.headers {
         hasher.write_i32(h.phys_rect.x0);
         hasher.write_i32(h.phys_rect.y0);
@@ -158,26 +193,49 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
         hasher.write_i32(h.phys_rect.y1);
         hasher.write_i64(h.sticky_label_x_subpx);
     }
+    hasher.write_u64(snapshot.handles.len() as u64);
     for handle in snapshot.handles {
         hasher.write_u64(u64::from(handle.col_id.0));
+        hasher.write_u64(handle.edge as u64);
         hasher.write_i32(handle.phys_rect.x0);
         hasher.write_i32(handle.phys_rect.x1);
     }
+    hasher.write_u64(snapshot.sticky.len() as u64);
     for sticky in snapshot.sticky {
         hasher.write_u64(sticky.group_id.0);
         hasher.write_i32(sticky.phys_y0);
         hasher.write_i32(sticky.phys_y1);
     }
+    hasher.write_u64(snapshot.selections.len() as u64);
     for sel in snapshot.selections {
         hasher.write_i32(sel.phys_rect.x0);
         hasher.write_i32(sel.phys_rect.y0);
         hasher.write_i32(sel.phys_rect.x1);
         hasher.write_i32(sel.phys_rect.y1);
         hasher.write_u64(u64::from(sel.borders.0));
+        hasher.write_u64(sel.band as u64);
     }
 
     // Include interactive semantics (focus, edit phase, history counts, conflict)
-    match engine.interaction().selection.focus {
+    let selection = &engine.interaction().selection;
+    hasher.write_u64(selection.selected_rows.len() as u64);
+    for row in &selection.selected_rows {
+        hasher.write_u64(row.0);
+    }
+    hasher.write_u64(selection.selected_occurrences.len() as u64);
+    for occurrence in &selection.selected_occurrences {
+        hasher.write_u64(occurrence.0);
+    }
+    hasher.write_u64(u64::from(selection.all_matching.is_some()));
+    if let Some(all) = &selection.all_matching {
+        hasher.write_u64(all.source.0);
+        hasher.write_u64(all.query_epoch);
+        hasher.write_u64(all.exclusions.len() as u64);
+        for row in &all.exclusions {
+            hasher.write_u64(row.0);
+        }
+    }
+    match selection.focus {
         FocusTarget::None => hasher.write_u64(0),
         FocusTarget::Header(c) => {
             hasher.write_u64(1);
@@ -440,7 +498,9 @@ impl<B: ReplayBackend> SimHost<B> {
             }
             if matches!(
                 effect,
-                Effect::ToggleSort { .. } | Effect::ToggleExpand { .. }
+                Effect::ToggleSort { .. }
+                    | Effect::ToggleExpand { .. }
+                    | Effect::SetGroupExpanded { .. }
             ) {
                 needs_prepare = true;
             }

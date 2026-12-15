@@ -606,8 +606,8 @@ pub trait DataSource {
     }
 
     /// Optional revision of raw membership, independent of row order and page residency.
-    /// Identity-flat and remote views cannot enumerate their membership; without
-    /// this stamp, they conservatively invalidate implicit selections on lease drift.
+    /// Identity-flat and remote views cannot enumerate full membership; without
+    /// this stamp, they conservatively invalidate implicit selections on data or structural drift.
     fn membership_revision(&self) -> Option<u64> {
         None
     }

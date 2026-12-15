@@ -6,7 +6,7 @@ use crate::analytics::{Aggregation, ColumnFacets, aggregate_rows, facets};
 use crate::error::PlanError;
 use crate::id::{FieldId, GroupId};
 use crate::pipeline::PreparedView;
-use crate::source::{DataCoverage, DataSource, OwnedValue};
+use crate::source::{DataCoverage, DataSource, OwnedValue, TreeTopologySource};
 
 impl GridEngine {
     fn analytics_view(&self, source: &dyn DataSource) -> Result<&PreparedView, PlanError> {
@@ -15,7 +15,12 @@ impl GridEngine {
         }
         let view = self.prepared().ok_or(PlanError::DirtyView)?;
         view.validate_lease(source)?;
-        if view.data_coverage() != DataCoverage::Complete {
+        let live_topology_complete = source.topology().map(TreeTopologySource::is_complete);
+        if !view.has_complete_analytics_membership()
+            || source.capabilities().coverage != DataCoverage::Complete
+            || source.count().exact().is_none()
+            || live_topology_complete != view.is_tree().then_some(true)
+        {
             return Err(PlanError::IncompleteData);
         }
         Ok(view)

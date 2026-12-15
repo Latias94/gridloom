@@ -112,10 +112,10 @@ pub enum DisplayKey {
     Group(GroupId),
     /// A host-supplied synthetic summary row.
     Summary(SummaryId),
-    /// An unloaded remote placeholder scoped to a source, query, and branch route.
+    /// An unloaded remote placeholder scoped to a source, paging order, and branch route.
     Gap {
         source: SourceId,
-        query_epoch: u64,
+        paging_epoch: u64,
         route: PageRoute,
         ordinal: u64,
     },
@@ -171,9 +171,12 @@ pub struct FrameToken {
     pub instance_id: u64,
     pub source: SourceId,
     pub data_rev: u64,
+    pub order_rev: Option<u64>,
+    pub membership_rev: Option<u64>,
     pub topology_rev: u64,
     pub semantic_rev: u64,
     pub query_epoch: u64,
+    pub paging_epoch: u64,
     pub view_epoch: u64,
     pub layout_epoch: u64,
     pub frame_id: u64,

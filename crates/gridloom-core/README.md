@@ -15,7 +15,7 @@ For most applications, prefer the [`gridloom`](https://crates.io/crates/gridloom
 ## Highlights
 
 - **Zero runtime dependencies**, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, MSRV **1.88**, Edition **2024**.
-- **Monomorphic `GridEngine` & `TableView`**: no row generics or retained host borrows (`&dyn DataSource` short read leases only).
+- **Monomorphic `GridEngine` & `TableView`**: no row generics or retained host borrows. Short `&dyn DataSource` leases serve preparation, hit and focus resolution, clipboard workflows, analytics, and lease-aware measurements and resident-row resolution.
 - **Fixed-point `SubPx` axes & 0-alloc `project_into` / `hit_test`**: 3-pane horizontal pinning, fractional-DPI snapping, multi-level header compilation, and variable-height chunked Fenwick row axes.
 - **Unified query + DAG-safe `TreeGrid` pipeline**: total-order multi-key sort, 3-valued `FilterExpr`, iterative `TreeIndex` (100k+ depth), separate `RowId` / `OccurrenceId`, and reversible filter expansion state.
 - **Atomic interaction & anti-ABA OCC**: bounded `EffectQueue`, capture-first gestures, token-verified `HitHint`s, single-authority `HistoryOwner`, and streaming bounded TSV/CSV codecs.

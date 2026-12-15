@@ -1,6 +1,9 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+#[path = "wave2/audit.rs"]
+mod audit;
+
 use gridloom_core::{
     Aggregation, AnchorMode, CellValue, Count, CustomFilterId, DataSource, DisplayKey, EffectQueue,
     FieldId, FilterExpr, FilterId, FilterOp, FrameBuffers, GridEngine, GridError, GroupId,
@@ -23,6 +26,8 @@ struct FixtureSource<'a> {
     source: SourceId,
     revision: u64,
     order_revision: u64,
+    semantic_revision: u64,
+    unloaded: Option<u64>,
     rows: Vec<(RowId, Vec<CellValue<'static>>)>,
     caps: SourceCapabilities,
     topology: Option<&'a Topology>,
@@ -34,6 +39,8 @@ impl FixtureSource<'_> {
             source: SourceId(1),
             revision: 1,
             order_revision: 1,
+            semantic_revision: 1,
+            unloaded: None,
             rows: rows
                 .into_iter()
                 .enumerate()
@@ -58,6 +65,27 @@ impl DataSource for FixtureSource<'_> {
     fn membership_revision(&self) -> Option<u64> {
         Some(self.order_revision)
     }
+    fn semantic_revision(&self) -> u64 {
+        self.semantic_revision
+    }
+    fn supports_custom_comparator(&self, compare_id: u16, _: FieldId) -> bool {
+        compare_id == 1
+    }
+    fn compare_rows(
+        &self,
+        _: u16,
+        _: FieldId,
+        left: RowId,
+        right: RowId,
+        spec: &SortKeySpec,
+    ) -> core::cmp::Ordering {
+        let order = left.cmp(&right);
+        if (self.semantic_revision & 1 == 0) == (spec.direction == SortDirection::Descending) {
+            order
+        } else {
+            order.reverse()
+        }
+    }
     fn capabilities(&self) -> SourceCapabilities {
         self.caps
     }
@@ -65,6 +93,9 @@ impl DataSource for FixtureSource<'_> {
         Count::Exact(self.rows.len() as u64)
     }
     fn row_at(&self, ordinal: u64) -> Read<RowId> {
+        if self.unloaded == Some(ordinal) {
+            return Read::Missing;
+        }
         self.rows
             .get(ordinal as usize)
             .map_or(Read::Missing, |(row, _)| Read::Value(*row))
@@ -90,15 +121,17 @@ impl DataSource for FixtureSource<'_> {
         self.topology.map(|topology| topology as _)
     }
     fn supports_custom_filter(&self, id: CustomFilterId, _: Option<FieldId>) -> bool {
-        id == CustomFilterId(1)
+        matches!(id, CustomFilterId(1 | 2))
     }
     fn eval_custom_filter(
         &self,
         row: RowId,
-        _: CustomFilterId,
+        id: CustomFilterId,
         field: Option<FieldId>,
     ) -> TriMatch {
-        if field.is_some() && row == RowId(1) || field.is_none() && row != RowId(15) {
+        if id == CustomFilterId(2) && row == RowId(2) {
+            TriMatch::Unknown
+        } else if field.is_some() && row == RowId(1) || field.is_none() && row != RowId(15) {
             TriMatch::True
         } else {
             TriMatch::False
@@ -109,27 +142,31 @@ impl DataSource for FixtureSource<'_> {
 #[derive(Clone)]
 struct Topology {
     complete: bool,
+    revision: u64,
     roots: Count,
     children: BTreeMap<OccurrenceId, Count>,
     nodes: Vec<(u64, TreeNodeMeta)>,
     resident_reads: Cell<usize>,
+    direct_matches: Vec<OccurrenceId>,
 }
 
 impl Topology {
     fn new(complete: bool, roots: Count, nodes: Vec<(u64, TreeNodeMeta)>) -> Self {
         Self {
             complete,
+            revision: 1,
             roots,
             nodes,
             children: BTreeMap::new(),
             resident_reads: Cell::new(0),
+            direct_matches: Vec::new(),
         }
     }
 }
 
 impl TreeTopologySource for Topology {
     fn topology_revision(&self) -> u64 {
-        1
+        self.revision
     }
     fn occurrence_count(&self) -> Count {
         if self.complete {
@@ -147,6 +184,9 @@ impl TreeTopologySource for Topology {
     fn resident_occurrence_at(&self, slot: u32) -> Option<(u64, TreeNodeMeta)> {
         self.resident_reads.set(self.resident_reads.get() + 1);
         self.nodes.get(slot as usize).copied()
+    }
+    fn remote_direct_match(&self, occurrence: OccurrenceId) -> bool {
+        self.direct_matches.contains(&occurrence)
     }
     fn root_count(&self) -> Count {
         self.roots
@@ -305,17 +345,17 @@ fn grouping_composes_with_sort_filter_and_dag_folds() {
     assert_eq!(prepared.row_count(), 4);
     assert_eq!(prepared.query_epoch(), epochs.query_epoch);
     assert!(prepared.view_epoch() > epochs.view_epoch);
-    assert!(engine.interaction().selection.is_row_selected(
-        RowId(3),
-        source.source,
-        epochs.query_epoch
-    ));
+    assert!(engine.is_row_selected(RowId(3)));
+    assert!(engine.is_row_selected(RowId(4)));
+    for row in [RowId(1), RowId(2), RowId(5), RowId(999)] {
+        assert!(!engine.is_row_selected(row));
+    }
+    assert!(engine.toggle_row_selection(RowId(5)));
+    assert!(engine.is_row_selected(RowId(5)));
+    assert!(engine.toggle_row_selection(RowId(5)));
+    assert!(!engine.is_row_selected(RowId(5)));
     assert!(engine.toggle_row_selection(RowId(3)));
-    assert!(!engine.interaction().selection.is_row_selected(
-        RowId(3),
-        source.source,
-        epochs.query_epoch
-    ));
+    assert!(!engine.is_row_selected(RowId(3)));
     let requests = [(AMOUNT, Aggregation::Sum), (AMOUNT, Aggregation::CountRows)];
     for group in [group_a, subgroup_a] {
         assert_eq!(
@@ -830,6 +870,7 @@ fn remote_tree_keeps_exact_gaps_segmented_and_validates_budgets() {
     source.topology = Some(&topology);
     let epochs = ViewEpochs {
         query_epoch: 9,
+        paging_epoch: 7,
         view_epoch: 17,
         ..ViewEpochs::default()
     };
@@ -865,7 +906,7 @@ fn remote_tree_keeps_exact_gaps_segmented_and_validates_budgets() {
                 key,
                 DisplayKey::Gap {
                     source: source.source,
-                    query_epoch: 9,
+                    paging_epoch: 7,
                     route: PageRoute::TreeRoots,
                     ordinal
                 }
@@ -999,7 +1040,7 @@ fn remote_tree_routes_and_tails_advance_without_enumerating_unknown_ordinals() {
     assert_eq!(
         view.locate_display_key(DisplayKey::Gap {
             source: source.source,
-            query_epoch: epochs.query_epoch,
+            paging_epoch: epochs.paging_epoch,
             route: PageRoute::Flat,
             ordinal: 0
         }),
@@ -1019,7 +1060,7 @@ fn remote_page_requests_survive_folding_but_not_remote_sort_changes() {
     let epochs = engine.epochs();
     let request = PageKey {
         source: source.source,
-        query_epoch: epochs.query_epoch,
+        paging_epoch: epochs.paging_epoch,
         snapshot_rev: source.revision,
         route: PageRoute::TreeRoots,
         projection_hash: 1,
@@ -1032,10 +1073,11 @@ fn remote_page_requests_survive_folding_but_not_remote_sort_changes() {
     engine.prepare(&source, &mut effects).unwrap();
     assert!(engine.epochs().view_epoch > epochs.view_epoch);
     assert_eq!(engine.epochs().query_epoch, epochs.query_epoch);
+    assert_eq!(engine.epochs().paging_epoch, epochs.paging_epoch);
     assert!(engine.page_tracker_mut().accept(
         request,
         source.source,
-        epochs.query_epoch,
+        epochs.paging_epoch,
         source.revision
     ));
 
@@ -1047,10 +1089,13 @@ fn remote_page_requests_survive_folding_but_not_remote_sort_changes() {
     engine.set_sort(SortSpec::single(SortKeySpec::default()));
     engine.prepare(&source, &mut effects).unwrap();
     assert_eq!(engine.epochs().query_epoch, epochs.query_epoch);
+    let paging_epoch = engine.epochs().paging_epoch;
+    assert!(paging_epoch > epochs.paging_epoch);
+    assert!(engine.page_tracker().is_empty());
     assert!(!engine.page_tracker_mut().accept(
         request,
         source.source,
-        epochs.query_epoch,
+        paging_epoch,
         source.revision
     ));
 }

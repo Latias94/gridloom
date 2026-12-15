@@ -19,7 +19,7 @@ use crate::column::{
 };
 use crate::error::{GridError, OverflowError, PlanError};
 use crate::geometry::{HitTarget, RowIdentityMode};
-use crate::id::ColId;
+use crate::id::{ColId, FieldId};
 use crate::pipeline::{PreparedView, validate_frame_lease};
 use crate::plan::{QuerySpec, SortKeySpec};
 use crate::source::DataSource;
@@ -44,10 +44,11 @@ pub(crate) fn next_view_instance_id() -> u64 {
 /// Cross-verifies a body-cell [`HitTarget`] against the active [`PreparedView`].
 pub(crate) fn validate_hit_against_prepared(
     prepared: Option<&PreparedView>,
+    columns: &SolvedColumns,
     hit: HitTarget,
     current: crate::id::FrameToken,
     source: &dyn DataSource,
-) -> Result<(), PlanError> {
+) -> Result<Option<FieldId>, PlanError> {
     if let Some(token) = hit.token() {
         if token != current {
             return Err(PlanError::StaleFrameToken);
@@ -60,10 +61,13 @@ pub(crate) fn validate_hit_against_prepared(
         rank,
         key,
         source_ordinal,
+        display_col,
+        col_id,
+        pin,
         ..
     } = hit
     else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(view) = prepared else {
         return Err(PlanError::StaleFrameToken);
@@ -80,7 +84,13 @@ pub(crate) fn validate_hit_against_prepared(
     {
         return Err(PlanError::StaleFrameToken);
     }
-    Ok(())
+    let field = columns
+        .cols
+        .get(display_col as usize)
+        .filter(|col| col.col_id == col_id && col.effective_pin == pin)
+        .ok_or(PlanError::StaleFrameToken)?
+        .field;
+    Ok(Some(field))
 }
 
 /// Toggles sorting on `col_id` inside `query`, preserving existing sort options.
@@ -381,20 +391,8 @@ impl ColumnLayoutState {
         if gesture_id.is_some_and(|id| id != 0 && id < self.min_valid_gesture_id(col_id)) {
             return Ok(false);
         }
-        if width_subpx == 0 {
-            return Err(OverflowError::RowHeightZero.into());
-        }
-        if !self.columns.iter().any(|c| c.id == col_id) {
-            return Err(GridError::InvalidInput);
-        }
-        let overrides = Self::effective_overrides(&self.manual_widths, Some((col_id, width_subpx)));
-        let (solved, compiled) = Self::solve_candidate(
-            &self.columns,
-            &self.header_groups,
-            viewport_width_subpx,
-            self.min_center_subpx,
-            &overrides,
-        )?;
+        let (solved, compiled) =
+            self.solve_width_candidate(col_id, width_subpx, viewport_width_subpx)?;
         let saved_scroll_x = self
             .preview
             .as_ref()
@@ -413,6 +411,28 @@ impl ColumnLayoutState {
             order_diverged,
         });
         Ok(true)
+    }
+
+    fn solve_width_candidate(
+        &self,
+        col_id: ColId,
+        width_subpx: u32,
+        viewport_width_subpx: u32,
+    ) -> Result<(SolvedColumns, CompiledHeaders), GridError> {
+        if width_subpx == 0 {
+            return Err(OverflowError::RowHeightZero.into());
+        }
+        if !self.columns.iter().any(|c| c.id == col_id) {
+            return Err(GridError::InvalidInput);
+        }
+        let overrides = Self::effective_overrides(&self.manual_widths, Some((col_id, width_subpx)));
+        Self::solve_candidate(
+            &self.columns,
+            &self.header_groups,
+            viewport_width_subpx,
+            self.min_center_subpx,
+            &overrides,
+        )
     }
 
     /// Cancels any active resize preview in `O(1)`, losslessly restoring committed layout
@@ -503,7 +523,8 @@ impl ColumnLayoutState {
                 restored_scroll_x,
             }));
         }
-        let mutation = self.commit_width_impl(col_id, clamped, viewport_width_subpx, true)?;
+        let mutation =
+            self.commit_width_impl(col_id, clamped, viewport_width_subpx, Some(gesture_id))?;
         if gesture_id != 0 {
             self.advance_col_watermark(col_id, gesture_id.saturating_add(1));
         }
@@ -520,7 +541,7 @@ impl ColumnLayoutState {
         width_subpx: u32,
         viewport_width_subpx: u32,
     ) -> Result<LayoutMutation, GridError> {
-        self.commit_width_impl(col_id, width_subpx, viewport_width_subpx, false)
+        self.commit_width_impl(col_id, width_subpx, viewport_width_subpx, None)
     }
 
     fn commit_width_impl(
@@ -528,25 +549,23 @@ impl ColumnLayoutState {
         col_id: ColId,
         width_subpx: u32,
         viewport_width_subpx: u32,
-        preserve_unrelated_preview: bool,
+        gesture_id: Option<u64>,
     ) -> Result<LayoutMutation, GridError> {
-        if width_subpx == 0 {
-            return Err(OverflowError::RowHeightZero.into());
-        }
-        if !self.columns.iter().any(|c| c.id == col_id) {
-            return Err(GridError::InvalidInput);
+        let (committed_solved, committed_headers) =
+            self.solve_width_candidate(col_id, width_subpx, viewport_width_subpx)?;
+        if gesture_id.is_some() && display_order_changed(&self.committed_solved, &committed_solved)
+        {
+            let (_, restored_scroll_x) = self.cancel_preview_for(col_id, gesture_id);
+            self.bump_col_order_epoch();
+            return Ok(LayoutMutation {
+                order_changed: true,
+                layout_changed: true,
+                restored_scroll_x,
+            });
         }
         let mut next_manual = self.manual_widths.clone();
         next_manual.insert(col_id, width_subpx);
-        let committed_overrides = Self::effective_overrides(&next_manual, None);
-        let (committed_solved, committed_headers) = Self::solve_candidate(
-            &self.columns,
-            &self.header_groups,
-            viewport_width_subpx,
-            self.min_center_subpx,
-            &committed_overrides,
-        )?;
-        if preserve_unrelated_preview
+        if gesture_id.is_some()
             && let Some(prev) = self.preview.as_ref().filter(|p| p.col_id != col_id)
         {
             let prev_overrides =

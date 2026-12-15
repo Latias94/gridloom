@@ -19,7 +19,7 @@ use crate::error::{CapacityError, GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
     VerticalLayout, Viewport, compute_frame_requirements, hit_test as raw_hit_test,
-    project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
+    project_into_with_view_and_selections, resolve_hit_for_field,
 };
 use crate::group::{DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner};
 use crate::id::{ColId, DisplayKey, EditSessionId, FrameToken, RowId, ViewRank, WriteTarget};
@@ -349,16 +349,57 @@ impl GridEngine {
         Ok(())
     }
 
+    /// Reports explicit row selection or confirmed membership in the committed select-all.
+    /// Unmaterialized identities require a source lease to establish membership.
+    pub fn is_row_selected(&self, row: RowId) -> bool {
+        self.prepared().is_some_and(|view| {
+            self.interaction.selection.is_row_selected(
+                row,
+                view.token().source,
+                view.query_epoch(),
+                view.is_direct_match_row(row),
+            )
+        })
+    }
+
+    /// Resolves selection for a display rank under the committed lease. This also works
+    /// for identity-flat sources that do not provide a reverse lookup for business IDs.
+    pub fn is_row_selected_at(
+        &self,
+        source: &dyn DataSource,
+        rank: ViewRank,
+    ) -> Result<bool, PlanError> {
+        let Some(view) = self.prepared() else {
+            return Ok(false);
+        };
+        view.validate_lease(source)?;
+        Ok(view.row_info(rank, Some(source)).is_some_and(|info| {
+            info.row.is_some_and(|row| {
+                self.interaction.selection.is_row_selected(
+                    row,
+                    view.token().source,
+                    view.query_epoch(),
+                    view.is_direct_match_row(row) || (view.is_identity_flat() && info.direct_match),
+                )
+            })
+        }))
+    }
+
     /// Toggles row-identity selection for `row` against the currently bound source.
     ///
     /// Returns `false` if no source has been prepared yet.
     pub fn toggle_row_selection(&mut self, row: RowId) -> bool {
-        let Some(source) = self.dataset.source_id() else {
+        let Some(view) = self.prepared() else {
             return false;
         };
+        let (source, epoch, direct_match) = (
+            view.token().source,
+            view.query_epoch(),
+            view.is_direct_match_row(row),
+        );
         self.interaction
             .selection
-            .toggle_row_selection(row, source, self.dataset.query_epoch());
+            .toggle_row_selection(row, source, epoch, direct_match);
         true
     }
 
@@ -480,6 +521,7 @@ impl GridEngine {
         ViewEpochs {
             instance_id: self.instance_id,
             query_epoch: self.dataset.query_epoch(),
+            paging_epoch: self.prepared().map_or(0, PreparedView::paging_epoch),
             view_epoch: self.dataset.view_epoch(),
             layout_epoch: self.layout.layout_epoch(),
             frame_id: self.frame_id,
@@ -863,8 +905,17 @@ impl GridEngine {
         hit: HitTarget,
     ) -> Result<Option<ResolvedHit>, PlanError> {
         let current = self.current_token();
-        validate_hit_against_prepared(self.dataset.prepared(), hit, current, source)?;
-        raw_resolve_hit(source, hit, current)
+        let field = validate_hit_against_prepared(
+            self.prepared(),
+            self.solved_columns(),
+            hit,
+            current,
+            source,
+        )?;
+        match field {
+            Some(field) => resolve_hit_for_field(source, hit, current, field),
+            None => Ok(None),
+        }
     }
 
     /// Translates a device-pixel coordinate into a token-stamped reducer [`HitHint`] under a short read lease.
@@ -890,12 +941,18 @@ impl GridEngine {
                 group_id,
                 rank,
                 depth,
+            }
+            | HitTarget::InlineGroup {
+                token,
+                group_id,
+                rank,
+                depth,
             } => Ok(HitHint::GroupHeader {
                 token,
                 group_id,
                 rank,
                 depth,
-                sticky: true,
+                sticky: matches!(target, HitTarget::StickyGroup { .. }),
             }),
             HitTarget::ResizeHandle {
                 token,
@@ -939,7 +996,13 @@ impl GridEngine {
             HitTarget::BodyCell {
                 rank, display_col, ..
             } => {
-                validate_hit_against_prepared(self.prepared(), target, current, source)?;
+                validate_hit_against_prepared(
+                    self.prepared(),
+                    self.solved_columns(),
+                    target,
+                    current,
+                    source,
+                )?;
                 Ok(self.row_hit_hint(source, rank, display_col as usize))
             }
         }
@@ -998,13 +1061,13 @@ impl GridEngine {
         prepared.validate_lease(source)?;
         let solved = self.layout.solved_columns();
         let direction = self.viewport.direction;
-        let position = match self.interaction.selection.focus {
-            FocusTarget::Cell { key, col } => prepared
-                .locate_key_with_source(key, Some(source))
-                .zip(solved.col_index_by_id(col)),
-            FocusTarget::Row(key) => prepared
-                .locate_key_with_source(key, Some(source))
-                .map(|rank| (rank, solved.visual_to_display(0, direction).unwrap_or(0))),
+        let focus = self.interaction.selection.focus;
+        let locate = |key| self.dataset.focus_rank_with_source(focus, key, source);
+        let position = match focus {
+            FocusTarget::Cell { key, col } => locate(key).zip(solved.col_index_by_id(col)),
+            FocusTarget::Row(key) => {
+                locate(key).map(|rank| (rank, solved.visual_to_display(0, direction).unwrap_or(0)))
+            }
             FocusTarget::None
                 if self.interaction.has_pending_nav_focus()
                     && !self.layout.preview_order_diverged() =>
@@ -1070,6 +1133,18 @@ impl GridEngine {
             center_x0_subpx,
             center_x1_subpx,
             can_write_history,
+            hit_direct_match: match hit {
+                HitHint::Cell {
+                    row: Some(row),
+                    key,
+                    ..
+                } => self.prepared().is_some_and(|view| {
+                    view.is_direct_match_row(row)
+                        || (view.is_identity_flat()
+                            && key == DisplayKey::Data(crate::id::OccurrenceId::from_flat_row(row)))
+                }),
+                _ => false,
+            },
             hit,
         };
         let dirty = match self.interaction.reduce_with_layout_guard(

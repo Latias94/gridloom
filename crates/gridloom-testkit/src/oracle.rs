@@ -170,6 +170,14 @@ pub fn pixel_hit_oracle(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i3
         if !row.visible || phys_y < row.phys_y0 || phys_y >= row.phys_y1 {
             continue;
         }
+        if let Some(gridloom_core::DisplayKey::Group(group_id)) = row.key {
+            return HitTarget::InlineGroup {
+                token,
+                group_id,
+                rank: row.rank,
+                depth: row.group_depth,
+            };
+        }
         for col in pane_cols {
             if !col.visible || phys_x < col.phys_x0 || phys_x >= col.phys_x1 {
                 continue;

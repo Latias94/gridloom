@@ -839,6 +839,7 @@ impl InteractionState {
                     row,
                     step.ctx.token.source,
                     step.ctx.token.query_epoch,
+                    step.ctx.hit_direct_match,
                 );
                 Ok(dirty)
             }
@@ -872,6 +873,7 @@ impl InteractionState {
                     row,
                     step.ctx.token.source,
                     step.ctx.token.query_epoch,
+                    step.ctx.hit_direct_match,
                 );
                 Ok(dirty)
             }
@@ -926,7 +928,7 @@ impl InteractionState {
         if !self.allows_source(ctx.token.source) {
             return Ok(DirtyFlags::NONE);
         }
-        let Some((row, col)) = ctx
+        let Some((start_row, start_col)) = ctx
             .cell_position()
             .filter(|_| !self.pending_nav_focus && !modifiers.contains(Modifiers::SHIFT))
             .or_else(|| self.lead_cell(ctx))
@@ -944,6 +946,7 @@ impl InteractionState {
         };
         let last_row = ctx.row_count - 1;
         let last_col = ctx.col_count - 1;
+        let (row, col) = (start_row, start_col);
         let backwards_tab = key == KeyCode::Tab && modifiers.contains(Modifiers::SHIFT);
         let (row, col) = match key {
             KeyCode::ArrowUp => (row.saturating_sub(1), col),
@@ -970,16 +973,25 @@ impl InteractionState {
         )?;
         self.selection.focus = focus;
         self.pending_nav_focus = focus == FocusTarget::None;
-        self.select_cell(
-            row,
-            col,
-            if key == KeyCode::Tab {
-                Modifiers::NONE
-            } else {
-                modifiers
-            },
-            ctx,
-        );
+        if key != KeyCode::Tab && modifiers.contains(Modifiers::SHIFT) {
+            let order = ctx.visual_order();
+            let ranges = &mut self.selection.ranges;
+            if !ranges.extend(order, row, col) {
+                ranges.begin(order, start_row, start_col, modifiers.primary());
+                ranges.extend(order, row, col);
+            }
+        } else {
+            self.select_cell(
+                row,
+                col,
+                if key == KeyCode::Tab {
+                    Modifiers::NONE
+                } else {
+                    modifiers
+                },
+                ctx,
+            );
+        }
         Ok(dirty)
     }
 
@@ -1473,9 +1485,12 @@ mod tests {
             instance_id: 0,
             source: SourceId(1),
             data_rev: 1,
+            order_rev: None,
+            membership_rev: None,
             topology_rev: 0,
             semantic_rev: 0,
             query_epoch: 1,
+            paging_epoch: 1,
             view_epoch: 1,
             layout_epoch: 1,
             frame_id: 1,

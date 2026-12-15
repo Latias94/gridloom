@@ -126,9 +126,11 @@ impl Accumulator {
                     NumericBound::UInt(value) => {
                         *integer = integer.and_then(|sum| sum.checked_add(i128::from(value)));
                     }
-                    NumericBound::Float(_) => *has_float = true,
+                    NumericBound::Float(value) => {
+                        *has_float = true;
+                        float.add(value.as_f64());
+                    }
                 }
-                float.add(as_float(number));
             }
             Self::Avg { count, mean } => {
                 let value = as_float(number);
@@ -151,7 +153,10 @@ impl Accumulator {
     fn finish(self) -> Result<OwnedValue, PlanError> {
         match self {
             Self::Sum(_, _, _, false) | Self::Avg { count: 0, .. } => Ok(OwnedValue::Null),
-            Self::Sum(_, float, true, true) => Ok(OwnedValue::Float(float.total())),
+            Self::Sum(integer, mut float, true, true) => {
+                float.add_integer(integer.ok_or(PlanError::AggregateOverflow)?);
+                Ok(OwnedValue::Float(float.total()))
+            }
             Self::Sum(integer, _, false, true) => integer
                 .map(|sum| OwnedValue::Float(sum as f64))
                 .ok_or(PlanError::AggregateOverflow),
@@ -194,6 +199,18 @@ impl Default for Neumaier {
 }
 
 impl Neumaier {
+    fn add_integer(&mut self, integer: i128) {
+        let sign = if integer < 0 { -1.0 } else { 1.0 };
+        let mut remaining = integer.unsigned_abs();
+        while remaining != 0 {
+            let bits = u128::BITS - remaining.leading_zeros();
+            let shift = bits.saturating_sub(f64::MANTISSA_DIGITS);
+            let high = (remaining >> shift) << shift;
+            self.add(sign * high as f64);
+            remaining -= high;
+        }
+    }
+
     fn add(&mut self, value: f64) {
         let mut value = value * self.scale;
         if !(self.sum + value).is_finite() {
@@ -226,16 +243,21 @@ pub(crate) fn facets(
     let mut counts = BTreeMap::<TypedValueKey, u64>::new();
     let mut min = None;
     let mut max = None;
-    for ordinal in 0..count {
+    'rows: for ordinal in 0..count {
         let row = source
             .row_at(ordinal)
             .value()
             .ok_or(PlanError::IncompleteData)?;
-        if !filters
-            .iter_mut()
-            .all(|filter| filter.evaluate(source, row) == TriMatch::True)
-        {
-            continue;
+        let mut unknown = false;
+        for filter in &mut filters {
+            match filter.evaluate(source, row) {
+                TriMatch::False => continue 'rows,
+                TriMatch::Unknown => unknown = true,
+                TriMatch::True => {}
+            }
+        }
+        if unknown {
+            return Err(PlanError::IncompleteData);
         }
         let value = source
             .cell(row, field)

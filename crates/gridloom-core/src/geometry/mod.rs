@@ -79,6 +79,7 @@ impl Viewport {
 pub struct RowBand {
     pub rank: ViewRank,
     pub key: Option<DisplayKey>,
+    pub group_depth: u16,
     pub source_ordinal: Option<u64>,
     pub local_y0: i64,
     pub local_y1: i64,
@@ -303,7 +304,7 @@ mod hit;
 mod projection;
 mod selection;
 
-pub use hit::{HitTarget, ResolvedHit, hit_test, resolve_hit};
+pub use hit::{HitTarget, ResolvedHit, hit_test, resolve_hit, resolve_hit_for_field};
 pub use projection::{
     compute_frame_requirements, project_into, project_into_with_view_and_selections,
 };
@@ -331,9 +332,12 @@ mod tests {
         instance_id: 0,
         source: SourceId(7),
         data_rev: 12,
+        order_rev: None,
+        membership_rev: None,
         topology_rev: 0,
         semantic_rev: 0,
         query_epoch: 1,
+        paging_epoch: 1,
         view_epoch: 3,
         layout_epoch: 5,
         frame_id: 9,
@@ -993,7 +997,7 @@ mod tests {
         );
         let gap = DisplayKey::Gap {
             source: TOKEN.source,
-            query_epoch: 0,
+            paging_epoch: 0,
             route: PageRoute::TreeRoots,
             ordinal: 0,
         };

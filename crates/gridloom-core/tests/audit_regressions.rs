@@ -161,9 +161,12 @@ fn partial_commit_records_prefix_clears_stale_redo_serializes_writes_and_rejects
         instance_id: 0,
         source: SourceId(1),
         data_rev: 1,
+        order_rev: None,
+        membership_rev: None,
         topology_rev: 0,
         semantic_rev: 0,
         query_epoch: 1,
+        paging_epoch: 1,
         view_epoch: 1,
         layout_epoch: 1,
         frame_id: 1,
@@ -600,12 +603,13 @@ fn second_pass_audit_engine_invariants() {
 
     // Revision-only prepare (same view_epoch) invalidates stale page tracker slots.
     let ve = fresh.epochs().view_epoch;
+    let paging_epoch = fresh.epochs().paging_epoch;
     for i in 0..16_u64 {
         fresh
             .page_tracker_mut()
             .register(PageKey {
                 source: SourceId(7),
-                query_epoch: ve,
+                paging_epoch,
                 snapshot_rev: 1,
                 route: PageRoute::Flat,
                 projection_hash: 0,

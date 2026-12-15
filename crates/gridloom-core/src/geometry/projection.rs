@@ -185,6 +185,7 @@ impl RowStrip<'_> {
             rows.push(RowBand {
                 rank: ViewRank(self.visual_start + rank),
                 key: None,
+                group_depth: 0,
                 source_ordinal: None,
                 local_y0: local.start,
                 local_y1: local.end,
@@ -678,9 +679,12 @@ pub fn project_into_with_view_and_selections<'b>(
         if vt.instance_id != input.token.instance_id
             || vt.source != input.token.source
             || vt.data_rev != input.token.data_rev
+            || vt.order_rev != input.token.order_rev
+            || vt.membership_rev != input.token.membership_rev
             || vt.topology_rev != input.token.topology_rev
             || vt.semantic_rev != input.token.semantic_rev
             || vt.query_epoch != input.token.query_epoch
+            || vt.paging_epoch != input.token.paging_epoch
             || vt.view_epoch != input.token.view_epoch
             || view.body_count() != input.rows.len()
             || view.pinned_rows(VerticalBand::PinnedTop).len() as u64
@@ -717,8 +721,11 @@ pub fn project_into_with_view_and_selections<'b>(
         if let Some(view) = prepared {
             for row in rows {
                 row.source_ordinal = view.source_ordinal(row.rank);
-                if row.source_ordinal.is_none() {
-                    row.key = view.materialized_display_key_at(row.rank);
+                if row.source_ordinal.is_none()
+                    && let Some(info) = view.row_info(row.rank, None)
+                {
+                    row.key = Some(info.key);
+                    row.group_depth = info.group_depth;
                 }
             }
         }

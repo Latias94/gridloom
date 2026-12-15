@@ -11,7 +11,7 @@ use crate::error::{GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
     VerticalLayout, Viewport, compute_frame_requirements, hit_test as raw_hit_test,
-    project_into_with_view_and_selections, resolve_hit as raw_resolve_hit,
+    project_into_with_view_and_selections, resolve_hit_for_field,
 };
 use crate::group::{
     DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner, GroupSortPolicy, MAX_GROUP_DEPTH,
@@ -140,6 +140,7 @@ impl TableView {
         let epochs = ViewEpochs {
             instance_id: self.instance_id,
             query_epoch: 1,
+            paging_epoch: 1,
             view_epoch: next_view_epoch,
             layout_epoch: self.layout.layout_epoch(),
             frame_id: next_frame_id,
@@ -162,11 +163,7 @@ impl TableView {
                 remote_budgets: RemoteTreeBudgets::default(),
             },
         )?;
-        let changed = self
-            .prepared
-            .as_ref()
-            .is_some_and(|view| view.validate_lease(source).is_err());
-        prepared.reconcile_query_epoch(self.prepared.as_ref(), changed);
+        prepared.reconcile_epochs(self.prepared.as_ref());
         let axis = RowAxis::fixed(prepared.row_count(), self.row_height_subpx)?;
         self.group_interner = interner;
         self.view_epoch = next_view_epoch;
@@ -202,9 +199,12 @@ impl TableView {
                 instance_id: self.instance_id,
                 source: SourceId(0),
                 data_rev: 0,
+                order_rev: None,
+                membership_rev: None,
                 topology_rev: 0,
                 semantic_rev: 0,
                 query_epoch: 0,
+                paging_epoch: 0,
                 view_epoch: self.view_epoch,
                 layout_epoch: self.layout.layout_epoch(),
                 frame_id: self.frame_id,
@@ -268,8 +268,17 @@ impl TableView {
         hit: HitTarget,
     ) -> Result<Option<ResolvedHit>, PlanError> {
         let current = self.current_token();
-        validate_hit_against_prepared(self.prepared.as_ref(), hit, current, source)?;
-        raw_resolve_hit(source, hit, current)
+        let field = validate_hit_against_prepared(
+            self.prepared(),
+            self.solved_columns(),
+            hit,
+            current,
+            source,
+        )?;
+        match field {
+            Some(field) => resolve_hit_for_field(source, hit, current, field),
+            None => Ok(None),
+        }
     }
 }
 

@@ -10,12 +10,12 @@
 - NaN floats or inconsistent SQL vs local collations violate strict weak ordering and cause unstable pagination or panics.
 
 ## Decision Outcome
-- `GridEngine` / `GridState` is strictly monomorphic (`'static + Send + Sync`) and borrows `&dyn DataSource` (plus optional `TreeTopologySource` / `BatchSource` hooks) only during `prepare()`, `resolve_hit()`, and `export()` calls. Hot-path `project_into()` and `hit_test()` never call `DataSource`.
+- `GridEngine` / `GridState` is strictly monomorphic (`'static + Send + Sync`). Preparation, hit and focus resolution, clipboard operations, analytics, and lease-aware measurements and resident-row resolution can borrow `&dyn DataSource` for the duration of the call. Hot-path `project_into()` and `hit_test()` never call `DataSource`.
 - `DataSource` represents an immutable, non-blocking read lease over materialized host state (e.g. bounded SQLite page cache or read-phase ECS world). It exposes `BatchSource` discovery via `fn batch_source(&self) -> Option<&dyn BatchSource>` while keeping the base trait dyn-compatible.
 - `Read<T>` distinguishes `Value(T)`, `Missing` (not yet resident), and `Failed(u16)` from `CellValue::Null`.
 - `ExecutionPlan` negotiates per-stage execution (`Local`, `Remote`, `Bypass`, `Unsupported`) across filter, sort, tree closure, grouping, seek, and export from `SourceCapabilities` and `Count::{Exact, LowerBound, Unknown}`.
 - `SortSpec` compares signed integers, unsigned integers, and floats exactly in a shared numeric order. Null and unavailable-read placement stay independent of sort direction. Collation ties advance to the next sort key before the final source-slot tie-breaker. Plan negotiation validates host comparators and predicates through the source lease, whose semantic revision is stamped into the frame token.
-- Paged requests use `PageKey { source, query_epoch, snapshot, route, projection, start, limit, request_id }`; backends must verify true snapshot/generation consistency and invalidate cached pages and checkpoints on snapshot drift.
+- Paged requests use `PageKey { source, paging_epoch, snapshot_rev, route, projection_hash, start, limit, request_id }`. The paging epoch scopes remote ordinal order, independently of the membership `query_epoch` used by select-all. Backends must verify both the paging generation and snapshot revision and invalidate cached pages and checkpoints when either changes. Page fills can resolve old gaps only within the same paging generation; topology revisions must distinguish structural changes from residency-only updates.
 
 ## Consequences & Trade-offs
 - **Gains**: Zero generic contagion, zero-copy compatibility with ECS/Arrow/SQLite, deterministic pagination, and safe refusal of invalid global operations on windowed sources.

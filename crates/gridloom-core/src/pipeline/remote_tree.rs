@@ -3,7 +3,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{GridError, OverflowError, TopologyError};
-use crate::id::{OccurrenceId, PageRoute, Slot, ViewRank};
+use crate::id::{OccurrenceId, PageRoute, RowId, Slot, ViewRank};
 use crate::source::{Count, TreeNodeMeta, TreeTopologySource};
 use crate::tree::{Keep, TreeExpansionState, VisibleTreeNode};
 
@@ -43,6 +43,7 @@ pub enum RemoteTreeSegment {
 pub(super) struct RemoteTreeRows {
     pub(super) segments: Vec<RemoteTreeSegment>,
     pub(super) tree_nodes: Vec<VisibleTreeNode>,
+    pub(super) direct_match_rows: Vec<RowId>,
     ends: Vec<u64>,
     data_ranks: BTreeMap<OccurrenceId, ViewRank>,
     page_ranks: BTreeMap<(PageRoute, u64), (ViewRank, u64)>,
@@ -101,7 +102,7 @@ impl RemoteTreeRows {
     }
 }
 
-type ResidentBranch = BTreeMap<u64, (Slot, TreeNodeMeta)>;
+type ResidentBranch = BTreeMap<u64, (Slot, TreeNodeMeta, bool)>;
 
 #[derive(Default)]
 struct ResidentIndex {
@@ -112,6 +113,7 @@ struct ResidentIndex {
 impl ResidentIndex {
     fn build(
         topology: &dyn TreeTopologySource,
+        filtering: bool,
         max_segments: usize,
     ) -> Result<Self, TopologyError> {
         let mut index = Self::default();
@@ -133,7 +135,14 @@ impl ResidentIndex {
                     .branches
                     .entry(route)
                     .or_default()
-                    .insert(ordinal, (Slot(slot), node))
+                    .insert(
+                        ordinal,
+                        (
+                            Slot(slot),
+                            node,
+                            !filtering || topology.remote_direct_match(node.occurrence),
+                        ),
+                    )
                     .is_some()
             {
                 return Err(TopologyError::InvalidPageOrdinal { route, ordinal });
@@ -179,7 +188,7 @@ struct BranchWalk<'a> {
     depth: u16,
     next: u64,
     count: Count,
-    residents: Option<alloc::collections::btree_map::Iter<'a, u64, (Slot, TreeNodeMeta)>>,
+    residents: Option<alloc::collections::btree_map::Iter<'a, u64, (Slot, TreeNodeMeta, bool)>>,
 }
 
 impl<'a> BranchWalk<'a> {
@@ -249,11 +258,20 @@ pub(super) fn prepare_remote_tree(
     filtering: bool,
     budgets: RemoteTreeBudgets,
 ) -> Result<RemoteTreeRows, GridError> {
-    let index = ResidentIndex::build(topology, budgets.max_segments)?;
+    let index = ResidentIndex::build(topology, filtering, budgets.max_segments)?;
     let mut rows = RemoteTreeRows::default();
+    rows.direct_match_rows
+        .extend(index.branches.values().flat_map(|branch| {
+            branch
+                .values()
+                .filter_map(|&(_, node, direct)| direct.then_some(node.row))
+        }));
+    rows.direct_match_rows.sort_unstable();
+    rows.direct_match_rows.dedup();
     let mut walk = vec![BranchWalk::new(topology, &index, PageRoute::TreeRoots, 0)];
     while let Some(branch) = walk.last_mut() {
-        let Some((&ordinal, &(slot, node))) = branch.residents.as_mut().and_then(Iterator::next)
+        let Some((&ordinal, &(slot, node, direct_match))) =
+            branch.residents.as_mut().and_then(Iterator::next)
         else {
             branch.finish(&mut rows, budgets)?;
             walk.pop();
@@ -282,7 +300,7 @@ pub(super) fn prepare_remote_tree(
                 group_depth: 0,
                 has_children,
                 expanded,
-                direct_match: !filtering || topology.remote_direct_match(node.occurrence),
+                direct_match,
                 keep: Keep::Yes,
             }),
             branch.route,

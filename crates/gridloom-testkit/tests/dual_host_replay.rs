@@ -12,6 +12,9 @@ use gridloom_core::{
 use gridloom_testkit::replay::{SimHost, SimHostMode, TraceStep, run_dual_host_replay};
 use gridloom_testkit::standard_pinned_columns;
 
+#[path = "dual_host_replay/audit.rs"]
+mod audit;
+
 #[test]
 fn dual_host_replay_flat_grid_edit_sort_undo_redo_targets_exact_row_and_version() {
     let cols = standard_pinned_columns(3);
@@ -390,9 +393,12 @@ fn complexity_scaling_verify_output_sensitive_projection_and_chunked_seek() {
         instance_id: 0,
         source: SourceId(1),
         data_rev: 1,
+        order_rev: None,
+        membership_rev: None,
         topology_rev: 0,
         semantic_rev: 0,
         query_epoch: 1,
+        paging_epoch: 1,
         view_epoch: 1,
         layout_epoch: 1,
         frame_id: 1,

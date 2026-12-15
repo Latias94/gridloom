@@ -1,7 +1,7 @@
 use super::{GridViewSnapshot, RowIdentityMode};
 use crate::column::HeaderKind;
 use crate::error::PlanError;
-use crate::id::{ColId, DisplayKey, FrameToken, GroupId, RecordVersion, RowId, ViewRank};
+use crate::id::{ColId, DisplayKey, FieldId, FrameToken, GroupId, RecordVersion, RowId, ViewRank};
 use crate::pipeline::validate_frame_lease;
 use crate::source::DataSource;
 use crate::units::{LayoutDirection, PinZone, ResizeEdge, VerticalBand};
@@ -22,6 +22,12 @@ pub enum HitTarget {
         depth: u16,
     },
     StickyGroup {
+        token: FrameToken,
+        group_id: GroupId,
+        rank: ViewRank,
+        depth: u16,
+    },
+    InlineGroup {
         token: FrameToken,
         group_id: GroupId,
         rank: ViewRank,
@@ -48,6 +54,7 @@ impl HitTarget {
             Self::ResizeHandle { token, .. }
             | Self::Header { token, .. }
             | Self::StickyGroup { token, .. }
+            | Self::InlineGroup { token, .. }
             | Self::BodyCell { token, .. } => Some(token),
         }
     }
@@ -114,20 +121,31 @@ pub fn hit_test(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i32) -> Hi
     } else {
         return HitTarget::Empty;
     };
+    let Some(row) = rows
+        .get(rows.partition_point(|row| row.phys_y1 <= phys_y))
+        .filter(|row| row.visible && phys_y >= row.phys_y0)
+    else {
+        return HitTarget::Empty;
+    };
+    if let Some(DisplayKey::Group(group_id)) = row.key {
+        return HitTarget::InlineGroup {
+            token,
+            group_id,
+            rank: row.rank,
+            depth: row.group_depth,
+        };
+    }
     let split_start = snapshot.col_splits[pane];
     let split_end = snapshot.col_splits[pane + 1];
     let Some(cols) = snapshot.cols.get(split_start..split_end) else {
         return HitTarget::Empty;
     };
-    let row = rows.get(rows.partition_point(|row| row.phys_y1 <= phys_y));
     let col = if pane == 1 && snapshot.direction == LayoutDirection::Rtl {
         cols.get(cols.partition_point(|col| col.phys_x0 > phys_x))
     } else {
         cols.get(cols.partition_point(|col| col.phys_x1 <= phys_x))
     };
-    if let (Some(row), Some(col)) = (row, col)
-        && row.visible
-        && phys_y >= row.phys_y0
+    if let Some(col) = col
         && col.visible
         && (col.phys_x0..col.phys_x1).contains(&phys_x)
     {
@@ -163,13 +181,32 @@ pub struct ResolvedHit {
     pub version: RecordVersion,
 }
 
-/// Resolves a body hit against a current short read lease. A keyless hit uses
+/// Resolves a body hit and reads its row-level version. A keyless hit uses
 /// source ordinals only for a flat view in source order. Transformed views must
 /// supply a display key before resolving the hit.
 pub fn resolve_hit(
     source: &dyn DataSource,
     hit: HitTarget,
     current_token: FrameToken,
+) -> Result<Option<ResolvedHit>, PlanError> {
+    resolve_hit_in_scope(source, hit, current_token, None)
+}
+
+/// Resolves a body hit using the OCC version of the supplied, host-validated field.
+pub fn resolve_hit_for_field(
+    source: &dyn DataSource,
+    hit: HitTarget,
+    current_token: FrameToken,
+    field: FieldId,
+) -> Result<Option<ResolvedHit>, PlanError> {
+    resolve_hit_in_scope(source, hit, current_token, Some(field))
+}
+
+fn resolve_hit_in_scope(
+    source: &dyn DataSource,
+    hit: HitTarget,
+    current_token: FrameToken,
+    field: Option<FieldId>,
 ) -> Result<Option<ResolvedHit>, PlanError> {
     let Some(token) = hit.token() else {
         return Ok(None);
@@ -204,7 +241,11 @@ pub fn resolve_hit(
         Some(DisplayKey::Group(_) | DisplayKey::Summary(_) | DisplayKey::Gap { .. }) | None => None,
     };
     Ok(row.and_then(|row_id| {
-        let version = source.record_version(row_id).value()?;
+        let version = match field {
+            Some(field) => source.field_version(row_id, field),
+            None => source.record_version(row_id),
+        }
+        .value()?;
         Some(ResolvedHit {
             token,
             rank,

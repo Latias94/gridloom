@@ -162,6 +162,8 @@ pub struct ReduceContext {
     pub center_x1_subpx: i64,
     /// Whether the active data source supports atomic revisioned writes for Grid-owned history.
     pub can_write_history: bool,
+    /// Whether the hit row belongs to the committed direct-match selection domain.
+    pub hit_direct_match: bool,
     pub hit: HitHint,
 }
 
@@ -179,6 +181,7 @@ impl Default for ReduceContext {
             center_x0_subpx: 0,
             center_x1_subpx: 0,
             can_write_history: true,
+            hit_direct_match: false,
             hit: HitHint::Empty,
         }
     }

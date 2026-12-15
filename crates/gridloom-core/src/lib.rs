@@ -142,7 +142,7 @@ pub use geometry::{
     ColBand, FrameBuffers, FrameRequirements, GridViewSnapshot, HeaderFragment, HitTarget,
     ProjectionInput, ResizeHandleRect, ResolvedHit, RowBand, RowIdentityMode, SelectionFragment,
     StickyGroupFragment, VerticalLayout, Viewport, compute_frame_requirements, hit_test,
-    project_into, project_into_with_view_and_selections, resolve_hit,
+    project_into, project_into_with_view_and_selections, resolve_hit, resolve_hit_for_field,
 };
 pub use group::{
     DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner, GroupNode, GroupSortPolicy,

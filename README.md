@@ -18,7 +18,7 @@ Bring your own renderer (GPUI, egui, iced, wgpu, web/WASM, or TUI) — Gridloom 
 
 ## Design pillars
 
-- **Monomorphic core + short read leases:** `GridEngine` and `TableView` carry zero `<T>` row generics and zero `'world` lifetimes (`Send + Sync`). Hosts pass `&dyn DataSource` only during `prepare()`, hit resolution, and clipboard operations.
+- **Monomorphic core + short read leases:** `GridEngine` and `TableView` have no row generics or retained host borrows (`Send + Sync`). Pass `&dyn DataSource` for preparation, hit and focus resolution, clipboard operations, analytics, and lease-aware measurements and resident-row resolution. Projection and geometric hit-testing never need a lease.
 - **Zero-allocation steady-state frames:** `FrameRequirements` pre-flights exact buffer capacities once; `project_into()` and `hit_test()` never call back into `DataSource` and allocate **0 bytes** across 10,000+ scrolled frames (enforced by a `GlobalAlloc` counting gate).
 - **Watertight fixed-point geometry:** Coordinates use fixed-point `SubPx` (`1 px = 64 SubPx`) and `ScaleQ16` fractional-DPI snapping with 3-pane horizontal pinning (`Left` / `Center` / `Right`), priority-ordered pin demotion, and multi-level header compilation.
 - **First-class DAG-safe `TreeGrid`:** Separates `RowId` (write entity) from `OccurrenceId` (tree path appearance), builds an iterative stack-safe `TreeIndex` (verified to 100,000+ depth), records explicit boolean expansion overrides (immune to node remounts), and keeps filtered expansion views 100% reversible.
@@ -149,10 +149,10 @@ Measured with `cargo bench -p gridloom-bench --bench gridloom_bench` on an Intel
 ## Architecture & ADRs
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Module topology, data flow, and hard invariants.
-- [ADR-0001](docs/adr/0001-monomorphic-core-and-read-leases.md) — Monomorphic core & short read leases.
-- [ADR-0002](docs/adr/0002-fixed-point-geometry-and-zero-alloc-projection.md) — Fixed-point `SubPx` geometry & zero-allocation projection.
-- [ADR-0003](docs/adr/0003-anti-aba-writes-and-history-ownership.md) — Anti-ABA OCC write targets & single-authority history ownership.
-- [ADR-0004](docs/adr/0004-dag-safe-treegrid-and-reversible-filter-state.md) — DAG-safe `TreeGrid` & reversible filter expansion state.
+- [ADR-0001](docs/adr/0001-identity-topology-and-anti-aba.md) — Identity, DAG topology, and anti-ABA writes.
+- [ADR-0002](docs/adr/0002-short-lease-datasource-and-execution-plan.md) — Short-lease `DataSource` and multi-stage execution plan.
+- [ADR-0003](docs/adr/0003-axis-geometry-and-zero-alloc-projection.md) — Fixed-point axes, three-pane geometry, and zero-allocation projection.
+- [ADR-0004](docs/adr/0004-atomic-reducer-and-single-history-ownership.md) — Atomic reducer, explicit tree overlays, and single history ownership.
 
 ## License
 

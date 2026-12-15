@@ -13,8 +13,8 @@ Gridloom separates identity into explicit, strongly typed domains:
 - `SourceId(u64)`: Identifies a dataset instance; switching `SourceId` isolates history, selections, and in-flight transactions.
 - `RowId(u64)`: Stable business entity identity that is never reused for a distinct entity within a `SourceId` lifetime. Combined with `RecordVersion(u64)` (per-record or per-field version), it forms `WriteTarget { source, row, field, expected_version }`.
 - `OccurrenceId(u64)`: Identifies a specific appearance of a `RowId` along a tree path. Tree expansion, path focus, and local visual edits key on `OccurrenceId`. Flat sources with unique `RowId` map `OccurrenceId(row_id.0)` in O(1).
-- `GroupId(u64)` and `DisplayKey::{Data(OccurrenceId), Group(GroupId), Gap { source, query_epoch, route, ordinal }}`: Disjoint namespaces for synthetic groups and unloaded remote placeholders (`Gap` is never writable).
-- `ViewRank(u64)` and `FrameToken { source_id, data_rev, view_epoch, layout_epoch, frame_id }`: Display ordinals always pair with `FrameToken` so stale UI hits revalidate by `DisplayKey` before mutating state.
+- `DisplayKey` separates data occurrences, groups, summaries, and unloaded `Gap { source, paging_epoch, route, ordinal }` placeholders. Only data occurrences are writable.
+- `ViewRank(u64)` pairs with `FrameToken` so stale UI hits revalidate before resolving a `DisplayKey`. The token stamps the source, data, order, membership, topology, and semantic revisions alongside view and layout identity.
 - Multi-occurrence and hierarchical topology enter through an optional `TreeTopologySource` read lease rather than forcing every flat `DataSource` to carry tree metadata.
 
 ## Consequences & Trade-offs
