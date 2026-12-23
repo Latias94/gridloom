@@ -60,7 +60,7 @@ impl AnchorViewport {
         })?;
         let rank = view.body_to_visual(ViewRank(rank))?;
         let key = view
-            .row_info(rank, source)
+            .row_info_validated(rank, source)
             .map(|info| info.key)
             .or_else(|| view.display_key_at(rank))?;
         let key = cached

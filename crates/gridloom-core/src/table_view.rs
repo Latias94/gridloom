@@ -13,9 +13,7 @@ use crate::geometry::{
     VerticalLayout, Viewport, compute_frame_requirements, hit_test as raw_hit_test,
     project_into_with_view_and_selections, resolve_hit_for_field,
 };
-use crate::group::{
-    DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner, GroupSortPolicy, MAX_GROUP_DEPTH,
-};
+use crate::group::{GroupSortPolicy, GroupState, MAX_GROUP_DEPTH};
 use crate::id::{ColId, FieldId, FilterId, FrameToken, SourceId};
 use crate::layout_state::{
     ColumnLayoutState, DEFAULT_MIN_CENTER_SUBPX, next_view_instance_id, toggle_sort_in_query,
@@ -39,7 +37,7 @@ pub struct TableView {
     instance_id: u64,
     layout: ColumnLayoutState,
     query: QuerySpec,
-    group_interner: GroupInterner,
+    groups: GroupState,
     prepared: Option<PreparedView>,
     row_axis: RowAxis,
     row_height_subpx: u32,
@@ -65,7 +63,7 @@ impl TableView {
             instance_id: next_view_instance_id(),
             layout,
             query: QuerySpec::default(),
-            group_interner: GroupInterner::default(),
+            groups: GroupState::default(),
             prepared: None,
             row_axis,
             row_height_subpx,
@@ -203,23 +201,20 @@ impl TableView {
             .prepared
             .as_ref()
             .is_some_and(|view| view.token().source != source.source_id());
-        let mut interner = self
-            .group_interner
-            .stage(source_changed, DEFAULT_GROUP_BUDGET);
+        let mut groups = self.groups.stage(source_changed);
         let mut prepared = prepare_view_candidate(
             source,
             &self.query,
             epochs,
             &mut CandidateExpansion {
                 tree: &mut TreeExpansionState::default(),
-                groups: &GroupExpansionState::default(),
-                interner: &mut interner,
+                groups: &mut groups,
                 remote_budgets: RemoteTreeBudgets::default(),
             },
         )?;
         prepared.reconcile_epochs(self.prepared.as_ref());
         let axis = RowAxis::fixed(prepared.row_count(), self.row_height_subpx)?;
-        self.group_interner = interner;
+        self.groups = groups;
         self.view_epoch = next_view_epoch;
         self.frame_id = next_frame_id;
         self.row_axis = axis;

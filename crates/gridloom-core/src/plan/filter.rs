@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use super::{FilterExpr, FilterOp, TriMatch, cmp_numeric, lowercase};
+use super::{FilterExpr, FilterOp, TriMatch, cmp_numeric};
 use crate::error::PlanError;
 use crate::id::{CustomFilterId, FieldId, RowId};
 use crate::source::{CellValue, DataSource, NumericBound, Read};
@@ -168,18 +168,18 @@ const fn negate(value: TriMatch) -> TriMatch {
 #[derive(Debug)]
 enum CompiledPredicate<'a> {
     Simple(&'a FilterOp),
-    ContainsLowercase(LowercasePattern),
-    EqualsLowercase(Vec<char>),
+    ContainsLowercase(alloc::string::String),
+    EqualsLowercase(alloc::string::String),
 }
 
 impl<'a> CompiledPredicate<'a> {
     fn new(op: &'a FilterOp) -> Self {
         match op {
             FilterOp::ContainsUnicodeLowercase(needle) => {
-                Self::ContainsLowercase(LowercasePattern::new(needle))
+                Self::ContainsLowercase(needle.to_lowercase())
             }
             FilterOp::EqualsUnicodeLowercase(needle) => {
-                Self::EqualsLowercase(lowercase(needle).collect())
+                Self::EqualsLowercase(needle.to_lowercase())
             }
             _ => Self::Simple(op),
         }
@@ -188,10 +188,10 @@ impl<'a> CompiledPredicate<'a> {
     fn matches(&self, value: CellValue<'_>) -> bool {
         match self {
             Self::ContainsLowercase(pattern) => {
-                matches!(value, CellValue::Text(text) if pattern.is_contained_in(text))
+                matches!(value, CellValue::Text(text) if text.to_lowercase().contains(pattern))
             }
             Self::EqualsLowercase(needle) => {
-                matches!(value, CellValue::Text(text) if lowercase(text).eq(needle.iter().copied()))
+                matches!(value, CellValue::Text(text) if text.to_lowercase()==*needle)
             }
             Self::Simple(op) => match op {
                 FilterOp::Equals(expected) => expected.matches(value),
@@ -222,46 +222,6 @@ impl<'a> CompiledPredicate<'a> {
                 }
             },
         }
-    }
-}
-
-#[derive(Debug)]
-struct LowercasePattern {
-    needle: Vec<char>,
-    prefix: Vec<usize>,
-}
-
-impl LowercasePattern {
-    fn new(needle: &str) -> Self {
-        let needle: Vec<_> = lowercase(needle).collect();
-        let mut prefix = vec![0; needle.len()];
-        let mut matched = 0;
-        for (index, &ch) in needle.iter().enumerate().skip(1) {
-            matched = Self::advance(&needle, &prefix, matched, ch);
-            prefix[index] = matched;
-        }
-        Self { needle, prefix }
-    }
-
-    fn advance(needle: &[char], prefix: &[usize], mut matched: usize, ch: char) -> usize {
-        while matched != 0 && needle[matched] != ch {
-            matched = prefix[matched - 1];
-        }
-        matched + usize::from(needle[matched] == ch)
-    }
-
-    fn is_contained_in(&self, text: &str) -> bool {
-        if self.needle.is_empty() {
-            return true;
-        }
-        let mut matched = 0;
-        for ch in lowercase(text) {
-            matched = Self::advance(&self.needle, &self.prefix, matched, ch);
-            if matched == self.needle.len() {
-                return true;
-            }
-        }
-        false
     }
 }
 

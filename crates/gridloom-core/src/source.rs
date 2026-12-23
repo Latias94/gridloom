@@ -269,6 +269,22 @@ pub enum GroupValue {
 }
 
 impl GroupValue {
+    /// Preserves numeric type and signed zero while canonicalizing NaNs.
+    pub fn from_cell_typed_exact(value: CellValue<'_>) -> Self {
+        match value {
+            CellValue::UInt(v) => Self::UInt(v),
+            CellValue::Float(v) if !v.is_nan() => Self::Float(v.to_bits()),
+            _ => Self::from_cell(value),
+        }
+    }
+    fn numeric_tie_break(&self) -> (u8, u64) {
+        match self {
+            Self::Int(_) => (0, 0),
+            Self::UInt(_) => (1, 0),
+            Self::Float(bits) => (2, *bits),
+            _ => (3, 0),
+        }
+    }
     pub fn from_cell(value: CellValue<'_>) -> Self {
         if let Some(number) = NumericBound::from_cell(value) {
             return match number.canonicalized() {
@@ -311,6 +327,7 @@ impl Ord for GroupValue {
             other.as_cell_value(),
             TextCollation::Binary,
         )
+        .then_with(|| self.numeric_tie_break().cmp(&other.numeric_tie_break()))
     }
 }
 
@@ -537,6 +554,11 @@ pub trait BatchSource {
 pub trait DataSource {
     fn source_id(&self) -> SourceId;
     fn revision(&self) -> u64;
+
+    /// Backend snapshot shared by sibling page requests. May stay stable during backfill.
+    fn snapshot_revision(&self) -> u64 {
+        self.revision()
+    }
     fn capabilities(&self) -> SourceCapabilities;
     fn count(&self) -> Count;
     fn row_at(&self, ordinal: u64) -> Read<RowId>;

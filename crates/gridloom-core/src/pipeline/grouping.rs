@@ -7,7 +7,7 @@ use core::ops::Range;
 use super::{DirectMatch, PreparedRowInfo};
 use crate::error::PlanError;
 use crate::group::{
-    GroupExpansionState, GroupInterner, GroupNode, GroupSortPolicy, GroupSpan, GroupSpanIndex,
+    GroupExpansionState, GroupNode, GroupSortPolicy, GroupSpan, GroupSpanIndex, GroupState,
 };
 use crate::id::{DisplayKey, GroupId, OccurrenceId, RowId, ViewRank};
 use crate::plan::QuerySpec;
@@ -46,13 +46,14 @@ pub(super) enum GroupInput<'a> {
 pub(super) fn group_rows(
     source: &dyn DataSource,
     query: &QuerySpec,
-    interner: &mut GroupInterner,
-    expansion: &GroupExpansionState,
+    state: &mut GroupState,
     roots: impl Iterator<Item = GroupRoot>,
     input: GroupInput<'_>,
     matches: &[DirectMatch],
 ) -> Result<GroupedRows, PlanError> {
-    let mut retained = interner.retention(expansion)?;
+    state.apply_paths();
+    let interner = &mut state.interner;
+    let mut retained = interner.retention(&state.expansion)?;
     let mut top = Bucket::default();
     let mut buckets = BTreeMap::<GroupId, Bucket>::new();
     let mut nodes = BTreeMap::new();
@@ -67,7 +68,10 @@ pub(super) fn group_rows(
                 GroupNode {
                     parent,
                     field,
-                    value: GroupValue::from_cell(value),
+                    value: match query.group_key_mode {
+                        crate::GroupKeyMode::NumericCoalesce => GroupValue::from_cell(value),
+                        crate::GroupKeyMode::TypedExact => GroupValue::from_cell_typed_exact(value),
+                    },
                 },
                 &mut retained,
             )?;
@@ -104,6 +108,8 @@ pub(super) fn group_rows(
         }
     }
     interner.evict(retained);
+    state.apply_paths();
+    let expansion = &state.expansion;
     let mut emitter = Emitter {
         rows: Vec::new(),
         tree_nodes: Vec::new(),

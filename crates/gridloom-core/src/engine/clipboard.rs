@@ -92,7 +92,7 @@ impl GridEngine {
         synthetic: SyntheticRowPastePolicy,
     ) -> Result<Vec<CellPatch>, GridError> {
         let token = self.current_token();
-        if origin != token || self.view_dirty {
+        if origin != token || self.dirty.affects_order() {
             return Err(PlanError::StaleFrameToken.into());
         }
         let Some(prepared) = self.dataset.prepared() else {

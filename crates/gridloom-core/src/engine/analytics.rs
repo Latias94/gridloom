@@ -2,7 +2,9 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use super::GridEngine;
-use crate::analytics::{Aggregation, ColumnFacets, FacetOrder, aggregate_rows, facets};
+use crate::analytics::{
+    AggregateValue, Aggregation, ColumnFacets, FacetOrder, aggregate_rows, facets,
+};
 use crate::error::PlanError;
 use crate::id::{FieldId, GroupId};
 use crate::pipeline::PreparedView;
@@ -10,7 +12,7 @@ use crate::source::{DataCoverage, DataSource, OwnedValue, TreeTopologySource};
 
 impl GridEngine {
     fn analytics_view(&self, source: &dyn DataSource) -> Result<&PreparedView, PlanError> {
-        if self.view_dirty {
+        if self.dirty.affects_order() {
             return Err(PlanError::DirtyView);
         }
         let view = self.prepared().ok_or(PlanError::DirtyView)?;
@@ -26,14 +28,49 @@ impl GridEngine {
         Ok(view)
     }
 
-    /// Computes results in request order over the group's direct-match occurrences,
-    /// including members hidden by group or tree folding.
     pub fn group_aggregates(
         &self,
         source: &dyn DataSource,
         group: GroupId,
         requests: &[(FieldId, Aggregation)],
     ) -> Result<Vec<OwnedValue>, PlanError> {
+        self.group_aggregates_exact(source, group, requests)?
+            .into_iter()
+            .map(AggregateValue::into_owned)
+            .collect()
+    }
+    pub fn footer_aggregates(
+        &self,
+        source: &dyn DataSource,
+        requests: &[(FieldId, Aggregation)],
+    ) -> Result<Vec<OwnedValue>, PlanError> {
+        self.footer_aggregates_exact(source, requests)?
+            .into_iter()
+            .map(AggregateValue::into_owned)
+            .collect()
+    }
+    /// Evaluates the current query directly, even before preparation.
+    pub fn column_facets_for_query(
+        &self,
+        source: &dyn DataSource,
+        field: FieldId,
+        order: FacetOrder,
+    ) -> Result<ColumnFacets, PlanError> {
+        crate::compute_column_facets(
+            source,
+            field,
+            self.query.filter.as_ref().map(|(_, expr)| expr),
+            order,
+        )
+    }
+    /// Computes results in request order over the group's direct-match occurrences,
+    /// including members hidden by group or tree folding.
+    pub fn group_aggregates_exact(
+        &self,
+        source: &dyn DataSource,
+        group: GroupId,
+        requests: &[(FieldId, Aggregation)],
+    ) -> Result<Vec<AggregateValue>, PlanError> {
         let view = self.analytics_view(source)?;
         let members = view
             .group_direct_matches(group)
@@ -46,11 +83,11 @@ impl GridEngine {
     }
 
     /// Computes results in request order over distinct directly matched business rows.
-    pub fn footer_aggregates(
+    pub fn footer_aggregates_exact(
         &self,
         source: &dyn DataSource,
         requests: &[(FieldId, Aggregation)],
-    ) -> Result<Vec<OwnedValue>, PlanError> {
+    ) -> Result<Vec<AggregateValue>, PlanError> {
         let view = self.analytics_view(source)?;
         if let Some(matches) = view.direct_matches() {
             let mut seen = BTreeSet::new();

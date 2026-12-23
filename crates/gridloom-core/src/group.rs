@@ -20,14 +20,63 @@ pub struct GroupNode {
     pub value: GroupValue,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroupCacheStats {
+    pub active: usize,
+    pub pinned: usize,
+    pub collapsed: usize,
+    pub retained: usize,
+    pub budget: usize,
+}
+
+pub(crate) type GroupPath = Vec<(FieldId, GroupValue)>;
+#[derive(Debug, Default)]
+pub(crate) struct GroupState {
+    pub interner: GroupInterner,
+    pub expansion: GroupExpansionState,
+    pub pending: BTreeMap<GroupPath, bool>,
+}
+impl GroupState {
+    pub(crate) fn stage(&self, switched: bool) -> Self {
+        Self {
+            interner: self.interner.stage(switched, self.interner.max_nodes),
+            expansion: if switched {
+                GroupExpansionState::default()
+            } else {
+                self.expansion.clone()
+            },
+            pending: self.pending.clone(),
+        }
+    }
+    pub(crate) fn stats(&self, active: usize) -> GroupCacheStats {
+        GroupCacheStats {
+            active,
+            pinned: self.interner.pinned.len(),
+            collapsed: self.expansion.collapsed.len(),
+            retained: self.interner.len(),
+            budget: self.interner.max_nodes,
+        }
+    }
+    pub(crate) fn apply_paths(&mut self) {
+        self.pending.retain(|path, expanded| {
+            if let Some(id) = self.interner.find(path) {
+                self.expansion.set_expanded(id, *expanded);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
 /// A bounded trie. Source resets discard paths without resetting the ID sequence.
 #[derive(Clone, Debug)]
 pub struct GroupInterner {
     nodes: BTreeMap<GroupId, Arc<GroupNode>>,
     ids: BTreeMap<Arc<GroupNode>, GroupId>,
-    pinned: BTreeSet<GroupId>,
+    pub(crate) pinned: BTreeSet<GroupId>,
     last_id: u64,
-    max_nodes: usize,
+    pub(crate) max_nodes: usize,
 }
 
 impl Default for GroupInterner {
@@ -59,6 +108,17 @@ impl GroupInterner {
         self.nodes.get(&id).map(Arc::as_ref)
     }
 
+    pub(crate) fn find(&self, path: &[(FieldId, GroupValue)]) -> Option<GroupId> {
+        let mut parent = None;
+        for (field, value) in path {
+            parent = Some(*self.ids.get(&GroupNode {
+                parent,
+                field: *field,
+                value: value.clone(),
+            })?);
+        }
+        parent
+    }
     pub fn path(&self, id: GroupId) -> Option<Vec<(FieldId, GroupValue)>> {
         group_path(id, |id| self.node(id))
     }
@@ -179,7 +239,7 @@ pub(crate) fn group_path<'a>(
 
 #[derive(Clone, Debug, Default)]
 pub struct GroupExpansionState {
-    collapsed: BTreeSet<GroupId>,
+    pub(crate) collapsed: BTreeSet<GroupId>,
 }
 
 impl GroupExpansionState {

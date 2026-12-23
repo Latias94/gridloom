@@ -383,6 +383,35 @@ impl TreeExpansionState {
         }
     }
 
+    pub(crate) fn default_depth(&self) -> ExpandDepth {
+        self.default_depth
+    }
+    pub(crate) fn set_default_depth(&mut self, depth: ExpandDepth) {
+        self.default_depth = depth;
+    }
+    pub(crate) fn retain_overrides(&mut self, mut keep: impl FnMut(OccurrenceId) -> bool) -> usize {
+        let identities: BTreeSet<_> = self
+            .base_overrides
+            .keys()
+            .chain(self.filter_overrides.keys())
+            .chain(&self.pending_base_toggles)
+            .chain(&self.pending_filter_toggles)
+            .copied()
+            .collect();
+        identities
+            .into_iter()
+            .filter(|&occ| !keep(occ) && self.clear_override(occ))
+            .count()
+    }
+    pub(crate) fn clear_overrides(&mut self) -> bool {
+        let changed = self.filter_collapse_all
+            || !self.base_overrides.is_empty()
+            || !self.filter_overrides.is_empty()
+            || !self.pending_base_toggles.is_empty()
+            || !self.pending_filter_toggles.is_empty();
+        self.reset_for_source_switch(self.default_depth);
+        changed
+    }
     pub const fn filter_expand_policy(&self) -> FilterExpandPolicy {
         self.filter_expand_policy
     }

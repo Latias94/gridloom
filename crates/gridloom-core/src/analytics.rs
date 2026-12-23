@@ -26,6 +26,8 @@ pub enum FacetOrder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Aggregation {
     Sum,
+    /// Preserves integral sums through i128. Floating inputs use compensated summation.
+    SumExact,
     Avg,
     Min,
     Max,
@@ -39,11 +41,40 @@ pub struct ColumnFacets {
     pub min_max: Option<(OwnedValue, OwnedValue)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AggregateValue {
+    Null,
+    Int(i64),
+    UInt(u64),
+    Int128(i128),
+    Float(f64),
+}
+impl AggregateValue {
+    fn integer(sum: i128, signed: bool) -> Self {
+        if signed && let Ok(value) = i64::try_from(sum) {
+            Self::Int(value)
+        } else if let Ok(value) = u64::try_from(sum) {
+            Self::UInt(value)
+        } else {
+            Self::Int128(sum)
+        }
+    }
+    pub(crate) fn into_owned(self) -> Result<OwnedValue, PlanError> {
+        Ok(match self {
+            Self::Null => OwnedValue::Null,
+            Self::Int(v) => OwnedValue::Int(v),
+            Self::UInt(v) => OwnedValue::UInt(v),
+            Self::Float(v) => OwnedValue::Float(v),
+            Self::Int128(_) => return Err(PlanError::AggregateOverflow),
+        })
+    }
+}
+
 pub(crate) fn aggregate_rows(
     source: &dyn DataSource,
     rows: impl Iterator<Item = Result<RowId, PlanError>>,
     requests: &[(FieldId, Aggregation)],
-) -> Result<Vec<OwnedValue>, PlanError> {
+) -> Result<Vec<AggregateValue>, PlanError> {
     let mut accumulators: Vec<_> = requests
         .iter()
         .map(|&(_, op)| Accumulator::new(op))
@@ -66,10 +97,23 @@ pub(crate) fn aggregate_rows(
 }
 
 enum Accumulator {
-    Sum(Option<i128>, Neumaier, bool, bool),
-    Avg { count: u64, mean: f64 },
+    Sum {
+        integer: Option<i128>,
+        float: Neumaier,
+        has_float: bool,
+        has_number: bool,
+        signed: bool,
+        exact: bool,
+    },
+    Avg {
+        count: u64,
+        mean: f64,
+    },
     Extremum(Extremum, Option<(NumericBound, OwnedValue)>),
-    Count { non_null_only: bool, count: u64 },
+    Count {
+        non_null_only: bool,
+        count: u64,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -101,7 +145,14 @@ impl Extremum {
 impl Accumulator {
     fn new(op: Aggregation) -> Self {
         match op {
-            Aggregation::Sum => Self::Sum(Some(0), Neumaier::default(), false, false),
+            Aggregation::Sum | Aggregation::SumExact => Self::Sum {
+                integer: Some(0),
+                float: Neumaier::default(),
+                has_float: false,
+                has_number: false,
+                signed: false,
+                exact: op == Aggregation::SumExact,
+            },
             Aggregation::Avg => Self::Avg {
                 count: 0,
                 mean: 0.0,
@@ -128,10 +179,18 @@ impl Accumulator {
             return;
         };
         match self {
-            Self::Sum(integer, float, has_float, has_number) => {
+            Self::Sum {
+                integer,
+                float,
+                has_float,
+                has_number,
+                signed,
+                ..
+            } => {
                 *has_number = true;
                 match number {
                     NumericBound::Int(value) => {
+                        *signed = true;
                         *integer = integer.and_then(|sum| sum.checked_add(i128::from(value)));
                     }
                     NumericBound::UInt(value) => {
@@ -161,20 +220,40 @@ impl Accumulator {
         }
     }
 
-    fn finish(self) -> Result<OwnedValue, PlanError> {
-        match self {
-            Self::Sum(_, _, _, false) | Self::Avg { count: 0, .. } => Ok(OwnedValue::Null),
-            Self::Sum(integer, mut float, true, true) => {
-                float.add_integer(integer.ok_or(PlanError::AggregateOverflow)?);
-                Ok(OwnedValue::Float(float.total()))
+    fn finish(self) -> Result<AggregateValue, PlanError> {
+        use AggregateValue as Value;
+        Ok(match self {
+            Self::Sum {
+                has_number: false, ..
             }
-            Self::Sum(integer, _, false, true) => integer
-                .map(|sum| OwnedValue::Float(sum as f64))
-                .ok_or(PlanError::AggregateOverflow),
-            Self::Avg { mean, .. } => Ok(OwnedValue::Float(mean)),
-            Self::Extremum(_, value) => Ok(value.map_or(OwnedValue::Null, |(_, value)| value)),
-            Self::Count { count, .. } => Ok(OwnedValue::UInt(count)),
-        }
+            | Self::Avg { count: 0, .. } => Value::Null,
+            Self::Sum {
+                integer,
+                mut float,
+                has_float,
+                signed,
+                exact,
+                ..
+            } => {
+                let sum = integer.ok_or(PlanError::AggregateOverflow)?;
+                if has_float {
+                    float.add_integer(sum);
+                    Value::Float(float.total())
+                } else if exact {
+                    Value::integer(sum, signed)
+                } else {
+                    Value::Float(sum as f64)
+                }
+            }
+            Self::Avg { mean, .. } => Value::Float(mean),
+            Self::Extremum(_, value) => match value {
+                Some((_, OwnedValue::Int(v))) => Value::Int(v),
+                Some((_, OwnedValue::UInt(v))) => Value::UInt(v),
+                Some((_, OwnedValue::Float(v))) => Value::Float(v),
+                _ => Value::Null,
+            },
+            Self::Count { count, .. } => Value::UInt(count),
+        })
     }
 }
 

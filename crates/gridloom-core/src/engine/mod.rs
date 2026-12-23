@@ -5,7 +5,13 @@
 
 mod analytics;
 mod clipboard;
+mod measurements;
+mod pins;
 mod query;
+use crate::SourceId;
+use alloc::collections::BTreeMap;
+use pins::PinnedAndResidentState;
+use query::PrepareDirty;
 
 use alloc::vec::Vec;
 
@@ -22,7 +28,7 @@ use crate::geometry::{
     VerticalLayout, Viewport, compute_frame_requirements, hit_test as raw_hit_test,
     project_into_with_view_and_selections, resolve_hit_for_field,
 };
-use crate::group::{DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner};
+use crate::group::GroupState;
 use crate::id::{
     ColId, DisplayKey, EditSessionId, FrameToken, OccurrenceId, RowId, ViewRank, WriteTarget,
 };
@@ -33,7 +39,7 @@ use crate::layout_state::{
     ColumnLayoutState, DEFAULT_MIN_CENTER_SUBPX, LayoutMutation, next_view_instance_id,
     validate_hit_against_prepared,
 };
-use crate::pipeline::{PinnedRowSpec, PreparedView, RemoteTreeBudgets, ViewEpochs};
+use crate::pipeline::{PreparedView, RemoteTreeBudgets, ViewEpochs};
 use crate::plan::{PageRequestTracker, QuerySpec};
 use crate::selection::{CellRange, FocusTarget, MatchMembership};
 use crate::source::{DataSource, OwnedValue};
@@ -55,22 +61,21 @@ pub struct GridEngine {
     query: QuerySpec,
     configured_expand_depth: ExpandDepth,
     tree_expansion: TreeExpansionState,
-    group_expansion: GroupExpansionState,
-    group_interner: GroupInterner,
-    group_budget: usize,
+    groups: GroupState,
+    staged_trees: BTreeMap<SourceId, TreeExpansionState>,
+    last_filter_id: u64,
     remote_tree_budgets: RemoteTreeBudgets,
-    expansion_policy_dirty: bool,
+
     dataset: BoundDataset,
     anchor_mode: AnchorMode,
     viewport: Viewport,
     vertical_layout: VerticalLayout,
-    pinned_rows: [Vec<PinnedRowSpec>; 2],
-    resident_keys: Vec<DisplayKey>,
-    resident_ranks: Vec<ViewRank>,
+    pins: PinnedAndResidentState,
     cancelled_gesture: crate::gesture::GestureFsm,
     resize_handle_half_width_subpx: u32,
     interaction: InteractionState,
-    view_dirty: bool,
+    dirty: PrepareDirty,
+    driving_signature: Option<u64>,
     frame_id: u64,
 }
 
@@ -99,25 +104,24 @@ impl GridEngine {
             query: QuerySpec::default(),
             configured_expand_depth: ExpandDepth::None,
             tree_expansion: TreeExpansionState::default(),
-            group_expansion: GroupExpansionState::default(),
-            group_interner: GroupInterner::default(),
-            group_budget: DEFAULT_GROUP_BUDGET,
+            groups: GroupState::default(),
+            staged_trees: BTreeMap::new(),
+            last_filter_id: 0,
             remote_tree_budgets: RemoteTreeBudgets::default(),
-            expansion_policy_dirty: false,
+
             dataset,
             anchor_mode: AnchorMode::Anchor,
             viewport,
             vertical_layout,
-            pinned_rows: [Vec::new(), Vec::new()],
-            resident_keys: Vec::new(),
-            resident_ranks: Vec::new(),
+            pins: PinnedAndResidentState::default(),
             cancelled_gesture: crate::gesture::GestureFsm::Idle,
             resize_handle_half_width_subpx: DEFAULT_HANDLE_HALF_WIDTH_SUBPX,
             interaction: InteractionState::new_for_engine(
                 HistoryOwner::Host,
                 DEFAULT_CLIPBOARD_MAX_BYTES,
             ),
-            view_dirty: true,
+            dirty: PrepareDirty::ORDER,
+            driving_signature: None,
             frame_id: 0,
         })
     }
@@ -155,6 +159,7 @@ impl GridEngine {
     pub fn set_header_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), GridError> {
         if let Some(saved_scroll_x) = self.layout.set_header_groups(groups)? {
             self.viewport.scroll_x = saved_scroll_x;
+            self.invalidate_driving_widths()?;
         }
         self.refresh_vertical_layout();
         self.clamp_scroll();
@@ -199,6 +204,7 @@ impl GridEngine {
             restored_scroll_x: mutation.restored_scroll_x.or(preview_scroll),
             ..mutation
         });
+        self.invalidate_driving_widths()?;
         Ok(())
     }
 
@@ -239,6 +245,7 @@ impl GridEngine {
             .layout
             .set_pin_demotion_policy(policy, self.viewport.width_subpx)?;
         self.finish_layout_mutation(mutation);
+        self.invalidate_driving_widths()?;
         Ok(())
     }
 
@@ -305,61 +312,6 @@ impl GridEngine {
                 order_changed: true,
                 ..LayoutMutation::default()
             });
-        }
-    }
-
-    /// Stages the top band for the next successful [`Self::prepare`]. Top wins over bottom.
-    /// Pinning data in a flat identity view requires `DataSource::locate_row`, or a row ID
-    /// equal to the source ordinal. A pin outside the prepared row order is omitted.
-    pub fn set_pinned_top_rows(&mut self, rows: Vec<PinnedRowSpec>) {
-        self.set_pinned_rows(0, rows);
-    }
-
-    /// Stages the bottom band for the next successful [`Self::prepare`].
-    pub fn set_pinned_bottom_rows(&mut self, rows: Vec<PinnedRowSpec>) {
-        self.set_pinned_rows(1, rows);
-    }
-
-    fn set_pinned_rows(&mut self, band: usize, rows: Vec<PinnedRowSpec>) {
-        if self.pinned_rows[band] != rows {
-            self.pinned_rows[band] = rows;
-            self.view_dirty = true;
-        }
-    }
-
-    /// Keeps additional body rows in projected buffers without changing their position or clip.
-    /// Identity-flat data keys that need a read lease resolve at the next [`Self::prepare`].
-    pub fn set_resident_keys(&mut self, keys: Vec<DisplayKey>) {
-        self.resident_keys = keys;
-        self.refresh_resident_ranks(None);
-        self.frame_id = self.frame_id.saturating_add(1);
-    }
-
-    /// Resolves host residents immediately, including identity-flat data keys.
-    pub fn set_resident_keys_with_source(
-        &mut self,
-        source: &dyn DataSource,
-        keys: Vec<DisplayKey>,
-    ) -> Result<(), PlanError> {
-        self.prepared()
-            .ok_or(PlanError::DirtyView)?
-            .validate_lease(source)?;
-        self.resident_keys = keys;
-        self.refresh_resident_ranks(Some(source));
-        self.frame_id = self.frame_id.saturating_add(1);
-        Ok(())
-    }
-
-    fn refresh_resident_ranks(&mut self, source: Option<&dyn DataSource>) {
-        self.resident_ranks.clear();
-        if let Some(view) = self.dataset.prepared() {
-            self.resident_ranks.extend(
-                self.resident_keys.iter().filter_map(|&key| {
-                    view.visual_to_body(view.locate_key_with_source(key, source)?)
-                }),
-            );
-            self.resident_ranks.sort_unstable();
-            self.resident_ranks.dedup();
         }
     }
 
@@ -639,6 +591,11 @@ impl GridEngine {
         self.interaction.clear_pending_nav_focus();
     }
 
+    /// Lowering the budget leaves existing requests live and limits new registrations.
+    pub fn set_page_request_budget(&mut self, max_in_flight: usize) {
+        self.page_tracker_mut().set_capacity(max_in_flight);
+    }
+
     pub fn page_tracker(&self) -> &PageRequestTracker {
         self.dataset.page_tracker()
     }
@@ -779,6 +736,7 @@ impl GridEngine {
         }
         self.viewport = viewport;
         self.finish_layout_mutation(mutation);
+        self.invalidate_driving_widths()?;
         if explicit_scroll_x {
             self.viewport.scroll_x = viewport.scroll_x;
             self.clamp_scroll();
@@ -842,6 +800,7 @@ impl GridEngine {
             None,
         )? {
             self.finish_width_preview();
+            self.invalidate_driving_widths()?;
         }
         Ok(())
     }
@@ -871,6 +830,7 @@ impl GridEngine {
         if let Some(saved_scroll_x) = self.layout.cancel_preview() {
             self.frame_id = self.frame_id.saturating_add(1);
             self.viewport.scroll_x = saved_scroll_x;
+            self.invalidate_driving_widths()?;
             self.clamp_scroll();
         }
         Ok(())
@@ -882,6 +842,7 @@ impl GridEngine {
         if let Some(saved_scroll_x) = restored {
             self.frame_id = self.frame_id.saturating_add(1);
             self.viewport.scroll_x = saved_scroll_x;
+            self.invalidate_driving_widths()?;
             self.clamp_scroll();
         }
         Ok(())
@@ -893,6 +854,7 @@ impl GridEngine {
             .layout
             .commit_width(col_id, width_subpx, self.viewport.width_subpx)?;
         self.finish_layout_mutation(mutation);
+        self.invalidate_driving_widths()?;
         Ok(())
     }
 
@@ -900,6 +862,7 @@ impl GridEngine {
     pub fn clear_column_width(&mut self, col_id: ColId) -> Result<(), GridError> {
         let mutation = self.layout.clear_width(col_id, self.viewport.width_subpx)?;
         self.finish_layout_mutation(mutation);
+        self.invalidate_driving_widths()?;
         Ok(())
     }
 
@@ -910,6 +873,7 @@ impl GridEngine {
             .set_visible(col_id, visible, self.viewport.width_subpx)?;
         if mutation.layout_changed {
             self.finish_layout_mutation(mutation);
+            self.invalidate_driving_widths()?;
         }
         Ok(())
     }
@@ -921,6 +885,7 @@ impl GridEngine {
             .set_pin(col_id, pin, self.viewport.width_subpx)?;
         if mutation.layout_changed {
             self.finish_layout_mutation(mutation);
+            self.invalidate_driving_widths()?;
         }
         Ok(())
     }
@@ -932,6 +897,7 @@ impl GridEngine {
             .reorder(col_id, new_index, self.viewport.width_subpx)?;
         if mutation.layout_changed {
             self.finish_layout_mutation(mutation);
+            self.invalidate_driving_widths()?;
         }
         Ok(())
     }
@@ -952,6 +918,7 @@ impl GridEngine {
         )?;
         if mutation.layout_changed {
             self.finish_layout_mutation(mutation);
+            self.invalidate_driving_widths()?;
         }
         Ok(())
     }
@@ -1001,7 +968,7 @@ impl GridEngine {
             vertical_layout: self.vertical_layout,
             pinned_top_axis,
             pinned_bottom_axis,
-            pinned_resident_ranks: &self.resident_ranks,
+            pinned_resident_ranks: &self.pins.ranks,
             interaction_residents,
             group_spans: self.prepared().and_then(PreparedView::group_spans),
             resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
@@ -1271,7 +1238,9 @@ impl GridEngine {
                 _ => VerticalBand::Body,
             },
             group_expanded: match hit {
-                HitHint::GroupHeader { group_id, .. } => self.group_expansion.is_expanded(group_id),
+                HitHint::GroupHeader { group_id, .. } => {
+                    self.groups.expansion.is_expanded(group_id)
+                }
                 _ => true,
             },
             row_count: self.prepared().map_or(0, PreparedView::row_count),
@@ -1379,6 +1348,7 @@ impl GridEngine {
                 )? {
                     self.interaction.advance_resize_id_past(gesture_id);
                     self.finish_width_preview();
+                    self.invalidate_driving_widths()?;
                 }
                 Ok(true)
             }
@@ -1396,6 +1366,7 @@ impl GridEngine {
                     self.interaction.advance_resize_id_past(gesture_id);
                     if mutation.layout_changed {
                         self.finish_layout_mutation(mutation);
+                        self.invalidate_driving_widths()?;
                         if !mutation.order_changed {
                             let active_w = match self.interaction.gesture {
                                 crate::gesture::GestureFsm::ResizingCol {
@@ -1423,6 +1394,7 @@ impl GridEngine {
                 if let Some(saved_scroll_x) = restored {
                     self.frame_id = self.frame_id.saturating_add(1);
                     self.viewport.scroll_x = saved_scroll_x;
+                    self.invalidate_driving_widths()?;
                     self.clamp_scroll();
                 }
                 Ok(true)

@@ -116,10 +116,11 @@ pub mod table_view;
 pub mod tree;
 pub mod units;
 
-pub use analytics::{Aggregation, ColumnFacets, FacetOrder, compute_column_facets};
+pub use analytics::{AggregateValue, Aggregation, ColumnFacets, FacetOrder, compute_column_facets};
 pub use axis::{
     AnchorMode, BLOCK_LEN, HeightMutationStatus, MAX_CHUNKED_ROW_HEIGHT_SUBPX, MAX_RESIDENT_ROWS,
-    RowAxis, RowMeasurementStore, ScrollAnchorState, reconcile_scroll_anchor,
+    MeasurementBatchResult, MeasurementRegistration, RowAxis, RowMeasurementStore,
+    RowMeasurementUpdate, ScrollAnchorState, StaleHeightPolicy, reconcile_scroll_anchor,
 };
 pub use clipboard::{
     BoundedStringSink, ClipboardSink, ParseLimits, SyntheticRowPastePolicy, TsvDialect,
@@ -146,9 +147,9 @@ pub use geometry::{
     project_into, project_into_with_view_and_selections, resolve_hit, resolve_hit_for_field,
 };
 pub use group::{
-    DEFAULT_GROUP_BUDGET, GroupExpansionState, GroupInterner, GroupNode, GroupSortPolicy,
-    GroupSpan, GroupSpanIndex, MAX_GROUP_DEPTH, StickyLayer, StickyPushOff, StickyStack,
-    sticky_stack_at,
+    DEFAULT_GROUP_BUDGET, GroupCacheStats, GroupExpansionState, GroupInterner, GroupNode,
+    GroupSortPolicy, GroupSpan, GroupSpanIndex, MAX_GROUP_DEPTH, StickyLayer, StickyPushOff,
+    StickyStack, sticky_stack_at,
 };
 pub use id::{
     ColId, CustomFilterId, DisplayKey, EditSessionId, FieldId, FilterId, FrameToken, GroupId,
@@ -164,9 +165,9 @@ pub use pipeline::{
     RemoteTreeSegment, ViewEpochs, prepare_view, prepare_view_with_budgets,
 };
 pub use plan::{
-    ExecutionPlan, FilterExpr, FilterOp, MissingOrder, NullOrder, PageKey, PageRequestTracker,
-    ParentMatchPolicy, QuerySpec, SortKeySpec, SortSpec, StageExecutor, TextCollation, TriMatch,
-    cmp_numeric, compare_read_cells, eval_filter,
+    ExecutionPlan, FilterExpr, FilterOp, FlatTailPolicy, GroupKeyMode, MissingOrder, NullOrder,
+    PageKey, PageRequestTracker, ParentMatchPolicy, ProjectionMode, QuerySpec, SortKeySpec,
+    SortSpec, StageExecutor, TextCollation, TriMatch, cmp_numeric, compare_read_cells, eval_filter,
 };
 pub use selection::{
     AllMatchingSelection, CellRange, CompactSelection, FocusTarget, MatchMembership,

@@ -413,8 +413,32 @@ pub enum ParentMatchPolicy {
     IncludeSubtree,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProjectionMode {
+    #[default]
+    Local,
+    RemotePassthrough,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FlatTailPolicy {
+    #[default]
+    Hidden,
+    Placeholder,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GroupKeyMode {
+    #[default]
+    NumericCoalesce,
+    TypedExact,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuerySpec {
+    pub projection_mode: ProjectionMode,
+    pub flat_tail_policy: FlatTailPolicy,
+    pub group_key_mode: GroupKeyMode,
     pub sort: SortSpec,
     pub filter: Option<(FilterId, FilterExpr)>,
     pub parent_match_policy: ParentMatchPolicy,
@@ -442,6 +466,14 @@ pub struct ExecutionPlan {
     pub export_complete: bool,
 }
 
+impl QuerySpec {
+    pub(crate) fn local_filter_id(&self) -> Option<FilterId> {
+        self.filter
+            .as_ref()
+            .filter(|_| self.projection_mode == ProjectionMode::Local)
+            .map(|(id, _)| *id)
+    }
+}
 impl ExecutionPlan {
     /// Negotiates built-in operations from capabilities alone. A supplied topology
     /// flag denotes a complete topology. Use [`Self::negotiate_for_source`] for a read lease.
@@ -451,8 +483,16 @@ impl ExecutionPlan {
         has_topology: bool,
         query: &QuerySpec,
     ) -> Result<Self, PlanError> {
-        Self::validate_hooks(query, None)?;
-        Self::negotiate_stages(caps, count, has_topology.then_some(true), query)
+        if query.projection_mode == ProjectionMode::Local {
+            Self::validate_hooks(query, None)?;
+        }
+        Self::negotiate_stages(
+            caps,
+            count,
+            has_topology.then_some(true),
+            query,
+            query.projection_mode,
+        )
     }
 
     /// Validates host operations and topology coverage before materializing any rows.
@@ -461,12 +501,23 @@ impl ExecutionPlan {
         count: Count,
         query: &QuerySpec,
     ) -> Result<Self, PlanError> {
-        Self::validate_hooks(query, Some(source))?;
+        Self::negotiate_for_source_with_mode(source, count, query, query.projection_mode)
+    }
+    pub fn negotiate_for_source_with_mode(
+        source: &dyn DataSource,
+        count: Count,
+        query: &QuerySpec,
+        mode: ProjectionMode,
+    ) -> Result<Self, PlanError> {
+        if mode == ProjectionMode::Local {
+            Self::validate_hooks(query, Some(source))?;
+        }
         Self::negotiate_stages(
             source.capabilities(),
             count,
             source.topology().map(TreeTopologySource::is_complete),
             query,
+            mode,
         )
     }
 
@@ -490,23 +541,31 @@ impl ExecutionPlan {
         count: Count,
         topology_complete: Option<bool>,
         query: &QuerySpec,
+        mode: ProjectionMode,
     ) -> Result<Self, PlanError> {
         use StageExecutor::{Bypass, Local, Remote};
 
+        let passthrough = mode == ProjectionMode::RemotePassthrough;
         let complete_exact = caps.coverage == DataCoverage::Complete && count.exact().is_some();
         if query.group_by.len() > MAX_GROUP_DEPTH {
             return Err(PlanError::GroupDepthLimit);
         }
         let grouping = if query.group_by.is_empty() {
             Bypass
+        } else if passthrough {
+            Remote
         } else if complete_exact && topology_complete != Some(false) {
             Local
         } else {
-            return Err(PlanError::UnsupportedGrouping);
+            if !caps.remote_grouping {
+                return Err(PlanError::UnsupportedGrouping);
+            }
+            Remote
         };
         let tree = match topology_complete {
             None => Bypass,
-            Some(true) if complete_exact => Local,
+            Some(true) if complete_exact || passthrough => Local,
+            Some(false) if passthrough => Remote,
             Some(false)
                 if caps.child_pages
                     && (query.filter.is_none()
@@ -519,14 +578,14 @@ impl ExecutionPlan {
         let local = complete_exact && tree != Remote;
         let sort = negotiate_stage(
             !query.sort.is_empty(),
-            local,
-            caps.remote_sort,
+            local && !passthrough,
+            passthrough || caps.remote_sort,
             PlanError::UnsupportedGlobalSort,
         )?;
         let filter = negotiate_stage(
             query.filter.is_some(),
-            local,
-            caps.remote_filter,
+            local && !passthrough,
+            passthrough || caps.remote_filter,
             PlanError::UnsupportedGlobalFilter,
         )?;
         let seek = if query.seek_ordinal.is_none() {
@@ -593,10 +652,38 @@ impl PageRequestTracker {
         }
     }
 
+    pub fn pending(&self, route: PageRoute, start: u64) -> Option<&PageKey> {
+        self.in_flight.get(&(route, start))
+    }
+    pub fn iter_pending(&self) -> impl Iterator<Item = &PageKey> {
+        self.in_flight.values()
+    }
+    pub fn cancel(&mut self, key: PageKey) -> bool {
+        if self.pending(key.route, key.start) != Some(&key) {
+            return false;
+        }
+        self.in_flight.remove(&(key.route, key.start));
+        true
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&PageKey) -> bool) -> usize {
+        let before = self.len();
+        self.in_flight.retain(|_, key| keep(key));
+        before - self.len()
+    }
+    pub const fn capacity(&self) -> usize {
+        self.max_in_flight
+    }
+    pub fn remaining(&self) -> usize {
+        self.capacity().saturating_sub(self.len())
+    }
+    pub(crate) fn set_capacity(&mut self, limit: usize) {
+        self.max_in_flight = limit;
+    }
+
     /// Replaces a retry in place, even at capacity. Each request uses a fresh ID.
     pub fn register(&mut self, key: PageKey) -> Result<(), CapacityError> {
         let slot = (key.route, key.start);
-        if self.in_flight.len() == self.max_in_flight && !self.in_flight.contains_key(&slot) {
+        if self.in_flight.len() >= self.max_in_flight && !self.in_flight.contains_key(&slot) {
             return Err(CapacityError {
                 kind: CapacityKind::Effects,
                 required: self.in_flight.len().saturating_add(1),

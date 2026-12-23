@@ -5,6 +5,9 @@
 //! across sources, and all row-height mutations share one transactional reconciliation pipeline.
 
 mod anchor;
+mod heights;
+use heights::build_axes_for_view;
+pub(crate) use heights::{HeightContext, Retention, RowHeightOp};
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -31,26 +34,6 @@ use crate::source::{DataSource, SourceCapabilities, TreeTopologySource};
 use crate::units::{SubPx, VerticalBand};
 
 pub(crate) const DEFAULT_PAGE_IN_FLIGHT: usize = 16;
-
-/// Unified row-height mutation operations routed through one transactional pipeline.
-#[derive(Clone, Copy)]
-pub(crate) enum RowHeightOp {
-    SetOverride {
-        target: MeasureTarget,
-        height_subpx: u32,
-    },
-    ClearOverride {
-        target: MeasureTarget,
-    },
-    ClearMeasurement {
-        target: MeasureTarget,
-    },
-    RecordMeasurement {
-        key: MeasurementKey,
-        height_subpx: u32,
-        reported: bool,
-    },
-}
 
 /// Pre-binding state before the first [`DataSource`] is prepared.
 ///
@@ -125,52 +108,6 @@ fn measurement_store(default_height: u32, cap: Option<usize>) -> RowMeasurementS
     store
 }
 
-fn locate_height_rank(
-    prepared: &PreparedView,
-    source: Option<&dyn DataSource>,
-    target: MeasureTarget,
-) -> Option<ViewRank> {
-    prepared.locate_key_with_source(target.into(), source)
-}
-
-fn build_axes_for_view(
-    prepared: &PreparedView,
-    source: Option<&dyn DataSource>,
-    default_h: u32,
-    active_heights: impl Iterator<Item = (MeasureTarget, u32)>,
-) -> Result<(RowAxis, [RowAxis; 2]), OverflowError> {
-    let mut overrides = [Vec::new(), Vec::new(), Vec::new()];
-    for (target, height) in active_heights {
-        if height != default_h
-            && let Some(rank) = locate_height_rank(prepared, source, target)
-        {
-            let (band, index) = match prepared.row_band(rank).expect("located row") {
-                VerticalBand::PinnedTop => (0, rank.0),
-                VerticalBand::Body => (1, rank.0 - prepared.body_start()),
-                VerticalBand::PinnedBottom => {
-                    (2, rank.0 - prepared.body_start() - prepared.body_count())
-                }
-                VerticalBand::Header => unreachable!(),
-            };
-            overrides[band]
-                .try_reserve(1)
-                .map_err(|_| OverflowError::RowCountLimit)?;
-            overrides[band].push((index, height));
-        }
-    }
-    let row_count = prepared.row_count();
-    let row_axis = RowAxis::from_overrides(prepared.body_count(), default_h, &overrides[1])?;
-    let pinned_axes = [
-        RowAxis::from_overrides(prepared.body_start(), default_h, &overrides[0])?,
-        RowAxis::from_overrides(
-            row_count - prepared.body_start() - prepared.body_count(),
-            default_h,
-            &overrides[2],
-        )?,
-    ];
-    Ok((row_axis, pinned_axes))
-}
-
 /// Cohesive dataset-scoped state owned as one atomic unit once bound to a [`DataSource`].
 #[derive(Debug)]
 pub(crate) struct BoundViewState {
@@ -180,6 +117,7 @@ pub(crate) struct BoundViewState {
     capabilities: SourceCapabilities,
     row_axis: RowAxis,
     pinned_axes: [RowAxis; 2],
+    height_ranks: BTreeMap<MeasureTarget, ViewRank>,
     measurements: RowMeasurementStore,
     scroll_anchor: Option<CapturedAnchor>,
     height_reconcile_pending: bool,
@@ -296,7 +234,7 @@ impl BoundViewState {
 pub(crate) struct PrepareContext<'a> {
     pub(crate) query: &'a QuerySpec,
     pub(crate) expansion: CandidateExpansion<'a>,
-    pub(crate) view_dirty: bool,
+    pub(crate) order_dirty: bool,
     pub(crate) instance_id: u64,
     pub(crate) layout_epoch: u64,
     pub(crate) next_frame_id: u64,
@@ -324,6 +262,7 @@ pub(crate) struct PreparedCandidate {
     prepared: PreparedView,
     row_axis: RowAxis,
     pinned_axes: [RowAxis; 2],
+    height_ranks: BTreeMap<MeasureTarget, ViewRank>,
     view_epoch: u64,
     anchor: Option<(ViewRank, CapturedAnchor)>,
 }
@@ -496,353 +435,6 @@ impl BoundDataset {
         }
     }
 
-    pub(crate) fn register_measurement_key(&mut self, key: MeasurementKey) -> bool {
-        match self {
-            Self::Unbound(u) => u.pending_store(key.source).set_current_key(key),
-            Self::Bound(b) => {
-                if b.source_id != key.source {
-                    return false;
-                }
-                b.measurements.set_current_key(key)
-            }
-        }
-    }
-
-    pub(crate) fn set_max_measured_entries(&mut self, max: Option<usize>) {
-        match self {
-            Self::Unbound(unbound) => {
-                unbound.max_measured_entries = max;
-                for store in unbound.pending_by_source.values_mut() {
-                    store.set_max_measured_entries(max);
-                }
-            }
-            Self::Bound(bound) => bound.measurements.set_max_measured_entries(max),
-        }
-    }
-
-    /// Updates the default row height transactionally, preserving explicit overrides,
-    /// measurements, and scroll anchoring. Returns whether the effective row axis changed.
-    pub(crate) fn set_default_row_height(
-        &mut self,
-        source: Option<&dyn DataSource>,
-        height_subpx: u32,
-        anchor_mode: AnchorMode,
-        layout: &mut VerticalLayout,
-        max_sticky_depth: u8,
-        scroll_y: &mut SubPx,
-    ) -> Result<bool, GridError> {
-        let empty = RowAxis::fixed(0, height_subpx)?;
-        let needs_lease_reconcile =
-            matches!(&*self, Self::Bound(b) if source.is_some() && b.height_reconcile_pending);
-        if height_subpx == self.default_row_height_subpx() && !needs_lease_reconcile {
-            if let (Self::Bound(b), Some(src)) = (&*self, source) {
-                b.prepared.validate_lease(src)?;
-            }
-            return Ok(false);
-        }
-        match self {
-            Self::Unbound(unbound) => {
-                unbound.default_row_height_subpx = height_subpx;
-                unbound.empty_axis = empty;
-                for store in unbound.pending_by_source.values_mut() {
-                    let _ = store.set_default_height(height_subpx);
-                }
-                Ok(true)
-            }
-            Self::Bound(bound) => {
-                if let Some(src) = source {
-                    bound.prepared.validate_lease(src)?;
-                }
-                let (row_axis, pinned_axes, needs_reconcile) = if source.is_some()
-                    || !bound.prepared.is_identity_flat()
-                {
-                    let (body, pinned) = build_axes_for_view(
-                        &bound.prepared,
-                        source,
-                        height_subpx,
-                        bound.measurements.active_heights_for(bound.source_id),
-                    )?;
-                    (body, pinned, false)
-                } else {
-                    let mut top_overrides = Vec::new();
-                    let mut bottom_overrides = Vec::new();
-                    let mut unlocated = false;
-                    for (target, height) in bound.measurements.active_heights_for(bound.source_id) {
-                        if let Some(rank) = locate_height_rank(&bound.prepared, None, target) {
-                            if height != height_subpx {
-                                match bound.prepared.row_band(rank).expect("located row") {
-                                    VerticalBand::PinnedTop => {
-                                        top_overrides.push((rank.0, height));
-                                    }
-                                    VerticalBand::PinnedBottom => {
-                                        bottom_overrides.push((
-                                            rank.0
-                                                - bound.prepared.body_start()
-                                                - bound.prepared.body_count(),
-                                            height,
-                                        ));
-                                    }
-                                    VerticalBand::Body | VerticalBand::Header => {}
-                                }
-                            }
-                        } else {
-                            unlocated = true;
-                        }
-                    }
-                    let body = bound.row_axis.with_default_height(height_subpx)?;
-                    let row_count = bound.prepared.row_count();
-                    let pinned = [
-                        RowAxis::from_overrides(
-                            bound.prepared.body_start(),
-                            height_subpx,
-                            &top_overrides,
-                        )?,
-                        RowAxis::from_overrides(
-                            row_count - bound.prepared.body_start() - bound.prepared.body_count(),
-                            height_subpx,
-                            &bottom_overrides,
-                        )?,
-                    ];
-                    (body, pinned, unlocated)
-                };
-                let mut viewport = AnchorViewport {
-                    body_height: layout.body_height(),
-                    max_sticky_depth,
-                };
-                let raw_anchor = bound
-                    .pending_height_anchor
-                    .or_else(|| bound.compute_scroll_anchor(viewport, *scroll_y, source));
-                let anchor =
-                    raw_anchor.map(|anchor| resolve_for_height(&bound.prepared, source, anchor));
-                bound.default_row_height_subpx = height_subpx;
-                let _ = bound.measurements.set_default_height(height_subpx);
-                bound.row_axis = row_axis;
-                bound.pinned_axes = pinned_axes;
-                *layout = layout.with_pinned_extents(
-                    bound.pinned_axes[0].total_extent().0,
-                    bound.pinned_axes[1].total_extent().0,
-                );
-                viewport.body_height = layout.body_height();
-                *scroll_y = viewport.restore(
-                    &bound.prepared,
-                    &bound.row_axis,
-                    *scroll_y,
-                    anchor_mode,
-                    anchor,
-                );
-                bound.capture_scroll_anchor(viewport, *scroll_y, source);
-                bound.height_reconcile_pending = needs_reconcile;
-                bound.pending_height_anchor = if needs_reconcile { raw_anchor } else { None };
-                Ok(true)
-            }
-        }
-    }
-
-    /// Unified transactional row-height mutation pipeline for overrides, clears, and measurements.
-    ///
-    /// Returns `None` for a rejected measurement.
-    pub(crate) fn mutate_row_height(
-        &mut self,
-        source: Option<&dyn DataSource>,
-        op: RowHeightOp,
-        anchor_mode: AnchorMode,
-        layout: &mut VerticalLayout,
-        max_sticky_depth: u8,
-        scroll_y: &mut SubPx,
-    ) -> Result<Option<HeightMutationStatus>, GridError> {
-        if let (Self::Bound(b), Some(src)) = (&*self, source) {
-            b.prepared.validate_lease(src)?;
-        }
-        // Validate source identity before mutating measurements.
-        match (&*self, &op) {
-            (Self::Bound(b), RowHeightOp::RecordMeasurement { key, .. })
-                if b.source_id != key.source =>
-            {
-                return Ok(None);
-            }
-            (_, RowHeightOp::RecordMeasurement { key, .. })
-                if source.is_some_and(|src| src.source_id() != key.source) =>
-            {
-                return Ok(None);
-            }
-            _ => {}
-        }
-
-        match self {
-            Self::Unbound(u) => match op {
-                RowHeightOp::SetOverride {
-                    target,
-                    height_subpx,
-                } => {
-                    RowMeasurementStore::preview_set_override(height_subpx)?;
-                    if let Some(src) = source {
-                        let src_id = src.source_id();
-                        let store = u.pending_store(src_id);
-                        store.set_override_for_source(src_id, target, height_subpx)?;
-                        if let Some(cleared) =
-                            u.cleared_default_overrides_by_source.get_mut(&src_id)
-                        {
-                            cleared.remove(&target);
-                        }
-                    } else {
-                        u.pending_default_overrides.insert(target, height_subpx);
-                        for cleared in u.cleared_default_overrides_by_source.values_mut() {
-                            cleared.remove(&target);
-                        }
-                    }
-                    Ok(Some(HeightMutationStatus::PendingUnlocated))
-                }
-                RowHeightOp::ClearOverride { target } => {
-                    if let Some(src) = source {
-                        let src_id = src.source_id();
-                        if let Some(store) = u.pending_by_source.get_mut(&src_id) {
-                            store.clear_override_for_source(src_id, target);
-                        }
-                        if u.pending_default_overrides.contains_key(&target) {
-                            u.cleared_default_overrides_by_source
-                                .entry(src_id)
-                                .or_default()
-                                .insert(target);
-                        }
-                    } else {
-                        u.pending_default_overrides.remove(&target);
-                        for cleared in u.cleared_default_overrides_by_source.values_mut() {
-                            cleared.remove(&target);
-                        }
-                        for store in u.pending_by_source.values_mut() {
-                            store.clear_override(target);
-                        }
-                    }
-                    Ok(Some(HeightMutationStatus::PendingUnlocated))
-                }
-                RowHeightOp::ClearMeasurement { target } => {
-                    if let Some(src) = source {
-                        let src_id = src.source_id();
-                        if let Some(store) = u.pending_by_source.get_mut(&src_id) {
-                            store.clear_measurement_for_source(src_id, target);
-                        }
-                    } else {
-                        for store in u.pending_by_source.values_mut() {
-                            store.clear_measurement(target);
-                        }
-                    }
-                    Ok(Some(HeightMutationStatus::PendingUnlocated))
-                }
-                RowHeightOp::RecordMeasurement {
-                    key,
-                    height_subpx,
-                    reported,
-                } => {
-                    let Some(store) = u.pending_by_source.get_mut(&key.source) else {
-                        return Ok(None);
-                    };
-                    Ok(store
-                        .insert_measurement(key, height_subpx, reported)
-                        .then_some(HeightMutationStatus::PendingUnlocated))
-                }
-            },
-            Self::Bound(b) => {
-                let (target, target_height) = match op {
-                    RowHeightOp::SetOverride {
-                        target,
-                        height_subpx,
-                    } => (
-                        target,
-                        RowMeasurementStore::preview_set_override(height_subpx)?,
-                    ),
-                    RowHeightOp::ClearOverride { target } => (
-                        target,
-                        b.measurements.preview_clear_override(b.source_id, target),
-                    ),
-                    RowHeightOp::ClearMeasurement { target } => (
-                        target,
-                        b.measurements
-                            .preview_clear_measurement(b.source_id, target),
-                    ),
-                    RowHeightOp::RecordMeasurement {
-                        key,
-                        height_subpx,
-                        reported,
-                    } => {
-                        let Some(effective) =
-                            b.measurements
-                                .preview_measurement(key, height_subpx, reported)
-                        else {
-                            return Ok(None);
-                        };
-                        (key.target, effective)
-                    }
-                };
-                let status = if let Some(rank) = locate_height_rank(&b.prepared, source, target) {
-                    let mut viewport = AnchorViewport {
-                        body_height: layout.body_height(),
-                        max_sticky_depth,
-                    };
-                    let anchor = b
-                        .compute_scroll_anchor(viewport, *scroll_y, source)
-                        .map(|anchor| resolve_for_height(&b.prepared, source, anchor));
-                    match b.prepared.row_band(rank).expect("located row") {
-                        VerticalBand::Body => {
-                            b.row_axis
-                                .set_height(rank.0 - b.prepared.body_start(), target_height)?;
-                        }
-                        band => {
-                            let (axis, index) = if band == VerticalBand::PinnedTop {
-                                (&mut b.pinned_axes[0], rank.0)
-                            } else {
-                                (
-                                    &mut b.pinned_axes[1],
-                                    rank.0 - b.prepared.body_start() - b.prepared.body_count(),
-                                )
-                            };
-                            axis.set_height(index, target_height)?;
-                            *layout = layout.with_pinned_extents(
-                                b.pinned_axes[0].total_extent().0,
-                                b.pinned_axes[1].total_extent().0,
-                            );
-                            viewport.body_height = layout.body_height();
-                        }
-                    }
-                    *scroll_y =
-                        viewport.restore(&b.prepared, &b.row_axis, *scroll_y, anchor_mode, anchor);
-                    b.capture_scroll_anchor(viewport, *scroll_y, source);
-                    HeightMutationStatus::Applied
-                } else {
-                    HeightMutationStatus::PendingUnlocated
-                };
-                match op {
-                    RowHeightOp::SetOverride {
-                        target,
-                        height_subpx,
-                    } => {
-                        let _ = b.measurements.set_override_for_source(
-                            b.source_id,
-                            target,
-                            height_subpx,
-                        )?;
-                    }
-                    RowHeightOp::ClearOverride { target } => {
-                        b.measurements.clear_override(target);
-                    }
-                    RowHeightOp::ClearMeasurement { target } => {
-                        b.measurements.clear_measurement(target);
-                    }
-                    RowHeightOp::RecordMeasurement {
-                        key,
-                        height_subpx,
-                        reported,
-                    } => {
-                        let applied =
-                            b.measurements
-                                .insert_measurement(key, height_subpx, reported);
-                        debug_assert!(applied);
-                    }
-                }
-                Ok(Some(status))
-            }
-        }
-    }
-
     /// Purely computes the full candidate view and row axis without mutating `self`.
     pub(crate) fn build_prepare_candidate(
         &self,
@@ -869,7 +461,7 @@ impl BoundDataset {
                 || (incoming_order_rev.is_none() && data_changed)
         });
         let order_may_change = source_changed
-            || ctx.view_dirty
+            || ctx.order_dirty
             || order_rev_changed
             || (data_changed
                 && (!ctx.query.sort.is_empty()
@@ -911,7 +503,7 @@ impl BoundDataset {
         prepared.set_view_epoch(final_view_epoch);
 
         let default_h = self.default_row_height_subpx();
-        let (row_axis, pinned_axes) = if source_changed {
+        let (row_axis, pinned_axes, height_ranks) = if source_changed {
             build_axes_for_view(&prepared, Some(source), default_h, core::iter::empty())?
         } else {
             match self {
@@ -948,6 +540,7 @@ impl BoundDataset {
             prepared,
             row_axis,
             pinned_axes,
+            height_ranks,
             view_epoch: final_view_epoch,
             anchor,
         })
@@ -980,13 +573,14 @@ impl BoundDataset {
                 capabilities: candidate.capabilities,
                 row_axis: candidate.row_axis,
                 pinned_axes: candidate.pinned_axes,
+                height_ranks: candidate.height_ranks,
                 measurements: fresh_measurements,
                 scroll_anchor: None,
                 height_reconcile_pending: false,
                 pending_height_anchor: None,
                 cached_focus_rank: None,
                 cached_edit_rank: None,
-                page_tracker: PageRequestTracker::new(DEFAULT_PAGE_IN_FLIGHT),
+                page_tracker: PageRequestTracker::new(previous.page_tracker.capacity()),
                 view_epoch: candidate.view_epoch,
             }));
             *scroll_y = SubPx::ZERO;
@@ -1000,13 +594,14 @@ impl BoundDataset {
                     b.page_tracker.invalidate_context(
                         candidate.incoming_source,
                         candidate.prepared.paging_epoch(),
-                        candidate.prepared.token().data_rev,
+                        source.snapshot_revision(),
                     );
                     b.source_id = candidate.incoming_source;
                     b.prepared = candidate.prepared;
                     b.capabilities = candidate.capabilities;
                     b.row_axis = candidate.row_axis;
                     b.pinned_axes = candidate.pinned_axes;
+                    b.height_ranks = candidate.height_ranks;
                     b.height_reconcile_pending = false;
                     b.pending_height_anchor = None;
                     b.view_epoch = candidate.view_epoch;
@@ -1021,7 +616,7 @@ impl BoundDataset {
                     page_tracker.invalidate_context(
                         candidate.incoming_source,
                         candidate.prepared.paging_epoch(),
-                        candidate.prepared.token().data_rev,
+                        source.snapshot_revision(),
                     );
                     *self = Self::Bound(Box::new(BoundViewState {
                         default_row_height_subpx: default_h,
@@ -1030,6 +625,7 @@ impl BoundDataset {
                         capabilities: candidate.capabilities,
                         row_axis: candidate.row_axis,
                         pinned_axes: candidate.pinned_axes,
+                        height_ranks: candidate.height_ranks,
                         measurements,
                         scroll_anchor: None,
                         height_reconcile_pending: false,

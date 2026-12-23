@@ -308,7 +308,7 @@ fn grouped_rtl_with_pins_stays_allocation_free_and_checks_every_buffer_atomicall
     ]);
     let data_key = |id| DisplayKey::Data(OccurrenceId(id));
     let residents = [400, 201, 400, 80, 8];
-    engine.set_resident_keys(residents.into_iter().map(data_key).collect());
+    engine.set_resident_keys(residents.into_iter().map(data_key));
     engine.set_group_by(vec![FieldId(0), FieldId(1)]).unwrap();
     engine.prepare(&source, &mut EffectQueue::new(4)).unwrap();
     let measurement = measurement_key(source.source_id(), MeasureTarget::Data(OccurrenceId(6)));

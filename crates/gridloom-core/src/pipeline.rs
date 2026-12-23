@@ -16,7 +16,7 @@ pub use remote_tree::{RemoteTreeBudgets, RemoteTreeSegment};
 use remote_tree::{RemoteTreeRows, prepare_remote_tree};
 
 use crate::error::{GridError, OverflowError, PlanError};
-use crate::group::{GroupExpansionState, GroupInterner, GroupNode, GroupSpanIndex, group_path};
+use crate::group::{GroupNode, GroupSpanIndex, GroupState, group_path};
 use crate::id::{
     DisplayKey, FieldId, FrameToken, GroupId, OccurrenceId, PageRoute, RowId, Slot, SourceId,
     ViewRank,
@@ -145,6 +145,7 @@ pub struct PreparedView {
     query: QuerySpec,
     data_coverage: DataCoverage,
     source_count: Count,
+    snapshot_rev: u64,
     has_unknown_filter_matches: bool,
     direct_matches: Option<Vec<DirectMatch>>,
     direct_match_rows: Option<Vec<RowId>>,
@@ -227,7 +228,8 @@ impl PreparedView {
             || topology_changed
             || semantic_changed
             || order_changed
-            || (data_changed && (prev.token.order_rev.is_none() || self.token.order_rev.is_none()))
+            || (prev.snapshot_rev != self.snapshot_rev
+                && (prev.token.order_rev.is_none() || self.token.order_rev.is_none()))
             || self.remote_routes_changed(prev);
         self.token.paging_epoch = prev
             .paging_epoch()
@@ -236,7 +238,12 @@ impl PreparedView {
 
     fn remote_routes_changed(&self, prev: &Self) -> bool {
         use StageExecutor::Remote;
-        self.plan.tree != prev.plan.tree
+        self.plan.grouping != prev.plan.grouping
+            || (self.plan.grouping == Remote
+                && (self.query.group_by != prev.query.group_by
+                    || self.query.group_sort != prev.query.group_sort
+                    || self.query.group_key_mode != prev.query.group_key_mode))
+            || self.plan.tree != prev.plan.tree
             || self.plan.filter != prev.plan.filter
             || self.plan.sort != prev.plan.sort
             || self.plan.seek != prev.plan.seek
@@ -456,6 +463,13 @@ impl PreparedView {
         if source.is_some_and(|source| self.validate_lease(source).is_err()) {
             return None;
         }
+        self.row_info_validated(rank, source)
+    }
+    pub(crate) fn row_info_validated(
+        &self,
+        rank: ViewRank,
+        source: Option<&dyn DataSource>,
+    ) -> Option<PreparedRowInfo> {
         match self.row_band(rank)? {
             VerticalBand::PinnedTop => self.body.top.get(rank.0 as usize).copied(),
             VerticalBand::PinnedBottom => self
@@ -484,7 +498,9 @@ impl PreparedView {
             PreparedRows::IdentityFlat {
                 source: expected, ..
             } => {
-                let row = source.and_then(|source| source.row_at(rank.0).value());
+                let row = source
+                    .filter(|_| rank.0 < self.source_count.known_floor())
+                    .and_then(|source| source.row_at(rank.0).value());
                 let key = row.map_or_else(
                     || DisplayKey::Gap {
                         source: *expected,
@@ -555,6 +571,106 @@ impl PreparedView {
             .flatten()
     }
 
+    pub fn locate_display_key_with_source(
+        &self,
+        source: &dyn DataSource,
+        key: DisplayKey,
+    ) -> Result<Option<ViewRank>, PlanError> {
+        self.validate_lease(source)?;
+        Ok(self.locate_key_with_source(key, Some(source)))
+    }
+    /// The raw ordinal of an identity-flat body slot, including the virtual tail.
+    pub fn source_ordinal_at(&self, rank: ViewRank) -> Option<u64> {
+        self.source_ordinal(rank)
+    }
+    pub fn next_page_hint(&self) -> Option<(PageRoute, u64)> {
+        if self.is_identity_flat() && self.source_count.exact().is_none() {
+            return Some((PageRoute::Flat, self.source_count.known_floor()));
+        }
+        self.remote_tree_segments()?
+            .iter()
+            .find_map(|segment| match *segment {
+                RemoteTreeSegment::UnknownTail {
+                    route,
+                    next_ordinal,
+                    ..
+                } => Some((route, next_ordinal)),
+                _ => None,
+            })
+    }
+    pub(crate) fn active_groups(&self) -> usize {
+        match &self.rows {
+            PreparedRows::Grouped(groups) => groups.nodes.len(),
+            _ => 0,
+        }
+    }
+    /// Visible data slots, including data pins. Excludes summaries, group headers and virtual tails.
+    pub fn data_row_count(&self) -> u64 {
+        match &self.rows {
+            PreparedRows::IdentityFlat { .. } => self.source_count.known_floor(),
+            PreparedRows::Grouped(groups) => {
+                groups.rows.len() as u64
+                    - groups
+                        .spans
+                        .spans_by_depth()
+                        .iter()
+                        .map(|d| d.len() as u64)
+                        .sum::<u64>()
+            }
+            PreparedRows::RemoteTree(rows) => rows.tree_nodes.len() as u64,
+            _ => self.raw_row_count,
+        }
+    }
+    /// Resolves a zero-based data ordinal in visual order, skipping synthetic rows.
+    pub fn nth_data_rank(&self, mut ordinal: u64) -> Option<ViewRank> {
+        if ordinal >= self.data_row_count() {
+            return None;
+        }
+        for row in self.body.top.iter().filter(|r| r.key.is_writable()) {
+            if ordinal == 0 {
+                return Some(row.rank);
+            }
+            ordinal -= 1;
+        }
+        let body_data = self.data_row_count() - self.body.excluded_ordinals.len() as u64;
+        if ordinal >= body_data {
+            return self
+                .body
+                .bottom
+                .iter()
+                .filter(|r| r.key.is_writable())
+                .nth((ordinal - body_data) as usize)
+                .map(|r| r.rank);
+        }
+        if let PreparedRows::RemoteTree(rows) = &self.rows {
+            return rows
+                .tree_nodes
+                .iter()
+                .filter_map(|node| self.locate_display_key(DisplayKey::Data(node.occurrence)))
+                .filter(|&rank| self.visual_to_body(rank).is_some())
+                .nth(ordinal as usize);
+        }
+        if let Some(groups) = self.group_spans() {
+            // Binary search the first body prefix containing ordinal + 1 data rows.
+            let mut low = ordinal;
+            let mut high = self.body_count();
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let headers = groups
+                    .spans_by_depth()
+                    .iter()
+                    .map(|depth| depth.partition_point(|s| s.start_rank.0 <= mid) as u64)
+                    .sum::<u64>();
+                if mid + 1 - headers <= ordinal {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            ordinal = low;
+        }
+        self.body_to_visual(ViewRank(ordinal))
+    }
     pub fn locate_display_key(&self, key: DisplayKey) -> Option<ViewRank> {
         self.locate_key_with_source(key, None)
     }
@@ -589,9 +705,9 @@ impl PreparedView {
 
     fn locate_raw_key(&self, key: DisplayKey, lease: Option<&dyn DataSource>) -> Option<ViewRank> {
         match (&self.rows, key) {
-            (PreparedRows::IdentityFlat { count, .. }, DisplayKey::Data(occurrence)) => {
+            (PreparedRows::IdentityFlat { .. }, DisplayKey::Data(occurrence)) => {
                 let lease = lease?;
-                self.validate_lease(lease).ok()?;
+                let count = &self.source_count.known_floor();
                 let row = RowId(occurrence.0);
                 let ordinal = lease.locate_row(row).or_else(|| {
                     (row.0 < *count && lease.row_at(row.0).value() == Some(row)).then_some(row.0)
@@ -717,8 +833,7 @@ pub fn prepare_view_with_budgets(
         epochs,
         &mut CandidateExpansion {
             tree: &mut tree_expansion.cloned().unwrap_or_default(),
-            groups: &GroupExpansionState::default(),
-            interner: &mut GroupInterner::default(),
+            groups: &mut GroupState::default(),
             remote_budgets,
         },
     )
@@ -726,8 +841,7 @@ pub fn prepare_view_with_budgets(
 
 pub(crate) struct CandidateExpansion<'a> {
     pub(crate) tree: &'a mut TreeExpansionState,
-    pub(crate) groups: &'a GroupExpansionState,
-    pub(crate) interner: &'a mut GroupInterner,
+    pub(crate) groups: &'a mut GroupState,
     pub(crate) remote_budgets: RemoteTreeBudgets,
 }
 
@@ -756,21 +870,27 @@ pub(crate) fn prepare_view_candidate(
         frame_id: epochs.frame_id,
     };
 
-    expansion
-        .tree
-        .sync_filter(query.filter.as_ref().map(|(id, _)| *id));
-    if plan.grouping == StageExecutor::Bypass {
-        expansion
+    let passthrough = query.projection_mode == crate::ProjectionMode::RemotePassthrough;
+    expansion.tree.sync_filter(query.local_filter_id());
+    if plan.grouping != StageExecutor::Local {
+        let state = &mut *expansion.groups;
+        state
             .interner
-            .evict(expansion.interner.retention(expansion.groups)?);
+            .evict(state.interner.retention(&state.expansion)?);
     }
     let (rows, direct_matches, has_unknown_filter_matches) = match (topology, plan.tree) {
-        (Some(topology), StageExecutor::Local) => prepare_tree(source, topology, query, expansion)?,
+        (Some(topology), StageExecutor::Local) => {
+            if passthrough {
+                prepare_tree(source, topology, &QuerySpec::default(), expansion)?
+            } else {
+                prepare_tree(source, topology, query, expansion)?
+            }
+        }
         (Some(topology), StageExecutor::Remote) => (
             PreparedRows::RemoteTree(prepare_remote_tree(
                 topology,
                 expansion.tree,
-                query.filter.is_some(),
+                !passthrough && query.filter.is_some(),
                 expansion.remote_budgets,
             )?),
             None,
@@ -778,7 +898,13 @@ pub(crate) fn prepare_view_candidate(
         ),
         _ => prepare_flat(
             source,
-            count.known_floor(),
+            count
+                .known_floor()
+                .checked_add(u64::from(
+                    count.exact().is_none()
+                        && query.flat_tail_policy == crate::FlatTailPolicy::Placeholder,
+                ))
+                .ok_or(OverflowError::RowCountLimit)?,
             query,
             plan,
             token.source,
@@ -805,6 +931,7 @@ pub(crate) fn prepare_view_candidate(
         query: query.clone(),
         data_coverage: caps.coverage,
         source_count: count,
+        snapshot_rev: source.snapshot_revision(),
         has_unknown_filter_matches,
         direct_matches,
         direct_match_rows,
@@ -827,7 +954,7 @@ fn prepare_flat(
 ) -> Result<CandidateRows, GridError> {
     let local_filter = plan.filter == StageExecutor::Local;
     let local_sort = plan.sort == StageExecutor::Local;
-    if !local_filter && !local_sort && plan.grouping == StageExecutor::Bypass {
+    if !local_filter && !local_sort && plan.grouping != StageExecutor::Local {
         return Ok((
             PreparedRows::IdentityFlat {
                 source: source_id,
@@ -881,7 +1008,6 @@ fn prepare_flat(
         let groups = group_rows(
             source,
             query,
-            expansion.interner,
             expansion.groups,
             roots,
             GroupInput::Flat(&ordered_matches),
@@ -978,7 +1104,6 @@ fn prepare_tree(
         let groups = group_rows(
             source,
             query,
-            expansion.interner,
             expansion.groups,
             roots,
             GroupInput::Tree(&nodes),
@@ -1663,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn grouping_is_local_only_even_with_remote_grouping_capability() {
+    fn grouping_respects_remote_grouping_capability() {
         let query = QuerySpec {
             group_by: vec![FieldId(1)],
             ..QuerySpec::default()
@@ -1685,6 +1810,12 @@ mod tests {
                 caps,
                 ..Fixture::local(&[])
             };
+            if remote_grouping {
+                let view = prepare_view(&source, &query, None, EPOCHS).unwrap();
+                assert_eq!(view.plan().grouping, StageExecutor::Remote);
+                assert!(view.is_identity_flat());
+                continue;
+            }
             assert_eq!(
                 ExecutionPlan::negotiate(caps, source.count(), false, &query),
                 Err(PlanError::UnsupportedGrouping)

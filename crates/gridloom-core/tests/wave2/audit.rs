@@ -699,8 +699,8 @@ fn group_budget_is_reclaimed_after_all_ways_to_restore_the_default_expansion() {
         );
         match method {
             0 => assert!(grid.set_group_expanded(first, true)),
-            1 => assert!(grid.clear_override(first)),
-            _ => assert!(grid.clear_overrides()),
+            1 => assert!(grid.clear_group_expansion_override(first)),
+            _ => assert!(grid.clear_group_expansion_overrides()),
         }
         assert!(grid.group_expansion().is_expanded(first));
         assert_eq!(grid.prepare(&source, &mut effects).unwrap().row_count(), 2);
