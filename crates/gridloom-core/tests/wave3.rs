@@ -528,10 +528,14 @@ fn rtl_edge_scrolling_reverses_logical_delta_and_direction_change_releases_captu
         let hint = hint_at(&engine, &source, 180, 25);
         engine.reduce(down(180), hint, &mut effects).unwrap();
         for edge in [101, 259] {
-            let hint = hint_at(&engine, &source, edge, 25);
-            engine
-                .reduce(move_to(i64::from(edge)), hint, &mut effects)
-                .unwrap();
+            let hint = hint_at(&engine, &source, edge, 65);
+            let movement = Input::PointerMove {
+                pointer: POINTER,
+                x_subpx: i64::from(edge) * UNIT,
+                y_subpx: 65 * UNIT,
+                modifiers: Modifiers::NONE,
+            };
+            engine.reduce(movement, hint, &mut effects).unwrap();
             effects.clear();
             engine
                 .reduce(Input::AnimationTick { dt_ms: 16 }, hint, &mut effects)

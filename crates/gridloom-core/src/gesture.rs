@@ -48,6 +48,12 @@ pub(crate) struct ReduceStep<'a> {
 }
 
 impl ReduceStep<'_> {
+    /// Host-only hints must not reconcile selection epochs or schedule a redraw.
+    pub(crate) fn commit_hint(&mut self, hint: Effect) -> Result<DirtyFlags, CapacityError> {
+        self.effects.try_push_slice(&[hint])?;
+        Ok(DirtyFlags::NONE)
+    }
+
     pub(crate) fn commit(
         &mut self,
         selection: &mut SelectionModel,
@@ -105,6 +111,9 @@ pub enum GestureFsm {
         view_epoch: u64,
         col_order_epoch: u64,
         direction: LayoutDirection,
+        start_x_subpx: i64,
+        start_y_subpx: i64,
+        dragging: bool,
         last_x_subpx: i64,
         last_y_subpx: i64,
         auto_scroll_y_per_sec: i64,
@@ -212,10 +221,14 @@ impl GestureFsm {
                 start_x_subpx,
                 initial_width_subpx,
                 current_width_subpx,
+                previewed,
                 ..
             } => {
                 if layout_epoch != ctx.token.layout_epoch {
                     return self.cancel_gesture(selection, step);
+                }
+                if !previewed && start_x_subpx.abs_diff(x_subpx) <= RESIZE_SLOP {
+                    return Ok(DirtyFlags::NONE);
                 }
                 let width = resized_width_subpx(initial_width_subpx, edge, start_x_subpx, x_subpx);
                 if width == current_width_subpx {
@@ -247,6 +260,9 @@ impl GestureFsm {
                 view_epoch,
                 col_order_epoch,
                 direction,
+                start_x_subpx,
+                start_y_subpx,
+                dragging,
                 auto_scroll_x_per_sec,
                 auto_scroll_y_per_sec,
                 ..
@@ -264,12 +280,19 @@ impl GestureFsm {
                 {
                     return self.cancel_gesture(selection, step);
                 }
+                let position = ctx.cell_position();
+                if !dragging
+                    && start_x_subpx.abs_diff(x_subpx) <= 4 * u64::from(SUBPX_PER_PX)
+                    && start_y_subpx.abs_diff(y_subpx) <= 4 * u64::from(SUBPX_PER_PX)
+                    && (position.is_none() || position == selection.ranges.anchor)
+                {
+                    return Ok(DirtyFlags::NONE);
+                }
                 let speed = auto_scroll_speed(x_subpx, y_subpx, ctx);
                 let mut staged = StagedEffects::from([]);
                 if (speed == (0, 0)) != ((auto_scroll_x_per_sec, auto_scroll_y_per_sec) == (0, 0)) {
                     staged.push(Effect::RequestTick(speed != (0, 0)));
                 }
-                let position = ctx.cell_position();
                 let dirty = step.commit(
                     selection,
                     if position.is_some() {
@@ -280,6 +303,7 @@ impl GestureFsm {
                     staged,
                 )?;
                 if let Self::BoxSelecting {
+                    dragging,
                     last_x_subpx,
                     last_y_subpx,
                     rem_x_subpx_ms,
@@ -289,6 +313,7 @@ impl GestureFsm {
                     ..
                 } = self
                 {
+                    *dragging = true;
                     if speed.0 == 0 {
                         *rem_x_subpx_ms = 0;
                     }
@@ -338,7 +363,9 @@ impl GestureFsm {
                 }
                 let final_width =
                     resized_width_subpx(initial_width_subpx, edge, start_x_subpx, x_subpx);
-                if final_width != initial_width_subpx {
+                if !previewed && start_x_subpx.abs_diff(x_subpx) <= RESIZE_SLOP {
+                    DirtyFlags::NONE
+                } else if final_width != initial_width_subpx {
                     staged.push(Effect::ColumnResizeCommit {
                         gesture_id,
                         col,
@@ -504,6 +531,8 @@ impl GestureFsm {
     }
 }
 
+const RESIZE_SLOP: u64 = 2 * SUBPX_PER_PX as u64;
+
 fn resized_width_subpx(
     initial_width_subpx: u32,
     edge: ResizeEdge,
@@ -523,24 +552,32 @@ fn auto_scroll_speed(x: i64, y: i64, ctx: &ReduceContext) -> (i64, i64) {
     let config = ctx.drag_scroll_config;
     let speed = config.max_speed_subpx_per_sec.max(0);
     let edge_speed = |pos: i64, start: i64, end: i64| {
-        let zone = (end.saturating_sub(start) / 4).clamp(0, config.edge_zone_subpx.max(0));
-        if (start..start.saturating_add(zone)).contains(&pos) {
-            -speed
-        } else if (end.saturating_sub(zone)..end).contains(&pos) {
-            speed
-        } else {
-            0
+        if speed == 0 || config.edge_zone_subpx <= 0 || start >= end {
+            return 0;
         }
+        if pos < start {
+            return -speed;
+        }
+        if pos >= end {
+            return speed;
+        }
+        let zone = ((start.abs_diff(end) / 4) as i64).min(config.edge_zone_subpx);
+        let (sign, penetration) = if pos < start + zone {
+            (-1, start + zone - pos)
+        } else if pos >= end - zone {
+            (1, pos - (end - zone) + 1)
+        } else {
+            return 0;
+        };
+        // Positive penetration implies a nonzero zone, even for tiny panes.
+        let min = (i128::from(speed) * 15 / 100).max(1);
+        let ramp = (i128::from(speed) - min) * i128::from(penetration) / i128::from(zone);
+        sign * (min + ramp) as i64
     };
     let x = edge_speed(x, ctx.center_x0_subpx, ctx.center_x1_subpx);
     let (top, bottom) = ctx.vertical_layout.clip(crate::VerticalBand::Body);
     let start = i64::from(top).saturating_add(ctx.sticky_inset_subpx.max(0));
-    // The sticky stack is itself part of the leading hot zone.
-    let y = if y >= i64::from(top) {
-        edge_speed(y.max(start), start, i64::from(bottom))
-    } else {
-        0
-    };
+    let y = edge_speed(y, start, i64::from(bottom));
     (
         if ctx.direction == LayoutDirection::Rtl {
             -x

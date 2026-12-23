@@ -165,8 +165,47 @@ impl Default for DragScrollConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ClickOutsideEditPolicy {
+    /// Validate changed drafts and keep focus until the result arrives.
+    #[default]
+    Commit,
+    /// Discard the draft and process the click in the same step.
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TabNavigationPolicy {
+    #[default]
+    Clamp,
+    /// Ask the host to transfer focus when Tab would leave the grid.
+    ExitAtBoundary,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EditCommitAdvance {
+    #[default]
+    None,
+    /// Enter moves vertically and Tab wraps across rows after a verified commit.
+    Spreadsheet,
+}
+
+/// Visible occurrence links for the current keyboard destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeNavContext {
+    pub occurrence: OccurrenceId,
+    pub expanded: bool,
+    pub has_children: bool,
+    pub parent_rank: Option<ViewRank>,
+    pub first_child_rank: Option<ViewRank>,
+    pub on_tree_column: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReduceContext {
+    pub tree_nav: Option<TreeNavContext>,
+    /// Logical distance of a wheel line. The engine supplies the default row height.
+    pub wheel_line_subpx: u32,
     pub drag_scroll_config: DragScrollConfig,
     pub sticky_inset_subpx: i64,
     /// Exact destination supplied by the engine for a page key.
@@ -193,6 +232,8 @@ impl Default for ReduceContext {
     fn default() -> Self {
         Self {
             token: FrameToken::default(),
+            tree_nav: None,
+            wheel_line_subpx: 16 * crate::SUBPX_PER_PX,
             drag_scroll_config: DragScrollConfig::default(),
             sticky_inset_subpx: 0,
             page_target: None,
@@ -360,6 +401,19 @@ pub enum Effect {
     ReleasePointer(PointerId),
     RequestTick(bool),
     CursorChanged(CursorHint),
+    /// Measure and fit this column after a double-click on its resize handle.
+    AutoFitColumn {
+        col: ColId,
+    },
+    /// Transfer focus to the next or previous control outside the grid.
+    FocusBoundaryExited {
+        forward: bool,
+    },
+    /// Open a menu at viewport-local coordinates for the resulting selection.
+    RequestContextMenu {
+        x_subpx: i64,
+        y_subpx: i64,
+    },
     ScrollBy {
         dx_subpx: i64,
         dy_subpx: i64,
@@ -472,6 +526,9 @@ impl Effect {
             | Self::ReleasePointer(..)
             | Self::RequestTick(..)
             | Self::CursorChanged(..)
+            | Self::AutoFitColumn { .. }
+            | Self::FocusBoundaryExited { .. }
+            | Self::RequestContextMenu { .. }
             | Self::ScrollBy { .. }
             | Self::BeginEditOverlay { .. }
             | Self::CloseEditOverlay { .. }

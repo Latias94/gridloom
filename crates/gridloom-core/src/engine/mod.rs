@@ -46,6 +46,7 @@ use crate::selection::{CellRange, FocusTarget, MatchMembership};
 use crate::source::{DataSource, OwnedValue};
 use crate::tree::{ExpandDepth, TreeExpansionState};
 use crate::units::{LayoutDirection, PinZone, SUBPX_PER_PX, VerticalBand};
+use crate::{ClickOutsideEditPolicy, EditCommitAdvance, TabNavigationPolicy};
 
 const DEFAULT_HANDLE_HALF_WIDTH_SUBPX: u32 = 4 * SUBPX_PER_PX;
 const DEFAULT_CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -327,6 +328,40 @@ impl GridEngine {
         })
     }
 
+    pub fn click_outside_edit_policy(&self) -> ClickOutsideEditPolicy {
+        self.interaction.click_outside_edit_policy()
+    }
+    pub fn set_click_outside_edit_policy(&mut self, policy: ClickOutsideEditPolicy) {
+        self.interaction.set_click_outside_edit_policy(policy);
+    }
+    #[must_use]
+    pub fn with_click_outside_edit_policy(mut self, policy: ClickOutsideEditPolicy) -> Self {
+        self.set_click_outside_edit_policy(policy);
+        self
+    }
+    pub fn tab_navigation_policy(&self) -> TabNavigationPolicy {
+        self.interaction.tab_navigation_policy()
+    }
+    pub fn set_tab_navigation_policy(&mut self, policy: TabNavigationPolicy) {
+        self.interaction.set_tab_navigation_policy(policy);
+    }
+    #[must_use]
+    pub fn with_tab_navigation_policy(mut self, policy: TabNavigationPolicy) -> Self {
+        self.set_tab_navigation_policy(policy);
+        self
+    }
+    pub fn edit_commit_advance(&self) -> EditCommitAdvance {
+        self.interaction.edit_commit_advance()
+    }
+    pub fn set_edit_commit_advance(&mut self, policy: EditCommitAdvance) {
+        self.interaction.set_edit_commit_advance(policy);
+    }
+    #[must_use]
+    pub fn with_edit_commit_advance(mut self, policy: EditCommitAdvance) -> Self {
+        self.set_edit_commit_advance(policy);
+        self
+    }
+
     pub fn interaction(&self) -> &InteractionState {
         &self.interaction
     }
@@ -500,7 +535,7 @@ impl GridEngine {
         self.frame_id = self.frame_id.saturating_add(1);
         if cancel && self.interaction.gesture != crate::gesture::GestureFsm::Idle {
             self.cancelled_gestures
-                .push(core::mem::take(&mut self.interaction.gesture));
+                .push(self.interaction.take_gesture());
         }
         if mutation.order_changed {
             self.interaction.clear_pending_nav_focus();
@@ -915,6 +950,8 @@ impl GridEngine {
             .is_some_and(|c| c.revisioned_write && c.atomic_batch_write);
         let current_token = self.current_token();
         let mut ctx = ReduceContext {
+            tree_nav: None,
+            wheel_line_subpx: self.default_row_height_subpx(),
             drag_scroll_config: self.drag_scroll_config,
             sticky_inset_subpx: 0,
             page_target: None,
@@ -956,17 +993,27 @@ impl GridEngine {
         match &input {
             Input::KeyDown { key, modifiers, .. } => {
                 ctx.navigation_target = self.navigation_target();
-                if matches!(key, crate::KeyCode::PageDown | crate::KeyCode::PageUp) {
+                if matches!(
+                    key,
+                    crate::KeyCode::ArrowLeft
+                        | crate::KeyCode::ArrowRight
+                        | crate::KeyCode::PageDown
+                        | crate::KeyCode::PageUp
+                ) {
                     let mut nav = ctx;
                     if hit.token().is_some_and(|token| token != current_token) {
                         nav.hit = HitHint::Empty;
                     }
-                    if let Some((row, _)) = self.interaction.navigation_start(&nav, *modifiers) {
-                        ctx.page_target = self.page_row(
-                            ViewRank(row),
-                            self.view.vertical.body_height(),
-                            *key == crate::KeyCode::PageDown,
-                        );
+                    if let Some((row, col)) = self.interaction.navigation_start(&nav, *modifiers) {
+                        if matches!(key, crate::KeyCode::ArrowLeft | crate::KeyCode::ArrowRight) {
+                            ctx.tree_nav = self.tree_nav_context(ViewRank(row), col);
+                        } else {
+                            ctx.page_target = self.page_row(
+                                ViewRank(row),
+                                self.view.vertical.body_height(),
+                                *key == crate::KeyCode::PageDown,
+                            );
+                        }
                     }
                 }
             }

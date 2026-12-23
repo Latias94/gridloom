@@ -290,6 +290,36 @@ pub struct SelectionModel {
 }
 
 impl SelectionModel {
+    fn has_selection_outside_current_range(&self) -> bool {
+        !self.selected_rows.is_empty()
+            || !self.selected_occurrences.is_empty()
+            || self.all_matching.is_some()
+            || !self.visual_rows.is_empty()
+            || !self.visual_cols.is_empty()
+            || !self.ranges.stack.is_empty()
+    }
+
+    pub(crate) fn has_multiple_selection(&self) -> bool {
+        self.has_selection_outside_current_range()
+            || self
+                .ranges
+                .current
+                .is_some_and(|r| r.row_count() > 1 || r.col_count() > 1)
+    }
+
+    pub(crate) fn clear_preserving_focus(&mut self) -> bool {
+        let changed = self.has_selection_outside_current_range() || self.ranges.current.is_some();
+        self.selected_rows.clear();
+        self.selected_occurrences.clear();
+        self.all_matching = None;
+        self.visual_rows.clear();
+        self.visual_cols.clear();
+        self.ranges.anchor = None;
+        self.ranges.current = None;
+        self.ranges.stack.clear();
+        changed
+    }
+
     pub fn on_source_changed(&mut self) {
         *self = Self::default();
     }

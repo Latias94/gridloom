@@ -1,9 +1,85 @@
 use super::{
-    CapacityError, DirtyFlags, DisplayKey, Effect, FocusTarget, GestureFsm, HitHint,
-    InteractionState, KeyCode, LayoutDirection, Modifiers, PAGE_SUBPX, PendingFocus, ReduceContext,
-    ReduceStep,
+    CapacityError, DirtyFlags, DisplayKey, EditCommitAdvance, Effect, FocusTarget, GestureFsm,
+    HitHint, InteractionState, KeyCode, LayoutDirection, Modifiers, PAGE_SUBPX, PendingFocus,
+    ReduceContext, ReduceStep, StagedEffects, TabNavigationPolicy,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Advance {
+    Down,
+    Up,
+    NextCell,
+    PrevCell,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Destination {
+    Cell(u64, u32),
+    Exit { forward: bool },
+}
+
+impl Advance {
+    pub(super) fn destination(
+        self,
+        (row, col): (u64, u32),
+        ctx: &ReduceContext,
+        policy: TabNavigationPolicy,
+    ) -> Option<Destination> {
+        let last_row = ctx.row_count.checked_sub(1)?;
+        let last_col = ctx.col_count.checked_sub(1)?;
+        let (row, col) = (row.min(last_row), col.min(last_col));
+        Some(match self {
+            Self::Down => Destination::Cell((row + 1).min(last_row), col),
+            Self::Up => Destination::Cell(row.saturating_sub(1), col),
+            Self::NextCell if col < last_col => Destination::Cell(row, col + 1),
+            Self::NextCell if row < last_row => Destination::Cell(row + 1, 0),
+            Self::PrevCell if col > 0 => Destination::Cell(row, col - 1),
+            Self::PrevCell if row > 0 => Destination::Cell(row - 1, last_col),
+            _ if policy == TabNavigationPolicy::ExitAtBoundary => Destination::Exit {
+                forward: self == Self::NextCell,
+            },
+            _ => Destination::Cell(row, col),
+        })
+    }
+}
+
+impl Destination {
+    pub(super) fn stage(self, ctx: &ReduceContext, staged: &mut StagedEffects) -> DirtyFlags {
+        match self {
+            Self::Exit { forward } => {
+                staged.push(Effect::FocusBoundaryExited { forward });
+                DirtyFlags::FOCUS
+            }
+            Self::Cell(row, col) => {
+                staged.push(Effect::EnsureCellVisible {
+                    source: ctx.token.source,
+                    view_epoch: ctx.token.view_epoch,
+                    col_order_epoch: ctx.col_order_epoch,
+                    rank: crate::ViewRank(row),
+                    visual_col: col,
+                });
+                DirtyFlags::SELECTION | DirtyFlags::FOCUS
+            }
+        }
+    }
+}
+
 impl InteractionState {
+    fn escape(&mut self, step: &mut ReduceStep<'_>) -> Result<DirtyFlags, CapacityError> {
+        if self.gesture != GestureFsm::Idle {
+            return self.cancel(false, step);
+        }
+        if self.edit.is_some() {
+            return self.cancel(true, step);
+        }
+        if !self.selection.has_multiple_selection() {
+            return Ok(DirtyFlags::NONE);
+        }
+        let dirty = step.commit(&mut self.selection, DirtyFlags::SELECTION, [].into())?;
+        self.selection.clear_preserving_focus();
+        Ok(dirty)
+    }
+
     pub(super) fn key_down(
         &mut self,
         key: KeyCode,
@@ -12,8 +88,19 @@ impl InteractionState {
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         match key {
-            KeyCode::Escape => self.cancel(self.gesture == GestureFsm::Idle, step),
-            KeyCode::Enter | KeyCode::Tab if self.edit.is_some() => self.request_validation(step),
+            KeyCode::Escape => self.escape(step),
+            KeyCode::Enter | KeyCode::Tab if self.edit.is_some() => {
+                let advance = (self.edit_commit_advance == EditCommitAdvance::Spreadsheet)
+                    .then_some(
+                        match (key == KeyCode::Tab, modifiers.contains(Modifiers::SHIFT)) {
+                            (false, false) => Advance::Down,
+                            (false, true) => Advance::Up,
+                            (true, false) => Advance::NextCell,
+                            (true, true) => Advance::PrevCell,
+                        },
+                    );
+                self.request_validation(advance, step)
+            }
             KeyCode::Undo | KeyCode::Redo => self.request_history(key == KeyCode::Undo, step),
             KeyCode::Copy | KeyCode::Paste | KeyCode::Cut
                 if self.edit.is_none()
@@ -54,7 +141,7 @@ impl InteractionState {
             KeyCode::Enter | KeyCode::F2
                 if !preview_order_diverged && self.keyboard_hit_matches_focus(step.ctx) =>
             {
-                self.open_edit(None, step)
+                self.open_edit(None, None, step)
             }
             KeyCode::Char(character)
                 if !preview_order_diverged
@@ -63,7 +150,7 @@ impl InteractionState {
                     && !modifiers.contains(Modifiers::ALT)
                     && self.keyboard_hit_matches_focus(step.ctx) =>
             {
-                self.open_edit(Some(character), step)
+                self.open_edit(Some(character), None, step)
             }
             KeyCode::ArrowUp
             | KeyCode::ArrowDown
@@ -323,7 +410,50 @@ impl InteractionState {
         let last_row = ctx.row_count - 1;
         let last_col = ctx.col_count - 1;
         let (row, col) = (start_row, start_col);
-        let backwards_tab = key == KeyCode::Tab && modifiers.contains(Modifiers::SHIFT);
+        let shift = modifiers.contains(Modifiers::SHIFT);
+        if !shift
+            && matches!(key, KeyCode::ArrowLeft | KeyCode::ArrowRight)
+            && let Some(tree) = ctx.tree_nav.filter(|tree| tree.on_tree_column)
+        {
+            let descend = (key == KeyCode::ArrowRight) == (ctx.direction == LayoutDirection::Ltr);
+            if tree.has_children && tree.expanded != descend {
+                return step.commit(
+                    &mut self.selection,
+                    DirtyFlags::VIEW,
+                    [Effect::SetExpanded {
+                        source: ctx.token.source,
+                        occurrence: tree.occurrence,
+                        expanded: descend,
+                    }]
+                    .into(),
+                );
+            }
+            let rank = if descend {
+                tree.first_child_rank.filter(|_| tree.expanded)
+            } else {
+                tree.parent_rank
+            };
+            if let Some(rank) = rank.filter(|r| r.0 < ctx.row_count) {
+                return self.move_focus(
+                    Destination::Cell(rank.0, col),
+                    (row, col),
+                    Modifiers::NONE,
+                    step,
+                );
+            }
+        }
+        if key == KeyCode::Tab {
+            let advance = if shift {
+                Advance::PrevCell
+            } else {
+                Advance::NextCell
+            };
+            let Some(target) = advance.destination((row, col), ctx, self.tab_navigation_policy)
+            else {
+                return Ok(DirtyFlags::NONE);
+            };
+            return self.move_focus(target, (row, col), Modifiers::NONE, step);
+        }
         let (row, col) = match key {
             KeyCode::PageUp => (
                 ctx.page_target
@@ -340,11 +470,40 @@ impl InteractionState {
             KeyCode::ArrowLeft => (row, col.saturating_sub(1)),
             KeyCode::Home => (if modifiers.primary() { 0 } else { row }, 0),
             KeyCode::End => (if modifiers.primary() { last_row } else { row }, last_col),
-            KeyCode::Tab if backwards_tab && col == 0 && row > 0 => (row - 1, last_col),
-            KeyCode::Tab if backwards_tab => (row, col.saturating_sub(1)),
-            KeyCode::Tab if col == last_col && row < last_row => (row + 1, 0),
-            KeyCode::ArrowRight | KeyCode::Tab => (row, (col + 1).min(last_col)),
+            KeyCode::ArrowRight => (row, (col + 1).min(last_col)),
             _ => return Ok(DirtyFlags::NONE),
+        };
+        self.move_focus(
+            Destination::Cell(row, col),
+            (start_row, start_col),
+            modifiers,
+            step,
+        )
+    }
+
+    fn move_focus(
+        &mut self,
+        target: Destination,
+        start: (u64, u32),
+        modifiers: Modifiers,
+        step: &mut ReduceStep<'_>,
+    ) -> Result<DirtyFlags, CapacityError> {
+        let mut staged = StagedEffects::from([]);
+        let flags = target.stage(step.ctx, &mut staged);
+        let dirty = step.commit(&mut self.selection, flags, staged)?;
+        self.apply_destination(target, start, modifiers, step.ctx);
+        Ok(dirty)
+    }
+
+    pub(super) fn apply_destination(
+        &mut self,
+        target: Destination,
+        (start_row, start_col): (u64, u32),
+        modifiers: Modifiers,
+        ctx: &ReduceContext,
+    ) {
+        let Destination::Cell(row, col) = target else {
+            return;
         };
         let focus = match ctx.hit {
             HitHint::Cell { key, col_id, .. } if ctx.cell_position() == Some((row, col)) => {
@@ -352,25 +511,13 @@ impl InteractionState {
             }
             _ => FocusTarget::None,
         };
-        let dirty = step.commit(
-            &mut self.selection,
-            DirtyFlags::SELECTION | DirtyFlags::FOCUS,
-            [Effect::EnsureCellVisible {
-                source: ctx.token.source,
-                view_epoch: ctx.token.view_epoch,
-                col_order_epoch: ctx.col_order_epoch,
-                rank: crate::ViewRank(row),
-                visual_col: col,
-            }]
-            .into(),
-        )?;
         self.selection.focus = focus;
         self.pending_nav_focus = (focus == FocusTarget::None).then_some(PendingFocus {
             order: ctx.visual_order(),
             row,
             col,
         });
-        if key != KeyCode::Tab && modifiers.contains(Modifiers::SHIFT) {
+        if modifiers.contains(Modifiers::SHIFT) {
             let order = ctx.visual_order();
             let ranges = &mut self.selection.ranges;
             if !ranges.extend(order, row, col) {
@@ -378,17 +525,7 @@ impl InteractionState {
                 ranges.extend(order, row, col);
             }
         } else {
-            self.select_cell(
-                row,
-                col,
-                if key == KeyCode::Tab {
-                    Modifiers::NONE
-                } else {
-                    modifiers
-                },
-                ctx,
-            );
+            self.select_cell(row, col, modifiers, ctx);
         }
-        Ok(dirty)
     }
 }

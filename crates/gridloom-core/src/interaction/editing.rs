@@ -174,6 +174,7 @@ impl InteractionState {
     pub(super) fn open_edit(
         &mut self,
         seed_char: Option<char>,
+        replacing: Option<EditSessionId>,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let ctx = step.ctx;
@@ -195,7 +196,7 @@ impl InteractionState {
             return Ok(DirtyFlags::NONE);
         };
         if !self.allows_source(ctx.token.source)
-            || self.edit.is_some()
+            || self.edit.as_ref().map(|edit| edit.session_id) != replacing
             || self.gesture != GestureFsm::Idle
         {
             return Ok(DirtyFlags::NONE);
@@ -205,16 +206,26 @@ impl InteractionState {
             occurrence,
             col: col_id,
         };
+        let mut staged = StagedEffects::from([]);
+        if let Some(session_id) = replacing {
+            staged.push(Effect::CloseEditOverlay { session_id });
+        }
+        if self.last_cursor != crate::CursorHint::Default {
+            staged.push(Effect::CursorChanged(crate::CursorHint::Default));
+        }
+        staged.push(Effect::BeginEditOverlay {
+            session_id,
+            origin,
+            seed_char,
+        });
         let dirty = step.commit(
             &mut self.selection,
             DirtyFlags::EDIT | DirtyFlags::FOCUS | DirtyFlags::SELECTION,
-            [Effect::BeginEditOverlay {
-                session_id,
-                origin,
-                seed_char,
-            }]
-            .into(),
+            staged,
         )?;
+        self.last_cursor = crate::CursorHint::Default;
+        self.edit_position = Some((rank, col));
+        self.post_commit_move = None;
         self.next_session_id = next_id;
         self.selection.focus = FocusTarget::Cell {
             key: DisplayKey::Data(occurrence),
@@ -265,11 +276,13 @@ impl InteractionState {
             edit.update_draft(value);
         }
         edit.set_composing(composing);
+        self.post_commit_move = None;
         Ok(dirty)
     }
 
     pub(super) fn request_validation(
         &mut self,
+        advance: Option<super::navigation::Advance>,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let allows_source = self.allows_source(step.ctx.token.source);
@@ -298,6 +311,7 @@ impl InteractionState {
             .into(),
         )?;
         self.next_req_id = next_id;
+        self.post_commit_move = advance;
         let transitioned = edit.begin_validation(req_id);
         debug_assert!(transitioned);
         Ok(dirty)
@@ -352,6 +366,7 @@ impl InteractionState {
         } else {
             let dirty = step.commit(&mut self.selection, DirtyFlags::EDIT, [].into())?;
             edit.phase = EditPhase::Draft { composing: false };
+            self.post_commit_move = None;
             Ok(dirty)
         }
     }
@@ -527,6 +542,22 @@ impl InteractionState {
                 staged.push(Effect::CloseEditOverlay { session_id });
             }
         }
+        // Only the still-open editor can move focus. Late writes after Escape
+        // still settle normally but must not move a newer session.
+        let advance = self
+            .edit_position
+            .zip(self.post_commit_move)
+            .filter(|_| {
+                session.is_some() && committed && write.origin_kind == WriteOriginKind::Edit
+            })
+            .and_then(|(start, movement)| {
+                movement
+                    .destination(start, step.ctx, self.tab_navigation_policy)
+                    .map(|target| (start, target))
+            });
+        if let Some((_, target)) = advance {
+            dirty |= target.stage(step.ctx, &mut staged);
+        }
         if committed || partially_committed {
             dirty |= DirtyFlags::VIEW;
             staged.push(Effect::InvalidateSourceCache);
@@ -594,8 +625,9 @@ impl InteractionState {
         if session.is_some()
             && let Some(edit) = &mut self.edit
         {
+            self.post_commit_move = None;
             match verified {
-                SettlementOutcome::Committed => self.edit = None,
+                SettlementOutcome::Committed => self.close_edit(),
                 SettlementOutcome::PartialCommit { actual_version, .. }
                 | SettlementOutcome::Conflict { actual_version, .. } => {
                     edit.phase = EditPhase::Conflict { actual_version }
@@ -604,6 +636,9 @@ impl InteractionState {
                     edit.phase = EditPhase::Draft { composing: false }
                 }
             }
+        }
+        if let Some((start, target)) = advance {
+            self.apply_destination(target, start, Modifiers::NONE, step.ctx);
         }
         self.settlements.push(WriteSettlement {
             tx_id,

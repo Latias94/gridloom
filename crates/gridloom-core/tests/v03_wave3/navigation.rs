@@ -196,10 +196,12 @@ fn drag_rechecks_both_axes_sticky_zone_and_rtl_on_ticks() {
         };
         let tick = Input::AnimationTick { dt_ms: 100 };
         assert!(dispatch(&mut g, moved(159, 30)).contains(&Effect::RequestTick(true)));
+        // At 1 px from the trailing edge, penetration is 193 of 256 subpixels.
+        // The ramp yields 5061 subpixels/s, or 506 whole subpixels in 100 ms.
         let dx = if direction == LayoutDirection::Ltr {
-            640
+            506
         } else {
-            -640
+            -506
         };
         assert!(dispatch(&mut g, tick.clone()).contains(&Effect::ScrollBy {
             dx_subpx: dx,
@@ -208,7 +210,7 @@ fn drag_rechecks_both_axes_sticky_zone_and_rtl_on_ticks() {
         assert_eq!(dispatch(&mut g, moved(80, 99)), []);
         assert!(dispatch(&mut g, tick.clone()).contains(&Effect::ScrollBy {
             dx_subpx: 0,
-            dy_subpx: 640
+            dy_subpx: 506
         }));
         g.set_drag_scroll_config(DragScrollConfig {
             edge_zone_subpx: 0,

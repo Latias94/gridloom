@@ -172,7 +172,10 @@ pub use plan::{
     PageKey, PageRequestTracker, ParentMatchPolicy, ProjectionMode, QuerySpec, SortKeySpec,
     SortSpec, StageExecutor, TextCollation, TriMatch, cmp_numeric, compare_read_cells, eval_filter,
 };
-pub use protocol::{DragScrollConfig, EffectOwner};
+pub use protocol::{
+    ClickOutsideEditPolicy, DragScrollConfig, EditCommitAdvance, EffectOwner, TabNavigationPolicy,
+    TreeNavContext,
+};
 pub use selection::{
     AllMatchingSelection, CellRange, CompactSelection, FocusTarget, MatchMembership,
     SelectionModel, SubtreeSelectionScope, TreeSelectionScope, VisualRangeSelection,

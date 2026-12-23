@@ -329,3 +329,22 @@ Enable `gridloom = { version = "0.3", features = ["serde"] }`:
 | Forgetting `effects.drain()` / `flush_layout_effects()` | Replays stale effects or leaks pointer captures across schema changes | Call `flush_layout_effects` before `reduce`, and drain with `for effect in effects.drain()` + `effect.owner()` |
 | Ignoring `Effect::WriteSettled` under `HistoryOwner::Host` | After 256 replies, older settlements evict FIFO | Drain via `take_write_settlement(tx_id)` and monitor `take_dropped_write_settlements()` |
 | Assuming `nth_data_rank()` on a `Windowed` source is always loaded | Returns a valid logical rank that may still be an unloaded `Gap` | Check `row_info(rank, Some(source))` for `DisplayKey::Data` vs `DisplayKey::Gap` |
+
+---
+
+## 12. Desktop Tactile Feel & Rendering Craft
+
+Configure interaction policies on `GridEngine` with the corresponding `with_*` builders or `set_*` methods.
+
+| Input | Engine behavior and host responsibility |
+| --- | --- |
+| Click outside an editor | `ClickOutsideEditPolicy::Commit` (default) validates a changed draft and keeps focus until settlement. Finish IME composition first. Clean or uninitialized drafts close on the same click. `Cancel` discards the draft and processes the click. Both policies wait for pending validation or writes. |
+| Enter and Tab | `EditCommitAdvance::None` keeps the edited cell. With `Spreadsheet`, a verified commit moves down on Enter or to the next visual cell on Tab, wrapping across rows. Shift reverses each move. Route `EnsureCellVisible` to the engine and resolve pending focus under a fresh lease. `TabNavigationPolicy::Clamp` stays at the ends. With `ExitAtBoundary`, transfer focus to the next or previous host control on `FocusBoundaryExited { forward }`. |
+| Escape | Unwind one layer per press, starting with capture, then the editor, then multi-selection. Preserve focus. Let an unhandled Escape reach the host after IME handling. |
+| Hover and resize | Apply `CursorChanged` even when dirty flags are empty. Hovering a handle shows `ColResize`. Drag beyond 2 px for a preview. Double-click requests `AutoFitColumn` without capture. Measure in the host and apply the width using the policy in §5. |
+| Selection drag | Capture on press. Crossing a cell or moving more than 4 px starts dragging. Feed `AnimationTick` while requested. Each axis ramps independently near its edge and continues at full speed outside the center pane or unobscured body. |
+| Right-click | Open `RequestContextMenu` at the supplied local subpixel coordinates. Read the resulting selection, which retains selected targets and replaces the selection for a new cell. |
+| TreeGrid arrows | On `TREE_PRIMARY` (first display column by default), Right expands or descends and Left collapses or ascends. RTL reverses the keys. Route `SetExpanded` to the engine and prepare again. |
+| Wheel | Forward unscaled deltas and units. Lines use default row height and pages use body height. Shift routes a purely vertical wheel to horizontal scroll. Apply `ScrollBy` once. |
+
+Keep frequent focus, selection and scroll updates at **0ms**. Use tabular figures (`tnum`) for changing numbers and concentric radii for nested surfaces (`outer = inner + padding + border`). For fractional-DPI parity, paint and hit-test the same snapped physical edges, deriving widths from adjacent edges. Keep the frame pump idle at rest. Stop drag ticks on `RequestTick(false)` and honor `reduced_motion` by removing decorative travel.

@@ -805,6 +805,29 @@ impl PreparedView {
         self.row_info(rank, None)?.row
     }
 
+    /// Resolve by occurrence, since pins, group headers and remote gaps can all
+    /// separate visual ranks from indices into the dense node slice.
+    pub(crate) fn tree_parent(&self, occurrence: OccurrenceId) -> Option<OccurrenceId> {
+        let rank = self.locate_raw_key(DisplayKey::Data(occurrence), None)?;
+        match &self.rows {
+            PreparedRows::Tree { nodes, .. } => nodes.get(rank.0 as usize)?.parent,
+            PreparedRows::RemoteTree(rows) => match rows.segment_at(rank)?.0 {
+                RemoteTreeSegment::Node(node) => node.parent,
+                _ => None,
+            },
+            PreparedRows::Grouped(groups) => {
+                let idx = groups
+                    .tree_nodes
+                    .binary_search_by_key(&rank, |node| {
+                        groups.ranks[&DisplayKey::Data(node.occurrence)]
+                    })
+                    .ok()?;
+                groups.tree_nodes[idx].parent
+            }
+            _ => None,
+        }
+    }
+
     pub fn tree_nodes(&self) -> &[VisibleTreeNode] {
         match &self.rows {
             PreparedRows::Tree { nodes, .. } => nodes,

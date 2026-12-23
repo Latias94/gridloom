@@ -20,6 +20,7 @@ use crate::id::{
 use crate::selection::{FocusTarget, SelectionModel};
 use crate::source::OwnedValue;
 use crate::units::{LayoutDirection, SUBPX_PER_PX};
+use crate::{ClickOutsideEditPolicy, EditCommitAdvance, TabNavigationPolicy};
 
 pub use crate::gesture::GestureFsm;
 pub use crate::protocol::{
@@ -53,6 +54,12 @@ pub struct InteractionState {
     source_binding: SourceBinding,
     explicit_version_scope: Option<VersionScope>,
     pending_nav_focus: Option<PendingFocus>,
+    last_cursor: CursorHint,
+    click_outside_edit_policy: ClickOutsideEditPolicy,
+    tab_navigation_policy: TabNavigationPolicy,
+    edit_commit_advance: EditCommitAdvance,
+    edit_position: Option<(u64, u32)>,
+    post_commit_move: Option<navigation::Advance>,
     settlements: WriteSettlementLog,
     undo: Option<UndoStack>,
     last_history_conflict: Option<HistoryConflict>,
@@ -100,6 +107,12 @@ impl InteractionState {
             source_binding,
             explicit_version_scope: None,
             pending_nav_focus: None,
+            last_cursor: CursorHint::Default,
+            click_outside_edit_policy: ClickOutsideEditPolicy::default(),
+            tab_navigation_policy: TabNavigationPolicy::default(),
+            edit_commit_advance: EditCommitAdvance::default(),
+            edit_position: None,
+            post_commit_move: None,
             settlements: WriteSettlementLog::default(),
             undo: match history_owner {
                 HistoryOwner::Grid(budget) => Some(UndoStack::new(budget)),
@@ -112,6 +125,51 @@ impl InteractionState {
             next_resize_id: 1,
             clipboard_max_bytes,
         }
+    }
+
+    pub fn click_outside_edit_policy(&self) -> ClickOutsideEditPolicy {
+        self.click_outside_edit_policy
+    }
+    pub fn set_click_outside_edit_policy(&mut self, policy: ClickOutsideEditPolicy) {
+        self.click_outside_edit_policy = policy;
+    }
+    #[must_use]
+    pub fn with_click_outside_edit_policy(mut self, policy: ClickOutsideEditPolicy) -> Self {
+        self.set_click_outside_edit_policy(policy);
+        self
+    }
+    pub fn tab_navigation_policy(&self) -> TabNavigationPolicy {
+        self.tab_navigation_policy
+    }
+    pub fn set_tab_navigation_policy(&mut self, policy: TabNavigationPolicy) {
+        self.tab_navigation_policy = policy;
+    }
+    #[must_use]
+    pub fn with_tab_navigation_policy(mut self, policy: TabNavigationPolicy) -> Self {
+        self.set_tab_navigation_policy(policy);
+        self
+    }
+    pub fn edit_commit_advance(&self) -> EditCommitAdvance {
+        self.edit_commit_advance
+    }
+    pub fn set_edit_commit_advance(&mut self, policy: EditCommitAdvance) {
+        self.edit_commit_advance = policy;
+    }
+    #[must_use]
+    pub fn with_edit_commit_advance(mut self, policy: EditCommitAdvance) -> Self {
+        self.set_edit_commit_advance(policy);
+        self
+    }
+
+    pub(crate) fn take_gesture(&mut self) -> GestureFsm {
+        self.last_cursor = CursorHint::Default;
+        core::mem::take(&mut self.gesture)
+    }
+
+    fn close_edit(&mut self) {
+        self.edit = None;
+        self.edit_position = None;
+        self.post_commit_move = None;
     }
 
     pub const fn history_owner(&self) -> HistoryOwner {
@@ -216,21 +274,14 @@ impl InteractionState {
 
     /// Preflights effect queue capacity required by [`Self::on_source_changed`] without mutating state.
     pub fn required_source_change_effects(&self) -> usize {
-        let mut staged = StagedEffects::from([]);
-        let _ = self.gesture.stage_cancel(&mut staged);
-        if self.edit.is_some() {
-            staged.push(Effect::NeedsRedraw);
-        }
-        staged.push(Effect::NeedsRedraw);
-        staged.as_slice().len()
+        self.source_change_batch().1.as_slice().len()
     }
 
-    /// Reset dataset-scoped state before switching sources, without reusing asynchronous IDs.
-    pub fn on_source_changed(
-        &mut self,
-        effects: &mut EffectQueue,
-    ) -> Result<DirtyFlags, CapacityError> {
+    fn source_change_batch(&self) -> (DirtyFlags, StagedEffects) {
         let mut staged = StagedEffects::from([]);
+        if self.gesture == GestureFsm::Idle && self.last_cursor != CursorHint::Default {
+            staged.push(Effect::CursorChanged(CursorHint::Default));
+        }
         let dirty = self.gesture.stage_cancel(&mut staged)
             | DirtyFlags::SELECTION
             | DirtyFlags::FOCUS
@@ -243,10 +294,19 @@ impl InteractionState {
             });
         }
         staged.push(Effect::NeedsRedraw);
+        (dirty, staged)
+    }
+
+    /// Reset dataset-scoped state before switching sources, without reusing asynchronous IDs.
+    pub fn on_source_changed(
+        &mut self,
+        effects: &mut EffectQueue,
+    ) -> Result<DirtyFlags, CapacityError> {
+        let (dirty, staged) = self.source_change_batch();
         effects.try_push_slice(staged.as_slice())?;
         self.selection.on_source_changed();
-        self.gesture = GestureFsm::Idle;
-        self.edit = None;
+        self.take_gesture();
+        self.close_edit();
         self.in_flight = InFlightWriteTable::default();
         self.settlements.clear();
         self.last_history_conflict = None;
@@ -303,7 +363,7 @@ impl InteractionState {
             ctx: &sanitized_ctx,
             effects,
         };
-        match input {
+        let result = match input {
             Input::PointerDown {
                 pointer,
                 x_subpx,
@@ -320,6 +380,25 @@ impl InteractionState {
                 preview_order_diverged,
                 &mut step,
             ),
+            Input::PointerDown {
+                button: PointerButton::Secondary,
+                x_subpx,
+                y_subpx,
+                ..
+            } if captured.is_none() => {
+                self.context_menu(x_subpx, y_subpx, preview_order_diverged, &mut step)
+            }
+            Input::PointerMove { .. } if captured.is_none() => {
+                let desired = match step.ctx.hit {
+                    HitHint::ResizeHandle { .. } => CursorHint::ColResize,
+                    _ => CursorHint::Default,
+                };
+                if desired != self.last_cursor {
+                    step.commit_hint(Effect::CursorChanged(desired))?;
+                    self.last_cursor = desired;
+                }
+                Ok(DirtyFlags::NONE)
+            }
             Input::PointerMove {
                 x_subpx, y_subpx, ..
             } => {
@@ -353,18 +432,22 @@ impl InteractionState {
                 dx_subpx,
                 dy_subpx,
                 unit,
-                ..
+                modifiers,
             } => {
                 let scale = match unit {
                     WheelUnit::SubPx => 1,
-                    WheelUnit::Lines => LINE_SUBPX,
-                    WheelUnit::Pages => PAGE_SUBPX,
+                    WheelUnit::Lines => i64::from(ctx.wheel_line_subpx.max(1)),
+                    WheelUnit::Pages => match ctx.vertical_layout.body_height() {
+                        0 => PAGE_SUBPX,
+                        height => height as i64,
+                    },
                 };
-                self.scroll_by(
-                    dx_subpx.saturating_mul(scale),
-                    dy_subpx.saturating_mul(scale),
-                    &mut step,
-                )
+                let dy = dy_subpx.saturating_mul(scale);
+                if modifiers.contains(Modifiers::SHIFT) && dx_subpx == 0 && dy_subpx != 0 {
+                    self.scroll_by(dy, 0, &mut step)
+                } else {
+                    self.scroll_by(dx_subpx.saturating_mul(scale), dy, &mut step)
+                }
             }
             Input::KeyDown {
                 key,
@@ -410,7 +493,66 @@ impl InteractionState {
             } => self.validation_reply(session_id, draft_rev, req_id, valid, &mut step),
             Input::WriteReply { tx_id, outcome } => self.settle_write(tx_id, outcome, &mut step),
             Input::PointerDown { .. } | Input::PointerUp { .. } => Ok(DirtyFlags::NONE),
+        }?;
+        if captured.is_some() && self.gesture == GestureFsm::Idle {
+            self.last_cursor = CursorHint::Default;
         }
+        Ok(result)
+    }
+
+    fn context_menu(
+        &mut self,
+        x_subpx: i64,
+        y_subpx: i64,
+        diverged: bool,
+        step: &mut ReduceStep<'_>,
+    ) -> Result<DirtyFlags, CapacityError> {
+        let ctx = step.ctx;
+        if ctx.hit != HitHint::Empty && !self.allows_source(ctx.token.source) {
+            return Ok(DirtyFlags::NONE);
+        }
+        let menu = Effect::RequestContextMenu { x_subpx, y_subpx };
+        let HitHint::Cell {
+            key, row, col_id, ..
+        } = ctx.hit
+        else {
+            return step.commit_hint(menu);
+        };
+        let Some((rank, col)) = ctx.cell_position().filter(|_| !diverged) else {
+            return Ok(DirtyFlags::NONE);
+        };
+        let selection = &self.selection;
+        let ranges = &selection.ranges;
+        let in_range = (ranges.view_epoch, ranges.col_order_epoch, ranges.direction)
+            == ctx.visual_order()
+            && ranges
+                .current
+                .iter()
+                .chain(&ranges.stack)
+                .any(|r| r.contains(rank, col));
+        if in_range
+            || row.is_some_and(|id| {
+                selection.is_row_selected(
+                    id,
+                    ctx.token.source,
+                    ctx.token.query_epoch,
+                    ctx.hit_direct_match,
+                )
+            })
+            || matches!(key, DisplayKey::Data(occ) if selection.selected_occurrences.contains(&occ))
+        {
+            return step.commit_hint(menu);
+        }
+        let dirty = step.commit(
+            &mut self.selection,
+            DirtyFlags::SELECTION | DirtyFlags::FOCUS,
+            [menu].into(),
+        )?;
+        self.selection.clear_preserving_focus();
+        self.selection.focus = FocusTarget::Cell { key, col: col_id };
+        self.pending_nav_focus = None;
+        self.select_cell(rank, col, Modifiers::NONE, ctx);
+        Ok(dirty)
     }
 
     fn pointer_down(
@@ -423,39 +565,87 @@ impl InteractionState {
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let ctx = step.ctx;
-        match ctx.hit {
+        if matches!(ctx.hit, HitHint::Cell { .. })
+            && (preview_order_diverged || ctx.cell_position().is_none())
+        {
+            return Ok(DirtyFlags::NONE);
+        }
+        let closing = if let Some(edit) = &self.edit
+            && !matches!(ctx.hit, HitHint::Cell { key: DisplayKey::Data(occ), col_id, .. } if occ == edit.origin.occurrence && col_id == edit.origin.col)
+        {
+            if edit.target.source != ctx.token.source
+                || matches!(
+                    edit.phase,
+                    EditPhase::Validating { .. } | EditPhase::Committing { .. }
+                )
+            {
+                return Ok(DirtyFlags::NONE);
+            }
+            if self.click_outside_edit_policy == ClickOutsideEditPolicy::Commit {
+                if edit.is_composing() {
+                    return Ok(DirtyFlags::NONE);
+                }
+                if edit.is_initialized() && edit.original.as_ref() != Some(&edit.draft) {
+                    return self.request_validation(None, step);
+                }
+            }
+            Some(edit.session_id)
+        } else {
+            None
+        };
+        if click_count >= 2
+            && let HitHint::Cell {
+                key: DisplayKey::Data(_),
+                row: Some(_),
+                version: Some(_),
+                editable: true,
+                ..
+            } = ctx.hit
+            && (self.edit.is_none() || closing.is_some())
+        {
+            return self.open_edit(None, closing, step);
+        }
+        let mut staged = StagedEffects::from([]);
+        let mut dirty = DirtyFlags::NONE;
+        if let Some(session_id) = closing {
+            staged.push(Effect::CloseEditOverlay { session_id });
+            dirty |= DirtyFlags::EDIT;
+        }
+        let reset_cursor = self.last_cursor != CursorHint::Default
+            && matches!(ctx.hit, HitHint::Cell { .. } | HitHint::Header { .. });
+        let result = match ctx.hit {
             HitHint::ResizeHandle {
                 col_id,
                 edge,
                 current_width_subpx,
                 ..
             } => {
-                let Some(next_resize_id) = self.next_resize_id.checked_add(1) else {
-                    return Ok(DirtyFlags::NONE);
-                };
-                let gesture_id = self.next_resize_id;
-                let dirty = step.commit(
-                    &mut self.selection,
-                    DirtyFlags::NONE,
-                    [
-                        Effect::CapturePointer(pointer),
-                        Effect::CursorChanged(CursorHint::ColResize),
-                    ]
-                    .into(),
-                )?;
-                self.next_resize_id = next_resize_id;
-                self.gesture = GestureFsm::ResizingCol {
-                    gesture_id,
-                    pointer,
-                    col: col_id,
-                    edge,
-                    layout_epoch: ctx.token.layout_epoch,
-                    start_x_subpx: x_subpx,
-                    initial_width_subpx: current_width_subpx,
-                    current_width_subpx,
-                    previewed: false,
-                };
-                Ok(dirty)
+                if click_count >= 2 {
+                    staged.push(Effect::AutoFitColumn { col: col_id });
+                    step.commit(&mut self.selection, dirty, staged)
+                } else {
+                    let Some(next_resize_id) = self.next_resize_id.checked_add(1) else {
+                        return Ok(DirtyFlags::NONE);
+                    };
+                    let gesture_id = self.next_resize_id;
+                    staged.push(Effect::CapturePointer(pointer));
+                    staged.push(Effect::CursorChanged(CursorHint::ColResize));
+                    let dirty = step.commit(&mut self.selection, dirty, staged)?;
+                    self.last_cursor = CursorHint::ColResize;
+                    self.next_resize_id = next_resize_id;
+                    self.gesture = GestureFsm::ResizingCol {
+                        gesture_id,
+                        pointer,
+                        col: col_id,
+                        edge,
+                        layout_epoch: ctx.token.layout_epoch,
+                        start_x_subpx: x_subpx,
+                        initial_width_subpx: current_width_subpx,
+                        current_width_subpx,
+                        previewed: false,
+                    };
+                    Ok(dirty)
+                }
             }
             HitHint::Header {
                 col_id,
@@ -465,15 +655,11 @@ impl InteractionState {
                 if !self.allows_source(ctx.token.source) {
                     return Ok(DirtyFlags::NONE);
                 }
-                let dirty = step.commit(
-                    &mut self.selection,
-                    DirtyFlags::FOCUS,
-                    [
-                        Effect::CapturePointer(pointer),
-                        Effect::CursorChanged(CursorHint::Grab),
-                    ]
-                    .into(),
-                )?;
+                staged.push(Effect::CapturePointer(pointer));
+                if reset_cursor {
+                    staged.push(Effect::CursorChanged(CursorHint::Default));
+                }
+                let dirty = step.commit(&mut self.selection, dirty | DirtyFlags::FOCUS, staged)?;
                 self.selection.focus = FocusTarget::Header(col_id);
                 self.pending_nav_focus = None;
                 self.gesture = GestureFsm::PressingHeader {
@@ -490,15 +676,15 @@ impl InteractionState {
                 if !self.allows_source(ctx.token.source) {
                     return Ok(DirtyFlags::NONE);
                 }
+                staged.push(Effect::ToggleExpand {
+                    source: ctx.token.source,
+                    view_epoch: ctx.token.view_epoch,
+                    occurrence,
+                });
                 let dirty = step.commit(
                     &mut self.selection,
-                    DirtyFlags::VIEW | DirtyFlags::FOCUS,
-                    [Effect::ToggleExpand {
-                        source: ctx.token.source,
-                        view_epoch: ctx.token.view_epoch,
-                        occurrence,
-                    }]
-                    .into(),
+                    dirty | DirtyFlags::VIEW | DirtyFlags::FOCUS,
+                    staged,
                 )?;
                 self.selection.focus = FocusTarget::TreeChevron(occurrence);
                 self.pending_nav_focus = None;
@@ -508,43 +694,35 @@ impl InteractionState {
                 if !self.allows_source(ctx.token.source) {
                     return Ok(DirtyFlags::NONE);
                 }
+                staged.push(Effect::SetGroupExpanded {
+                    source: ctx.token.source,
+                    group_id,
+                    expanded: !ctx.group_expanded,
+                });
                 let dirty = step.commit(
                     &mut self.selection,
-                    DirtyFlags::VIEW | DirtyFlags::FOCUS,
-                    [Effect::SetGroupExpanded {
-                        source: ctx.token.source,
-                        group_id,
-                        expanded: !ctx.group_expanded,
-                    }]
-                    .into(),
+                    dirty | DirtyFlags::VIEW | DirtyFlags::FOCUS,
+                    staged,
                 )?;
                 self.selection.focus = FocusTarget::Row(DisplayKey::Group(group_id));
                 self.pending_nav_focus = None;
                 Ok(dirty)
             }
-            HitHint::Cell {
-                key,
-                col_id,
-                editable,
-                ..
-            } => {
-                if preview_order_diverged || !self.allows_source(ctx.token.source) {
+            HitHint::Cell { key, col_id, .. } => {
+                if !self.allows_source(ctx.token.source) {
                     return Ok(DirtyFlags::NONE);
                 }
                 let Some((row, col)) = ctx.cell_position() else {
                     return Ok(DirtyFlags::NONE);
                 };
-                if click_count >= 2 && editable && key.is_writable() && self.edit.is_none() {
-                    return self.open_edit(None, step);
+                staged.push(Effect::CapturePointer(pointer));
+                if reset_cursor {
+                    staged.push(Effect::CursorChanged(CursorHint::Default));
                 }
                 let dirty = step.commit(
                     &mut self.selection,
-                    DirtyFlags::FOCUS | DirtyFlags::SELECTION,
-                    [
-                        Effect::CapturePointer(pointer),
-                        Effect::CursorChanged(CursorHint::Grabbing),
-                    ]
-                    .into(),
+                    dirty | DirtyFlags::FOCUS | DirtyFlags::SELECTION,
+                    staged,
                 )?;
                 self.selection.focus = FocusTarget::Cell { key, col: col_id };
                 self.pending_nav_focus = None;
@@ -555,6 +733,9 @@ impl InteractionState {
                     view_epoch: ctx.token.view_epoch,
                     col_order_epoch: ctx.col_order_epoch,
                     direction: ctx.direction,
+                    start_x_subpx: x_subpx,
+                    start_y_subpx: y_subpx,
+                    dragging: false,
                     last_x_subpx: x_subpx,
                     last_y_subpx: y_subpx,
                     auto_scroll_y_per_sec: 0,
@@ -565,12 +746,19 @@ impl InteractionState {
                 Ok(dirty)
             }
             HitHint::Empty => {
-                let dirty = step.commit(&mut self.selection, DirtyFlags::FOCUS, [].into())?;
+                let dirty = step.commit(&mut self.selection, dirty | DirtyFlags::FOCUS, staged)?;
                 self.selection.focus = FocusTarget::None;
                 self.pending_nav_focus = None;
                 Ok(dirty)
             }
+        }?;
+        if closing.is_some() {
+            self.close_edit();
         }
+        if reset_cursor {
+            self.last_cursor = CursorHint::Default;
+        }
+        Ok(result)
     }
 
     fn cancel(
@@ -599,7 +787,7 @@ impl InteractionState {
         }
         self.gesture = GestureFsm::Idle;
         if close_edit {
-            self.edit = None;
+            self.close_edit();
             self.pending_nav_focus = None;
         }
         Ok(dirty)

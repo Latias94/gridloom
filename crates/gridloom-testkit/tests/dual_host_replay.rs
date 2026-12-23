@@ -33,8 +33,8 @@ fn dual_host_replay_flat_grid_edit_sort_undo_redo_targets_exact_row_and_version(
     };
 
     // Viewport at 1.5x DPI: header = 28px (42 phys px), row_h = 24px.
-    // Wheel(4 Lines) scrolls 4 * 16px = 64px.
-    // Double-click at phys_y = 90 => body logical y = (90 - 42)/1.5 = 32px => global y = 96px => rank 4 => RowId(5) ("item-04").
+    // Four lines scroll 96 logical px. At physical y=60 the click is 12 logical px
+    // into the body, so global y=108 lands on rank 4, RowId(5) ("item-04").
     let trace_edit = vec![
         TraceStep::SetViewport(Viewport {
             width_subpx: 640 * SUBPX_PER_PX,
@@ -67,7 +67,7 @@ fn dual_host_replay_flat_grid_edit_sort_undo_redo_targets_exact_row_and_version(
             button: PointerButton::Primary,
             modifiers: Modifiers::NONE,
         },
-        // Wheel scroll 4 lines (64 logical px)
+        // Wheel scroll 4 lines (96 logical px)
         TraceStep::Wheel {
             dx_subpx: 0,
             dy_subpx: 4,
@@ -78,7 +78,7 @@ fn dual_host_replay_flat_grid_edit_sort_undo_redo_targets_exact_row_and_version(
         TraceStep::PointerDown {
             pointer: PointerId(1),
             phys_x: 220,
-            phys_y: 90,
+            phys_y: 60,
             button: PointerButton::Primary,
             click_count: 2,
             modifiers: Modifiers::NONE,
@@ -110,8 +110,8 @@ fn dual_host_replay_flat_grid_edit_sort_undo_redo_targets_exact_row_and_version(
         &trace_edit,
     );
     assert_eq!(digests.len(), trace_edit.len());
-    // Verify exact scroll (64px = 4096 subpx) and exact target RowId(5) was edited to v2!
-    assert_eq!(host_a.engine.viewport().scroll_y, SubPx::from_px(64));
+    // Verify exact scroll (96px = 6144 subpx) and exact target RowId(5) was edited to v2!
+    assert_eq!(host_a.engine.viewport().scroll_y, SubPx::from_px(4 * 24));
     assert_eq!(
         host_a.backend.cell(RowId(5), FieldId(1)),
         Read::Value(CellValue::Text("edited-value"))
@@ -251,7 +251,7 @@ fn dual_host_replay_handles_40_consecutive_wheel_events_and_real_drag_resize_com
         make_backend,
         &trace,
     );
-    assert_eq!(host_a.engine.viewport().scroll_y, SubPx::from_px(40 * 16));
+    assert_eq!(host_a.engine.viewport().scroll_y, SubPx::from_px(40 * 24));
     assert_eq!(
         host_a.engine.manual_width(ColId(1)),
         Some(136 * SUBPX_PER_PX),

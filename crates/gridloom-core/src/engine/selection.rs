@@ -361,23 +361,7 @@ impl GridEngine {
 
     /// Clears identity and visual selection while preserving keyboard focus.
     pub fn clear_selection_preserving_focus(&mut self) -> bool {
-        let s = &mut self.interaction.selection;
-        let changed = !s.selected_rows.is_empty()
-            || !s.selected_occurrences.is_empty()
-            || s.all_matching.is_some()
-            || !s.visual_rows.is_empty()
-            || !s.visual_cols.is_empty()
-            || s.ranges.current.is_some()
-            || !s.ranges.stack.is_empty();
-        s.selected_rows.clear();
-        s.selected_occurrences.clear();
-        s.all_matching = None;
-        s.visual_rows.clear();
-        s.visual_cols.clear();
-        s.ranges.anchor = None;
-        s.ranges.current = None;
-        s.ranges.stack.clear();
-        changed
+        self.interaction.selection.clear_preserving_focus()
     }
 
     /// Counts retired selection identities, including exclusions. Focus does not count twice.
@@ -708,6 +692,41 @@ impl GridEngine {
 }
 
 impl GridEngine {
+    pub(super) fn tree_nav_context(
+        &self,
+        rank: ViewRank,
+        visual_col: u32,
+    ) -> Option<crate::TreeNavContext> {
+        let view = self.prepared().filter(|v| v.is_tree())?;
+        let info = view.row_info(rank, None)?;
+        let DisplayKey::Data(occurrence) = info.key else {
+            return None;
+        };
+        let cols = self.solved_columns();
+        let display = cols.visual_to_display(visual_col as usize, self.viewport().direction)?;
+        let primary = |index: usize| {
+            self.columns()[cols.cols[index].schema_index]
+                .flags
+                .contains(ColumnFlags::TREE_PRIMARY)
+        };
+        let on_tree_column =
+            primary(display) || (display == 0 && !(0..cols.cols.len()).any(primary));
+        let parent_rank = view
+            .tree_parent(occurrence)
+            .and_then(|id| view.locate_display_key(DisplayKey::Data(id)));
+        let first_child_rank = rank.0.checked_add(1).map(ViewRank).filter(|&next| {
+            info.expanded && matches!(view.display_key_at(next), Some(DisplayKey::Data(child)) if view.tree_parent(child) == Some(occurrence))
+        });
+        Some(crate::TreeNavContext {
+            occurrence,
+            expanded: info.expanded,
+            has_children: info.has_children(),
+            parent_rank,
+            first_child_rank,
+            on_tree_column,
+        })
+    }
+
     /// The keyboard destination in current visual order, including pending rank-only focus.
     pub fn navigation_target(&self) -> Option<(ViewRank, u32)> {
         let view = self.prepared()?;
@@ -732,16 +751,18 @@ impl GridEngine {
             FocusTarget::Cell { col, .. } => {
                 cols.display_to_visual(cols.col_index_by_id(col)?, direction)? as u32
             }
-            FocusTarget::TreeChevron(_) => cols
-                .cols
-                .iter()
-                .position(|c| {
-                    self.columns()[c.schema_index]
-                        .flags
-                        .contains(ColumnFlags::TREE_PRIMARY)
-                })
-                .and_then(|i| cols.display_to_visual(i, direction))
-                .unwrap_or(0) as u32,
+            FocusTarget::TreeChevron(_) => {
+                let display = cols
+                    .cols
+                    .iter()
+                    .position(|c| {
+                        self.columns()[c.schema_index]
+                            .flags
+                            .contains(ColumnFlags::TREE_PRIMARY)
+                    })
+                    .unwrap_or(0);
+                cols.display_to_visual(display, direction)? as u32
+            }
             _ => 0,
         };
         Some((rank, col))
