@@ -9,13 +9,21 @@ use super::{
 use alloc::collections::VecDeque;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct WriteSettlementLog(VecDeque<WriteSettlement>);
+pub(super) struct WriteSettlementLog {
+    entries: VecDeque<WriteSettlement>,
+    dropped: u64,
+}
 impl WriteSettlementLog {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.dropped = 0;
+    }
     fn push(&mut self, settlement: WriteSettlement) {
-        if self.0.len() == 256 {
-            self.0.pop_front();
+        if self.entries.len() == 256 {
+            self.entries.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
         }
-        self.0.push_back(settlement);
+        self.entries.push_back(settlement);
     }
 }
 
@@ -35,15 +43,29 @@ impl InteractionState {
         self.edit.as_ref()
     }
 
+    /// Undrained settlements evicted since the last take or source reset.
+    pub fn dropped_write_settlements(&self) -> u64 {
+        self.settlements.dropped
+    }
+
+    /// Returns the eviction count and resets it without draining retained settlements.
+    pub fn take_dropped_write_settlements(&mut self) -> u64 {
+        core::mem::take(&mut self.settlements.dropped)
+    }
+
     /// Removes a verified write from the last 256 undrained settlements for this source.
     pub fn take_write_settlement(&mut self, tx_id: TxId) -> Option<WriteSettlement> {
-        let index = self.settlements.0.iter().position(|s| s.tx_id == tx_id)?;
-        self.settlements.0.remove(index)
+        let index = self
+            .settlements
+            .entries
+            .iter()
+            .position(|s| s.tx_id == tx_id)?;
+        self.settlements.entries.remove(index)
     }
 
     /// Removes all retained settlements in reply order, oldest first.
     pub fn drain_write_settlements(&mut self) -> Vec<WriteSettlement> {
-        self.settlements.0.drain(..).collect()
+        self.settlements.entries.drain(..).collect()
     }
 
     pub fn undo(&self) -> Option<&UndoStack> {

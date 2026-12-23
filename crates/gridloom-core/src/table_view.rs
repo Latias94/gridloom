@@ -17,8 +17,8 @@ use crate::geometry::{
 use crate::group::{GroupSortPolicy, GroupState, MAX_GROUP_DEPTH};
 use crate::id::{ColId, FieldId, FilterId, FrameToken, SourceId};
 use crate::layout_state::{
-    ColumnLayoutState, LayoutMutation, ViewportLayoutKernel, next_view_instance_id,
-    toggle_sort_in_query, validate_hit_against_prepared,
+    ColumnLayoutState, LayoutMutation, MeasuredWidthEdit, ViewportLayoutKernel,
+    next_view_instance_id, toggle_sort_in_query, validate_hit_against_prepared,
 };
 use crate::pipeline::{
     CandidateExpansion, PreparedView, RemoteTreeBudgets, ViewEpochs, prepare_view_candidate,
@@ -151,12 +151,73 @@ impl TableView {
         Ok(true)
     }
 
+    /// Last host measurement in subpixels, including values hidden by manual widths.
+    pub fn measured_column_width(&self, col_id: ColId) -> Option<u32> {
+        self.view.columns.measured_width(col_id)
+    }
+
+    /// Stores a transient `WidthPolicy::Auto` measurement. Unknown IDs and zero widths are invalid.
+    /// Other policies ignore measurements. Returns true only for a change to the
+    /// displayed layout. Shadowed measurements remain available after the override ends.
+    pub fn set_measured_column_width(
+        &mut self,
+        col_id: ColId,
+        width_subpx: u32,
+    ) -> Result<bool, GridError> {
+        self.edit_measured_widths(MeasuredWidthEdit::Set(col_id, width_subpx))
+    }
+    /// Removes a measurement, returning whether it existed. Unknown IDs are invalid.
+    pub fn clear_measured_column_width(&mut self, col_id: ColId) -> Result<bool, GridError> {
+        let present = self.measured_column_width(col_id).is_some();
+        self.edit_measured_widths(MeasuredWidthEdit::Clear(col_id))?;
+        Ok(present)
+    }
+    /// Clears all transient width measurements in one layout transaction.
+    pub fn clear_measured_column_widths(&mut self) -> Result<usize, GridError> {
+        let count = self.view.columns.measured_count();
+        self.edit_measured_widths(MeasuredWidthEdit::ClearAll)?;
+        Ok(count)
+    }
+    fn edit_measured_widths(&mut self, edit: MeasuredWidthEdit) -> Result<bool, GridError> {
+        let Some((next, mutation)) = self.view.prepare_measurement(edit)? else {
+            return Ok(false);
+        };
+        let changed = next.columns.solved_columns() != self.solved_columns();
+        self.view = next;
+        if mutation.layout_changed {
+            self.finish_layout_mutation(mutation);
+        }
+        Ok(changed)
+    }
+
+    /// Shows a transient drag width without changing manual or measured widths.
+    pub fn preview_column_width(
+        &mut self,
+        col_id: ColId,
+        width_subpx: u32,
+    ) -> Result<(), GridError> {
+        if self.view.preview_width(col_id, width_subpx, None)? {
+            self.finish_layout_mutation(LayoutMutation::default());
+        }
+        Ok(())
+    }
+    /// Restores the committed layout and pre-drag scroll position.
+    pub fn cancel_column_width_preview(&mut self) -> Result<(), GridError> {
+        if let Some(x) = self.view.columns.cancel_preview() {
+            self.finish_layout_mutation(LayoutMutation {
+                restored_scroll_x: Some(x),
+                ..LayoutMutation::default()
+            });
+        }
+        Ok(())
+    }
+
     /// Commits a manual width override for a column and re-solves column layout.
     pub fn set_column_width(&mut self, col_id: ColId, width_subpx: u32) -> Result<(), GridError> {
         self.mutate_columns(|layout, width| layout.commit_width(col_id, width_subpx, width))
     }
 
-    /// Clears any manual width override for a column and restores its `WidthPolicy`.
+    /// Clears any manual width override for a column and restores its measured or intrinsic width.
     pub fn clear_column_width(&mut self, col_id: ColId) -> Result<(), GridError> {
         self.mutate_columns(|layout, width| layout.clear_width(col_id, width))
     }
@@ -387,6 +448,8 @@ impl TableView {
     pub fn toggle_group_expanded(&mut self, id: GroupId) -> bool {
         self.set_group_expanded(id, !self.groups.expansion.is_expanded(id))
     }
+    /// Replaces pending paths, reading at most the group budget (at least one entry).
+    /// Unresolved paths remain until matched, replaced, cleared or a source switch.
     pub fn set_group_expansion_paths(
         &mut self,
         entries: impl IntoIterator<Item = (Vec<(FieldId, GroupValue)>, bool)>,
@@ -471,7 +534,7 @@ impl TableView {
             .prepared
             .as_ref()
             .is_some_and(|view| view.token().source != source.source_id());
-        let mut groups = self.groups.stage(source.source_id(), source_changed);
+        let mut groups = self.groups.stage(source_changed, None);
         let mut prepared = prepare_view_candidate(
             source,
             &self.query,
@@ -484,16 +547,17 @@ impl TableView {
         )?;
         prepared.reconcile_epochs(self.prepared.as_ref());
         let axis = RowAxis::fixed(prepared.row_count(), self.row_height_subpx)?;
-        let order_dirty = self
-            .prepared
-            .as_ref()
-            .is_none_or(|old| old.query() != &self.query);
+        let order_dirty = groups.pending_dirty
+            || self
+                .prepared
+                .as_ref()
+                .is_none_or(|old| old.query() != &self.query);
         let next_view_epoch = prepared.reconcile_view_epoch(self.prepared.as_ref(), order_dirty);
         if source_changed {
             self.view.viewport.scroll_x = SubPx::ZERO;
             self.view.viewport.scroll_y = SubPx::ZERO;
         }
-        groups.pending.clear();
+        groups.pending_dirty = false;
         self.groups = groups;
         self.view_epoch = next_view_epoch;
         self.frame_id = next_frame_id;

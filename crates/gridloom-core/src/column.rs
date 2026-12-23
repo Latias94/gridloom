@@ -15,8 +15,9 @@ pub enum WidthPolicy {
     Flex {
         weight: u16,
     },
-    /// Uses the fallback clamped to the column bounds until the host measures content
-    /// and supplies an override via `set_column_width` or `apply_column_layout`.
+    /// Uses the clamped fallback until the host calls `set_measured_column_width`.
+    /// A live drag takes priority over a manual width, which takes priority over
+    /// a measurement. Only manual widths are persisted in layout snapshots.
     Auto {
         fallback_subpx: u32,
     },

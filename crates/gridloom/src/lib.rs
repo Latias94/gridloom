@@ -111,6 +111,7 @@ pub use layout_config::*;
 pub use sources::{DuplicateRowIdError, OwnedTableSource, OwnedTreeSource, SliceSource};
 
 /// Core types and host adapters, including snapshots when the serde feature is enabled.
+/// Use [`EffectOwner`] to route each reducer effect.
 pub mod prelude {
     #[cfg(feature = "serde")]
     pub use crate::layout_config::*;

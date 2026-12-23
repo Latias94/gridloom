@@ -535,15 +535,20 @@ impl<B: ReplayBackend> SimHost<B> {
             ) {
                 needs_prepare = true;
             }
-            if self
-                .engine
-                .apply_grid_effect(effect)
-                .expect("grid effect ok")
+            if effect.is_engine_effect()
+                && self
+                    .engine
+                    .apply_grid_effect(effect)
+                    .expect("grid effect ok")
             {
                 needs_redraw = true;
                 continue;
             }
             match effect {
+                Effect::ScrollBy { dx_subpx, dy_subpx } => {
+                    self.engine.scroll_by(dx_subpx, dy_subpx);
+                    needs_redraw = true;
+                }
                 Effect::BeginEditOverlay { session_id, .. } => {
                     if let Some(edit) = self.engine.interaction().edit.as_ref()
                         && edit.session_id == session_id

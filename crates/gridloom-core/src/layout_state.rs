@@ -224,8 +224,7 @@ impl ViewportLayoutKernel {
         (index < cols.center_end).then(|| (cols.cols[index].col_id, x - cols.edges[index]))
     }
 
-    fn restore_horizontal_anchor(&self, (id, intra): (ColId, u64)) -> Option<SubPx> {
-        let cols = self.columns.solved_columns();
+    fn restore_horizontal_anchor(cols: &SolvedColumns, (id, intra): (ColId, u64)) -> Option<SubPx> {
         let index = cols.col_index_by_id(id)?;
         let col = &cols.cols[index];
         if col.effective_pin != PinZone::Center {
@@ -272,6 +271,19 @@ impl ViewportLayoutKernel {
         Ok(mutation.map(|m| self.restore_anchor(anchor, m)))
     }
 
+    pub(crate) fn prepare_measurement(
+        &self,
+        edit: MeasuredWidthEdit,
+    ) -> Result<Option<(Self, LayoutMutation)>, GridError> {
+        if !edit.changes(&self.columns)? {
+            return Ok(None);
+        }
+        let mut next = self.clone();
+        let mutation =
+            next.mutate_columns(|state, width| state.update_measurements(edit, width))?;
+        Ok(Some((next, mutation)))
+    }
+
     pub(crate) fn mutate_columns(
         &mut self,
         apply: impl FnOnce(&mut ColumnLayoutState, u32) -> Result<LayoutMutation, GridError>,
@@ -287,7 +299,8 @@ impl ViewportLayoutKernel {
         mut mutation: LayoutMutation,
     ) -> LayoutMutation {
         if mutation.layout_changed
-            && let Some(x) = anchor.and_then(|a| self.restore_horizontal_anchor(a))
+            && let Some(x) = anchor
+                .and_then(|a| Self::restore_horizontal_anchor(self.columns.solved_columns(), a))
         {
             mutation.restored_scroll_x = Some(x);
         }
@@ -416,12 +429,41 @@ pub(crate) struct LayoutMutation {
     pub(crate) restored_scroll_x: Option<SubPx>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MeasuredWidthEdit {
+    Set(ColId, u32),
+    Clear(ColId),
+    ClearAll,
+}
+impl MeasuredWidthEdit {
+    fn changes(self, state: &ColumnLayoutState) -> Result<bool, GridError> {
+        let id = match self {
+            Self::ClearAll => return Ok(state.measured_count() != 0),
+            Self::Set(_, 0) => return Err(GridError::InvalidInput),
+            Self::Set(id, _) | Self::Clear(id) => id,
+        };
+        let col = state
+            .columns
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or(GridError::InvalidInput)?;
+        let width = if let Self::Set(_, w) = self {
+            Some(w)
+        } else {
+            None
+        };
+        Ok(matches!(col.width, crate::WidthPolicy::Auto { .. })
+            && state.measured_width(id) != width)
+    }
+}
+
 /// Single-authority column schema, width override, live preview, and header state machine.
 #[derive(Clone, Debug)]
 pub(crate) struct ColumnLayoutState {
     columns: Vec<ColumnDef>,
     header_groups: Vec<ColumnGroup>,
     manual_widths: BTreeMap<ColId, u32>,
+    measured_widths: BTreeMap<ColId, u32>,
     preview: Option<ResizePreviewState>,
     source_min_resize_gesture_id: u64,
     col_min_resize_gesture_id: BTreeMap<ColId, u64>,
@@ -450,6 +492,7 @@ impl ColumnLayoutState {
             columns,
             header_groups: Vec::new(),
             manual_widths: BTreeMap::new(),
+            measured_widths: BTreeMap::new(),
             preview: None,
             source_min_resize_gesture_id: 0,
             col_min_resize_gesture_id: BTreeMap::new(),
@@ -529,10 +572,21 @@ impl ColumnLayoutState {
     }
 
     fn effective_overrides(
+        columns: &[ColumnDef],
         manual_widths: &BTreeMap<ColId, u32>,
+        measured: &BTreeMap<ColId, u32>,
         preview: Option<(ColId, u32)>,
     ) -> Vec<(ColId, u32)> {
         let mut merged = manual_widths.clone();
+        if !measured.is_empty() {
+            for col in columns {
+                if matches!(col.width, crate::WidthPolicy::Auto { .. })
+                    && let Some(&width) = measured.get(&col.id)
+                {
+                    merged.entry(col.id).or_insert(width);
+                }
+            }
+        }
         if let Some((col_id, width)) = preview {
             merged.insert(col_id, width);
         }
@@ -605,7 +659,7 @@ impl ColumnLayoutState {
             &pruned_groups,
             viewport_width_subpx,
             self.pin_demotion_policy,
-            &[],
+            &Self::effective_overrides(&columns, &BTreeMap::new(), &self.measured_widths, None),
         )?;
         let fields_changed = self.committed_solved.cols.len() != solved.cols.len()
             || self
@@ -614,6 +668,12 @@ impl ColumnLayoutState {
                 .iter()
                 .zip(solved.cols.iter())
                 .any(|(a, b)| a.field != b.field);
+        let auto: BTreeSet<_> = columns
+            .iter()
+            .filter(|c| matches!(c.width, crate::WidthPolicy::Auto { .. }))
+            .map(|c| c.id)
+            .collect();
+        self.measured_widths.retain(|id, _| auto.contains(id));
         self.columns = columns;
         self.header_groups = pruned_groups;
         self.manual_widths.clear();
@@ -631,7 +691,12 @@ impl ColumnLayoutState {
         policy: PinDemotionPolicy,
         viewport_width_subpx: u32,
     ) -> Result<LayoutMutation, GridError> {
-        let overrides = Self::effective_overrides(&self.manual_widths, None);
+        let overrides = Self::effective_overrides(
+            &self.columns,
+            &self.manual_widths,
+            &self.measured_widths,
+            None,
+        );
         let (solved, compiled) = Self::solve_candidate(
             &self.columns,
             &self.header_groups,
@@ -647,7 +712,12 @@ impl ColumnLayoutState {
         &mut self,
         viewport_width_subpx: u32,
     ) -> Result<LayoutMutation, GridError> {
-        let overrides = Self::effective_overrides(&self.manual_widths, None);
+        let overrides = Self::effective_overrides(
+            &self.columns,
+            &self.manual_widths,
+            &self.measured_widths,
+            None,
+        );
         let (solved, compiled) = Self::solve_candidate(
             &self.columns,
             &self.header_groups,
@@ -707,13 +777,11 @@ impl ColumnLayoutState {
         if !self.columns.iter().any(|c| c.id == col_id) {
             return Err(GridError::InvalidInput);
         }
-        let overrides = Self::effective_overrides(&self.manual_widths, Some((col_id, width_subpx)));
-        Self::solve_candidate(
-            &self.columns,
-            &self.header_groups,
+        self.solve_overrides(
+            &self.manual_widths,
+            &self.measured_widths,
             viewport_width_subpx,
-            self.pin_demotion_policy,
-            &overrides,
+            Some((col_id, width_subpx)),
         )
     }
 
@@ -847,115 +915,134 @@ impl ColumnLayoutState {
         }
         let mut next_manual = self.manual_widths.clone();
         next_manual.insert(col_id, width_subpx);
-        if gesture_id.is_some()
-            && let Some(prev) = self.preview.as_ref().filter(|p| p.col_id != col_id)
-        {
-            let prev_overrides =
-                Self::effective_overrides(&next_manual, Some((prev.col_id, prev.width_subpx)));
-            let (prev_solved, prev_headers) = Self::solve_candidate(
-                &self.columns,
-                &self.header_groups,
-                viewport_width_subpx,
-                self.pin_demotion_policy,
-                &prev_overrides,
-            )?;
-            let order_changed = display_order_changed(&self.committed_solved, &committed_solved);
-            let order_diverged = display_order_changed(&committed_solved, &prev_solved);
-            let saved_scroll_x = prev.saved_scroll_x;
-            let prev_gesture = prev.gesture_id;
-            let prev_col = prev.col_id;
-            let prev_width = prev.width_subpx;
-            self.manual_widths = next_manual;
-            self.committed_solved = committed_solved;
-            self.committed_headers = committed_headers;
-            self.preview = Some(ResizePreviewState {
-                gesture_id: prev_gesture,
-                col_id: prev_col,
-                width_subpx: prev_width,
-                saved_scroll_x,
-                anchor: prev.anchor,
-                solved_columns: prev_solved,
-                compiled_headers: prev_headers,
-                order_diverged,
-            });
-            self.layout_epoch = self.layout_epoch.saturating_add(1);
-            if order_changed {
-                self.col_order_epoch = self.col_order_epoch.saturating_add(1);
-            }
-            return Ok(LayoutMutation {
-                order_changed,
-                layout_changed: true,
-                restored_scroll_x: None,
-            });
-        }
-        let restore_preview_scroll = self.preview.as_ref().is_some_and(|p| p.col_id != col_id);
+        let restore = self.preview.as_ref().is_some_and(|p| p.col_id != col_id);
+        let keep_preview = gesture_id.is_some() && restore;
+        let preview = self.solve_preview(
+            &next_manual,
+            &self.measured_widths,
+            viewport_width_subpx,
+            keep_preview,
+        )?;
+        let mutation = self.publish_widths((committed_solved, committed_headers), preview, restore);
         self.manual_widths = next_manual;
-        Ok(self.apply_committed(committed_solved, committed_headers, restore_preview_scroll))
+        Ok(mutation)
     }
 
-    /// Clears a manual width override for `col_id` transactionally without disturbing unrelated previews,
-    /// comparing `col_order_epoch` strictly against the committed baseline.
     pub(crate) fn clear_width(
         &mut self,
         col_id: ColId,
-        viewport_width_subpx: u32,
+        viewport: u32,
     ) -> Result<LayoutMutation, GridError> {
         if !self.columns.iter().any(|c| c.id == col_id) {
             return Err(GridError::InvalidInput);
         }
-        let mut next_manual = self.manual_widths.clone();
-        next_manual.remove(&col_id);
-        let committed_overrides = Self::effective_overrides(&next_manual, None);
-        let (committed_solved, committed_headers) = Self::solve_candidate(
+        let mut manual = self.manual_widths.clone();
+        manual.remove(&col_id);
+        let keep = self.preview.as_ref().is_some_and(|p| p.col_id != col_id);
+        let solved = self.solve_overrides(&manual, &self.measured_widths, viewport, None)?;
+        let preview = self.solve_preview(&manual, &self.measured_widths, viewport, keep)?;
+        let mutation = self.publish_widths(solved, preview, true);
+        self.manual_widths = manual;
+        Ok(mutation)
+    }
+
+    fn solve_overrides(
+        &self,
+        manual: &BTreeMap<ColId, u32>,
+        measured: &BTreeMap<ColId, u32>,
+        viewport: u32,
+        preview: Option<(ColId, u32)>,
+    ) -> Result<(SolvedColumns, CompiledHeaders), GridError> {
+        let overrides = Self::effective_overrides(&self.columns, manual, measured, preview);
+        Self::solve_candidate(
             &self.columns,
             &self.header_groups,
-            viewport_width_subpx,
+            viewport,
             self.pin_demotion_policy,
-            &committed_overrides,
-        )?;
+            &overrides,
+        )
+    }
 
-        if let Some(prev) = self.preview.as_ref().filter(|p| p.col_id != col_id) {
-            let prev_overrides =
-                Self::effective_overrides(&next_manual, Some((prev.col_id, prev.width_subpx)));
-            let (prev_solved, prev_headers) = Self::solve_candidate(
-                &self.columns,
-                &self.header_groups,
-                viewport_width_subpx,
-                self.pin_demotion_policy,
-                &prev_overrides,
-            )?;
-            let order_changed = display_order_changed(&self.committed_solved, &committed_solved);
-            let order_diverged = display_order_changed(&committed_solved, &prev_solved);
-            let saved_scroll_x = prev.saved_scroll_x;
-            let prev_gesture = prev.gesture_id;
-            let prev_col = prev.col_id;
-            let prev_width = prev.width_subpx;
-            self.manual_widths = next_manual;
-            self.committed_solved = committed_solved;
-            self.committed_headers = committed_headers;
-            self.preview = Some(ResizePreviewState {
-                gesture_id: prev_gesture,
-                col_id: prev_col,
-                width_subpx: prev_width,
-                saved_scroll_x,
-                anchor: prev.anchor,
-                solved_columns: prev_solved,
-                compiled_headers: prev_headers,
-                order_diverged,
-            });
-            self.layout_epoch = self.layout_epoch.saturating_add(1);
-            if order_changed {
-                self.col_order_epoch = self.col_order_epoch.saturating_add(1);
-            }
-            Ok(LayoutMutation {
-                order_changed,
-                layout_changed: true,
-                restored_scroll_x: None,
-            })
-        } else {
-            self.manual_widths = next_manual;
-            Ok(self.apply_committed(committed_solved, committed_headers, true))
+    // Solve both layers before publishing either. A measurement can arrive mid-drag.
+    fn solve_preview(
+        &self,
+        manual: &BTreeMap<ColId, u32>,
+        measured: &BTreeMap<ColId, u32>,
+        viewport: u32,
+        keep: bool,
+    ) -> Result<Option<ResizePreviewState>, GridError> {
+        let Some(p) = self.preview.as_ref().filter(|_| keep) else {
+            return Ok(None);
+        };
+        let (solved_columns, compiled_headers) =
+            self.solve_overrides(manual, measured, viewport, Some((p.col_id, p.width_subpx)))?;
+        Ok(Some(ResizePreviewState {
+            solved_columns,
+            compiled_headers,
+            ..*p
+        }))
+    }
+    fn publish_widths(
+        &mut self,
+        committed: (SolvedColumns, CompiledHeaders),
+        mut preview: Option<ResizePreviewState>,
+        restore: bool,
+    ) -> LayoutMutation {
+        if let Some(p) = &mut preview {
+            p.order_diverged = display_order_changed(&committed.0, &p.solved_columns);
         }
+        let mutation = self.apply_committed(committed.0, committed.1, restore && preview.is_none());
+        self.preview = preview;
+        mutation
+    }
+
+    pub(crate) fn measured_width(&self, id: ColId) -> Option<u32> {
+        self.measured_widths.get(&id).copied()
+    }
+    pub(crate) fn measured_count(&self) -> usize {
+        self.measured_widths.len()
+    }
+
+    // This method only runs on a private candidate. A failed solve drops it wholesale.
+    fn update_measurements(
+        &mut self,
+        edit: MeasuredWidthEdit,
+        viewport: u32,
+    ) -> Result<LayoutMutation, GridError> {
+        match edit {
+            MeasuredWidthEdit::Set(id, w) => {
+                self.measured_widths.insert(id, w);
+            }
+            MeasuredWidthEdit::Clear(id) => {
+                self.measured_widths.remove(&id);
+            }
+            MeasuredWidthEdit::ClearAll => self.measured_widths.clear(),
+        }
+        let solved =
+            self.solve_overrides(&self.manual_widths, &self.measured_widths, viewport, None)?;
+        if solved.0 == self.committed_solved {
+            return Ok(LayoutMutation::default());
+        }
+        let mut preview =
+            self.solve_preview(&self.manual_widths, &self.measured_widths, viewport, true)?;
+        if let Some(p) = &mut preview {
+            // Cancellation must reveal the new measured baseline at the pre-drag anchor.
+            if let Some(x) = p
+                .anchor
+                .and_then(|a| ViewportLayoutKernel::restore_horizontal_anchor(&solved.0, a))
+            {
+                p.saved_scroll_x = x;
+            }
+            if p.solved_columns == *self.solved_columns()
+                && !display_order_changed(&self.committed_solved, &solved.0)
+            {
+                // Updating a shadowed baseline must not invalidate the live gesture token.
+                (self.committed_solved, self.committed_headers) = solved;
+                self.preview = preview;
+                return Ok(LayoutMutation::default());
+            }
+        }
+        Ok(self.publish_widths(solved, preview, false))
     }
 
     pub(crate) fn set_visible(
@@ -974,7 +1061,12 @@ impl ColumnLayoutState {
         let mut candidate = self.columns.clone();
         candidate[pos].visible = visible;
         ensure_columns_edit_compatible(&candidate, edit)?;
-        let overrides = Self::effective_overrides(&self.manual_widths, None);
+        let overrides = Self::effective_overrides(
+            &self.columns,
+            &self.manual_widths,
+            &self.measured_widths,
+            None,
+        );
         let (solved, compiled) = Self::solve_candidate(
             &candidate,
             &self.header_groups,
@@ -1000,7 +1092,12 @@ impl ColumnLayoutState {
         }
         let mut candidate = self.columns.clone();
         candidate[pos].pin = pin;
-        let overrides = Self::effective_overrides(&self.manual_widths, None);
+        let overrides = Self::effective_overrides(
+            &self.columns,
+            &self.manual_widths,
+            &self.measured_widths,
+            None,
+        );
         let (solved, compiled) = Self::solve_candidate(
             &candidate,
             &self.header_groups,
@@ -1068,7 +1165,12 @@ impl ColumnLayoutState {
         let mut candidate = self.columns.clone();
         let col = candidate.remove(old_index);
         candidate.insert(new_index, col);
-        let overrides = Self::effective_overrides(&self.manual_widths, None);
+        let overrides = Self::effective_overrides(
+            &self.columns,
+            &self.manual_widths,
+            &self.measured_widths,
+            None,
+        );
         let (solved, compiled) = Self::solve_candidate(
             &candidate,
             &self.header_groups,

@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::axis::RowAxis;
 use crate::error::PlanError;
-use crate::id::{FieldId, GroupId, SourceId, ViewRank};
+use crate::id::{FieldId, GroupId, ViewRank};
 use crate::source::GroupValue;
 use crate::units::{SortDirection, SubPx};
 
@@ -35,69 +35,47 @@ pub(crate) struct GroupState {
     pub interner: GroupInterner,
     pub expansion: GroupExpansionState,
     pub pending: BTreeMap<GroupPath, bool>,
-    pending_source: Option<SourceId>,
-    staged_by_source: BTreeMap<SourceId, BTreeMap<GroupPath, bool>>,
+    pub pending_dirty: bool,
 }
 impl GroupState {
+    pub(crate) fn collect_paths(
+        &self,
+        entries: impl IntoIterator<Item = (GroupPath, bool)>,
+    ) -> BTreeMap<GroupPath, bool> {
+        entries
+            .into_iter()
+            .take(self.interner.max_nodes.max(1))
+            .filter(|(p, _)| !p.is_empty() && p.len() <= MAX_GROUP_DEPTH)
+            .collect()
+    }
     pub(crate) fn set_group_expansion_paths(
         &mut self,
         entries: impl IntoIterator<Item = (GroupPath, bool)>,
     ) {
-        if let Some(id) = self.pending_source {
-            self.staged_by_source.remove(&id);
-        }
-        self.pending = entries.into_iter().collect();
+        self.pending = self.collect_paths(entries);
+        self.pending_dirty = !self.pending.is_empty();
     }
-
-    pub(crate) fn stage_paths(
-        &mut self,
-        source: SourceId,
-        paths: impl IntoIterator<Item = GroupPath>,
-    ) {
-        self.staged_by_source
-            .insert(source, paths.into_iter().map(|p| (p, false)).collect());
-    }
-
-    fn remove_pending(&mut self, id: GroupId) -> bool {
-        if self.pending.is_empty() && self.staged_by_source.is_empty() {
-            return false;
-        }
-        let Some(path) = self.interner.path(id) else {
-            return false;
-        };
-        let pending = self.pending.remove(&path).is_some();
-        let staged = self
-            .pending_source
-            .and_then(|src| self.staged_by_source.get_mut(&src))
-            .and_then(|paths| paths.remove(&path));
-        pending || staged.is_some()
-    }
-
     pub(crate) fn set_expanded(&mut self, id: GroupId, expanded: bool) -> bool {
-        let removed = self.remove_pending(id);
+        let removed = !self.pending.is_empty()
+            && self
+                .interner
+                .path(id)
+                .is_some_and(|path| self.pending.remove(&path).is_some());
+        self.pending_dirty &= !self.pending.is_empty();
         self.expansion.set_expanded(id, expanded) || removed
     }
-
     pub(crate) fn clear_overrides(&mut self) -> bool {
-        let staged = self
-            .pending_source
-            .and_then(|src| self.staged_by_source.remove(&src));
-        let changed = !self.pending.is_empty() || staged.is_some_and(|paths| !paths.is_empty());
+        let changed = !self.pending.is_empty();
         self.pending.clear();
+        self.pending_dirty = false;
         self.expansion.clear_overrides() || changed
     }
-
-    pub(crate) fn stage(&self, target: SourceId, switched: bool) -> Self {
-        let mut staged_by_source = self.staged_by_source.clone();
-        let staged = staged_by_source.remove(&target);
-
-        let pending = staged.unwrap_or_else(|| {
-            if self.pending_source.is_some_and(|id| id != target) {
-                BTreeMap::new()
-            } else {
-                self.pending.clone()
-            }
-        });
+    pub(crate) fn stage(&self, switched: bool, staged: Option<&BTreeMap<GroupPath, bool>>) -> Self {
+        let pending = match staged {
+            Some(paths) => paths.clone(),
+            None if switched => BTreeMap::new(),
+            None => self.pending.clone(),
+        };
         Self {
             interner: self.interner.stage(switched, self.interner.max_nodes),
             expansion: if switched {
@@ -105,9 +83,8 @@ impl GroupState {
             } else {
                 self.expansion.clone()
             },
+            pending_dirty: !pending.is_empty() && (staged.is_some() || self.pending_dirty),
             pending,
-            pending_source: Some(target),
-            staged_by_source,
         }
     }
     pub(crate) fn stats(&self, active: usize) -> GroupCacheStats {
@@ -122,6 +99,15 @@ impl GroupState {
     pub(crate) fn apply_paths(&mut self) {
         self.pending.retain(|path, expanded| {
             if let Some(id) = self.interner.find(path) {
+                // Bucketing can intern descendants before the emitter reaches them.
+                // Paths sort parent-first, so ancestor intent is already resolved here.
+                let mut parent = self.interner.node(id).and_then(|node| node.parent);
+                while let Some(ancestor) = parent {
+                    if !self.expansion.is_expanded(ancestor) {
+                        return true;
+                    }
+                    parent = self.interner.node(ancestor).and_then(|node| node.parent);
+                }
                 self.expansion.set_expanded(id, *expanded);
                 false
             } else {

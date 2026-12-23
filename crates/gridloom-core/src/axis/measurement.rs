@@ -140,6 +140,13 @@ impl RowMeasurementStore {
             .and_then(|slot| slot.value.map(|m| m.height_subpx))
     }
 
+    pub(crate) fn has_overrides(&self) -> bool {
+        !self.override_height.is_empty()
+    }
+    pub(crate) fn measurement_count(&self) -> usize {
+        self.measured.len()
+    }
+
     pub(crate) fn clear_measurements(&mut self) -> usize {
         let count = self.measured.len();
         self.measured.clear();

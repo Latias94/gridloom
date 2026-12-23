@@ -248,7 +248,7 @@ impl InteractionState {
         self.gesture = GestureFsm::Idle;
         self.edit = None;
         self.in_flight = InFlightWriteTable::default();
-        self.settlements = WriteSettlementLog::default();
+        self.settlements.clear();
         self.last_history_conflict = None;
         if matches!(self.source_binding, SourceBinding::Bound { .. }) {
             self.source_binding = SourceBinding::UnboundEngine;

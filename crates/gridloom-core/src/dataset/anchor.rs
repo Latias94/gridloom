@@ -321,14 +321,3 @@ pub(super) fn resolve_in_previous(
     let rank = anchor.rank.0.clamp(next.body_start(), end);
     Some((ViewRank(rank), anchor))
 }
-
-pub(super) fn resolve_for_height(
-    view: &PreparedView,
-    source: Option<&dyn DataSource>,
-    anchor: CapturedAnchor,
-) -> (ViewRank, CapturedAnchor) {
-    (
-        resolve_key(view, anchor.key, source).unwrap_or(anchor.rank),
-        anchor,
-    )
-}

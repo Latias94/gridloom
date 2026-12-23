@@ -1,6 +1,7 @@
+use super::staging::StagedSourceState;
 use super::{GridEngine, PrepareDirty};
 use crate::{DataSource, DisplayKey, PinnedRowSpec, PlanError, SourceId, VerticalBand, ViewRank};
-use alloc::{borrow::Cow, collections::BTreeMap, vec::Vec};
+use alloc::{borrow::Cow, vec::Vec};
 
 #[derive(Debug, Default)]
 struct Band {
@@ -41,16 +42,10 @@ fn replace_keys(items: &mut Vec<DisplayKey>, keys: impl IntoIterator<Item = Disp
     items.extend(keys);
 }
 #[derive(Debug, Default)]
-struct Staged {
-    bands: [Option<Band>; 2],
-    keys: Option<Vec<DisplayKey>>,
-}
-#[derive(Debug, Default)]
 pub(super) struct PinnedAndResidentState {
     bands: [Band; 2],
     keys: Vec<DisplayKey>,
     pub(super) ranks: Vec<ViewRank>,
-    staged: BTreeMap<SourceId, Staged>,
 }
 impl PinnedAndResidentState {
     pub(super) fn specs(&self, band: VerticalBand) -> &[PinnedRowSpec] {
@@ -60,10 +55,15 @@ impl PinnedAndResidentState {
             _ => &[],
         }
     }
-    pub(super) fn candidate(&self, id: SourceId, switched: bool) -> [Cow<'_, [PinnedRowSpec]>; 2] {
+    pub(super) fn candidate<'a>(
+        &'a self,
+        staged: Option<&'a StagedSourceState>,
+        switched: bool,
+    ) -> [Cow<'a, [PinnedRowSpec]>; 2] {
         core::array::from_fn(|i| {
-            if let Some(staged) = self.staged.get(&id).and_then(|s| s.bands[i].as_ref()) {
-                Cow::Borrowed(staged.specs.as_slice())
+            if let Some(rows) = staged.and_then(|s| [&s.pinned_top, &s.pinned_bottom][i].as_deref())
+            {
+                Cow::Borrowed(rows)
             } else if switched {
                 Cow::Owned(
                     self.bands[i]
@@ -76,7 +76,7 @@ impl PinnedAndResidentState {
             }
         })
     }
-    pub(super) fn commit(&mut self, id: SourceId, switched: bool) {
+    pub(super) fn commit(&mut self, staged: StagedSourceState, switched: bool) {
         if switched {
             self.keys.clear();
             self.ranks.clear();
@@ -85,14 +85,16 @@ impl PinnedAndResidentState {
                     .retain(|spec| matches!(spec, PinnedRowSpec::Summary(_)));
             }
         }
-        if let Some(staged) = self.staged.remove(&id) {
-            if let Some(keys) = staged.keys {
-                self.keys = keys;
-            }
-            for (band, next) in self.bands.iter_mut().zip(staged.bands) {
-                if let Some(next) = next {
-                    *band = next;
-                }
+        if let Some(keys) = staged.resident_keys {
+            self.keys = keys;
+        }
+        for (band, next) in self
+            .bands
+            .iter_mut()
+            .zip([staged.pinned_top, staged.pinned_bottom])
+        {
+            if let Some(next) = next {
+                band.specs = next;
             }
         }
     }
@@ -122,29 +124,26 @@ impl GridEngine {
         band: VerticalBand,
         rows: impl IntoIterator<Item = PinnedRowSpec>,
     ) {
-        let index = match band {
-            VerticalBand::PinnedTop => 0,
-            VerticalBand::PinnedBottom => 1,
-            _ => return,
-        };
-        self.pins.staged.entry(source).or_default().bands[index]
-            .get_or_insert_default()
-            .replace(rows);
+        if !matches!(band, VerticalBand::PinnedTop | VerticalBand::PinnedBottom) {
+            return;
+        }
+        if let Some(state) = self.staging.touch(source) {
+            let slot = if band == VerticalBand::PinnedTop {
+                &mut state.pinned_top
+            } else {
+                &mut state.pinned_bottom
+            };
+            *slot = Some(rows.into_iter().collect());
+        }
     }
     pub fn set_resident_keys_for_source(
         &mut self,
         source: SourceId,
         keys: impl IntoIterator<Item = DisplayKey>,
     ) {
-        replace_keys(
-            self.pins
-                .staged
-                .entry(source)
-                .or_default()
-                .keys
-                .get_or_insert_default(),
-            keys,
-        );
+        if let Some(state) = self.staging.touch(source) {
+            replace_keys(state.resident_keys.get_or_insert_default(), keys);
+        }
     }
     /// Keeps additional body rows in projected buffers without changing their position or clip.
     /// Identity-flat data keys that need a read lease resolve at the next [`Self::prepare`].

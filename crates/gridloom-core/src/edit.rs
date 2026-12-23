@@ -373,6 +373,8 @@ pub struct CommittedPatch {
 }
 
 /// Verified backend result, in submission order even if the receipt was reordered.
+/// The engine retains the latest 256 undrained results per binding. Check
+/// [`GridEngine::dropped_write_settlements`](crate::GridEngine::dropped_write_settlements) for loss.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteSettlement {
     pub tx_id: TxId,

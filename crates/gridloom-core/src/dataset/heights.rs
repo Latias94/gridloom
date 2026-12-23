@@ -1,8 +1,8 @@
+use super::SourceStagingTable;
 use super::{
     AnchorMode, AnchorViewport, BTreeMap, BTreeSet, BoundDataset, BoundViewState, DataSource,
     GridError, GroupInterner, HeightMutationStatus, MeasureTarget, MeasurementKey, OverflowError,
     PreparedView, RowAxis, RowMeasurementStore, SubPx, Vec, VerticalBand, VerticalLayout, ViewRank,
-    resolve_for_height,
 };
 use crate::axis::HeightEntry;
 use crate::{
@@ -95,6 +95,7 @@ pub(crate) enum RowHeightOp {
 }
 
 pub(crate) struct HeightContext<'a> {
+    pub(crate) staging: &'a mut SourceStagingTable,
     pub(crate) groups: Option<&'a GroupInterner>,
     pub(crate) mode: AnchorMode,
     pub(crate) layout: &'a mut VerticalLayout,
@@ -129,12 +130,16 @@ impl BoundDataset {
                 .override_height_for_source(b.source_id, target),
         }
     }
-    pub(crate) fn set_max_measured_entries(&mut self, max: Option<usize>) {
+    pub(crate) fn set_max_measured_entries(
+        &mut self,
+        max: Option<usize>,
+        staging: &mut SourceStagingTable,
+    ) {
         match self {
             Self::Unbound(unbound) => {
                 unbound.max_measured_entries = max;
-                for store in unbound.pending_by_source.values_mut() {
-                    store.set_max_measured_entries(max);
+                for (_, pending) in staging.heights_mut() {
+                    pending.store.set_max_measured_entries(max);
                 }
             }
             Self::Bound(b) => {
@@ -186,17 +191,17 @@ impl BoundDataset {
                     }
                     if let Some(src) = source {
                         let src_id = src.source_id();
-                        let store = u.pending_store(src_id);
-                        store.set_override_for_source(src_id, target, height_subpx)?;
-                        if let Some(cleared) =
-                            u.cleared_default_overrides_by_source.get_mut(&src_id)
-                        {
-                            cleared.remove(&target);
-                        }
+                        let pending = u
+                            .pending(ctx.staging, src_id)
+                            .ok_or(GridError::InvalidInput)?;
+                        pending
+                            .store
+                            .set_override_for_source(src_id, target, height_subpx)?;
+                        pending.cleared.remove(&target);
                     } else {
                         u.pending_default_overrides.insert(target, height_subpx);
-                        for cleared in u.cleared_default_overrides_by_source.values_mut() {
-                            cleared.remove(&target);
+                        for (_, pending) in ctx.staging.heights_mut() {
+                            pending.cleared.remove(&target);
                         }
                     }
                     Ok(Some(HeightMutationStatus::PendingUnlocated))
@@ -204,22 +209,22 @@ impl BoundDataset {
                 RowHeightOp::ClearOverride { target } => {
                     if let Some(src) = source {
                         let src_id = src.source_id();
-                        if let Some(store) = u.pending_by_source.get_mut(&src_id) {
-                            store.clear_override_for_source(src_id, target);
-                        }
                         if u.pending_default_overrides.contains_key(&target) {
-                            u.cleared_default_overrides_by_source
-                                .entry(src_id)
-                                .or_default()
-                                .insert(target);
+                            let pending = u
+                                .pending(ctx.staging, src_id)
+                                .ok_or(GridError::InvalidInput)?;
+                            pending.cleared.insert(target);
+                        }
+                        if let Some(p) =
+                            ctx.staging.get_mut(src_id).and_then(|s| s.heights.as_mut())
+                        {
+                            p.store.clear_override_for_source(src_id, target);
                         }
                     } else {
                         u.pending_default_overrides.remove(&target);
-                        for cleared in u.cleared_default_overrides_by_source.values_mut() {
-                            cleared.remove(&target);
-                        }
-                        for store in u.pending_by_source.values_mut() {
-                            store.clear_override(target);
+                        for (_, pending) in ctx.staging.heights_mut() {
+                            pending.cleared.remove(&target);
+                            pending.store.clear_override(target);
                         }
                     }
                     Ok(Some(HeightMutationStatus::PendingUnlocated))
@@ -227,12 +232,14 @@ impl BoundDataset {
                 RowHeightOp::ClearMeasurement { target } => {
                     if let Some(src) = source {
                         let src_id = src.source_id();
-                        if let Some(store) = u.pending_by_source.get_mut(&src_id) {
-                            store.clear_measurement_for_source(src_id, target);
+                        if let Some(pending) =
+                            ctx.staging.get_mut(src_id).and_then(|s| s.heights.as_mut())
+                        {
+                            pending.store.clear_measurement_for_source(src_id, target);
                         }
                     } else {
-                        for store in u.pending_by_source.values_mut() {
-                            store.clear_measurement(target);
+                        for (_, pending) in ctx.staging.heights_mut() {
+                            pending.store.clear_measurement(target);
                         }
                     }
                     Ok(Some(HeightMutationStatus::PendingUnlocated))
@@ -291,7 +298,11 @@ impl BoundDataset {
                 if source.is_some_and(|s| s.source_id() != key.source) {
                     return Ok(Rejected);
                 }
-                Ok(u.pending_store(key.source).register(key))
+                if u.max_measured_entries == Some(0) {
+                    return Ok(Rejected);
+                }
+                Ok(u.pending(ctx.staging, key.source)
+                    .map_or(Rejected, |p| p.store.register(key)))
             }
             Self::Bound(b) => {
                 b.check_height_lease(source)?;
@@ -346,7 +357,23 @@ impl BoundDataset {
             }
             let store = match self {
                 Self::Bound(b) => &mut b.measurements,
-                Self::Unbound(u) => u.pending_store(key.source),
+                Self::Unbound(u) => {
+                    if u.max_measured_entries == Some(0)
+                        || (!register_if_needed
+                            && ctx
+                                .staging
+                                .get(key.source)
+                                .is_none_or(|s| s.heights.is_none()))
+                    {
+                        result.rejected += 1;
+                        continue;
+                    }
+                    let Some(pending) = u.pending(ctx.staging, key.source) else {
+                        result.rejected += 1;
+                        continue;
+                    };
+                    &mut pending.store
+                }
             };
             let prior = store.snapshot(key.target);
             if (register_if_needed && !store.set_current_key(key))
@@ -386,38 +413,46 @@ impl BoundDataset {
                         .keys()
                         .copied()
                         .filter(|target| {
-                            !id.and_then(|id| u.cleared_default_overrides_by_source.get(&id))
-                                .is_some_and(|c| c.contains(target))
+                            !id.and_then(|id| ctx.staging.get(id)?.heights.as_ref())
+                                .is_some_and(|p| p.cleared.contains(target))
                         })
                         .collect();
-                    for (&src, store) in &u.pending_by_source {
+                    for (src, pending) in ctx.staging.heights_mut() {
                         if id.is_none_or(|id| src == id) {
-                            targets.extend(store.override_targets());
+                            targets.extend(pending.store.override_targets());
                         }
                     }
                     for target in targets.into_iter().filter(|&t| !keep(t)) {
                         if let Some(id) = id {
                             if u.pending_default_overrides.contains_key(&target) {
-                                u.cleared_default_overrides_by_source
-                                    .entry(id)
-                                    .or_default()
+                                u.pending(ctx.staging, id)
+                                    .ok_or(GridError::InvalidInput)?
+                                    .cleared
                                     .insert(target);
                             }
-                            if let Some(store) = u.pending_by_source.get_mut(&id) {
-                                store.clear_override(target);
+                            if let Some(pending) =
+                                ctx.staging.get_mut(id).and_then(|s| s.heights.as_mut())
+                            {
+                                pending.store.clear_override(target);
                             }
                         } else {
                             u.pending_default_overrides.remove(&target);
-                            for store in u.pending_by_source.values_mut() {
-                                store.clear_override(target);
+                            for (_, pending) in ctx.staging.heights_mut() {
+                                pending.store.clear_override(target);
+                                pending.cleared.remove(&target);
                             }
                         }
                         n += 1;
                     }
                 } else {
-                    for (&src, store) in &mut u.pending_by_source {
+                    for (src, pending) in ctx.staging.heights_mut() {
                         if id.is_none_or(|id| src == id) {
-                            n += retention.remove_from(store).len();
+                            if let Some(journal) = retention.removals(&pending.store) {
+                                retention.remove(&mut pending.store, &journal);
+                                n += journal.len();
+                            } else {
+                                n += pending.store.clear_measurements();
+                            }
                         }
                     }
                 }
@@ -425,7 +460,18 @@ impl BoundDataset {
             }
             Self::Bound(b) => {
                 b.check_height_lease(source)?;
-                let journal = retention.remove_from(&mut b.measurements);
+                let Some(journal) = retention.removals(&b.measurements) else {
+                    if b.measurements.measurement_count() == 0 && !b.height_reconcile_pending {
+                        return Ok(0);
+                    }
+                    return b.reconcile_axes_from_store(
+                        source,
+                        b.default_row_height_subpx,
+                        true,
+                        ctx,
+                    );
+                };
+                retention.remove(&mut b.measurements, &journal);
                 let n = journal.len();
                 b.apply_axis_height_deltas(source, journal, ctx)?;
                 Ok(n)
@@ -454,7 +500,8 @@ impl BoundDataset {
             Self::Unbound(u) => {
                 let empty = RowAxis::fixed(0, height)?;
                 let mut removed = 0;
-                for (&id, store) in &mut u.pending_by_source {
+                for (id, pending) in ctx.staging.heights_mut() {
+                    let store = &mut pending.store;
                     store.set_default_height(height)?;
                     if clear && source.is_none_or(|src| src.source_id() == id) {
                         removed += store.clear_measurements();
@@ -467,7 +514,7 @@ impl BoundDataset {
             Self::Bound(b) => {
                 b.check_height_lease(source)?;
                 let reconcile = b.height_reconcile_pending && (source.is_some() || clear);
-                let has_measurements = clear && b.measurements.measurement_keys().next().is_some();
+                let has_measurements = clear && b.measurements.measurement_count() != 0;
                 if !changed && !reconcile && !has_measurements {
                     return Ok((false, 0));
                 }
@@ -481,11 +528,20 @@ impl BoundDataset {
 // Store only touched slots. The body axis commits atomically after both pin candidates succeed.
 type Journal = BTreeMap<MeasureTarget, (HeightEntry, usize)>;
 impl Retention<'_> {
-    fn remove_from(&mut self, store: &mut RowMeasurementStore) -> Journal {
+    // None means the entire measurement store can be cleared using fixed axes.
+    // Evaluate the predicate once per key, delaying journal allocation until a key survives.
+    fn removals(&mut self, store: &RowMeasurementStore) -> Option<Journal> {
         let mut journal = Journal::new();
         match self {
             Self::Measurements(keep) => {
-                for key in store.measurement_keys() {
+                let mut keys = store.measurement_keys();
+                if !store.has_overrides() {
+                    let prefix = keys.position(|key| keep(key.target, key))?;
+                    for key in store.measurement_keys().take(prefix) {
+                        journal.insert(key.target, (store.snapshot(key.target), 1));
+                    }
+                }
+                for key in keys {
                     if !keep(key.target, key) {
                         journal.insert(key.target, (store.snapshot(key.target), 1));
                     }
@@ -499,6 +555,9 @@ impl Retention<'_> {
                 }
             }
         }
+        Some(journal)
+    }
+    fn remove(&self, store: &mut RowMeasurementStore, journal: &Journal) {
         for &target in journal.keys() {
             match self {
                 Self::Measurements(_) => {
@@ -509,7 +568,6 @@ impl Retention<'_> {
                 }
             }
         }
-        journal
     }
 }
 impl HeightContext<'_> {
@@ -608,14 +666,28 @@ impl BoundViewState {
     ) -> Result<usize, GridError> {
         let identity = self.prepared.is_identity_flat();
         let mut deferred = false;
-        let (body, pins, ranks) = rebuild_axes(
-            &self.prepared,
-            source,
-            height,
-            self.measurements.effective_heights(self.source_id, !clear),
-            Some(&self.height_ranks),
-            &mut deferred,
-        )?;
+        let (body, pins, ranks) = if clear && !self.measurements.has_overrides() {
+            let top = self.prepared.body_start();
+            let body = self.prepared.body_count();
+            let bottom = self.prepared.row_count() - top - body;
+            (
+                RowAxis::fixed(body, height)?,
+                [
+                    RowAxis::fixed(top, height)?,
+                    RowAxis::fixed(bottom, height)?,
+                ],
+                BTreeMap::new(),
+            )
+        } else {
+            rebuild_axes(
+                &self.prepared,
+                source,
+                height,
+                self.measurements.effective_heights(self.source_id, !clear),
+                Some(&self.height_ranks),
+                &mut deferred,
+            )?
+        };
         let mut removed = 0;
         self.commit_heights(source, ctx, |b| {
             b.measurements.set_default_height(height)?;
@@ -654,7 +726,8 @@ impl BoundViewState {
             self.pending_height_anchor
                 .or_else(|| self.compute_scroll_anchor(viewport, *scroll, source))
         };
-        let anchor = raw.map(|a| resolve_for_height(&self.prepared, source, a));
+        // A height-only transaction never changes the prepared visual order.
+        let anchor = raw.map(|a| (a.rank, a));
         apply(self)?;
         self.pending_height_anchor = if self.height_reconcile_pending && source.is_none() {
             raw

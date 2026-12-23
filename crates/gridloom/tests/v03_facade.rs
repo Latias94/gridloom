@@ -22,6 +22,20 @@ fn indexed_slice_checks_stable_keys() {
     assert!(err.to_string().contains("21"));
 }
 
+#[test]
+fn prelude_exposes_const_effect_routing() {
+    const OWNER: EffectOwner = Effect::RequestTick(true).owner();
+    assert_eq!(OWNER, EffectOwner::Host);
+    assert!(
+        Effect::ColumnResizeCancel {
+            gesture_id: 1,
+            col: ColId(0),
+            original_width_subpx: 100
+        }
+        .is_engine_effect()
+    );
+}
+
 #[cfg(feature = "serde")]
 mod snapshots {
     use super::*;
@@ -75,6 +89,36 @@ mod snapshots {
     }
     fn json<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
         serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap()
+    }
+    #[test]
+    fn v6_captures_only_manual_widths_on_both_hosts() {
+        let mut cols = columns();
+        cols[0].width = WidthPolicy::Auto {
+            fallback_subpx: 80 * PX,
+        };
+        let mut grid = GridEngine::new(cols.clone(), 20 * PX).unwrap();
+        let mut table = TableView::new(cols, 20 * PX).unwrap();
+        macro_rules! verify {
+            ($host:ident,$capture:ident,$apply:ident) => {{
+                let id = ColId(0);
+                $host.set_measured_column_width(id, 95 * PX).unwrap();
+                let saved = json(&$capture(&$host));
+                assert_eq!(saved.version, 6);
+                assert_eq!(saved.columns[0].manual_width_subpx, None);
+                $host.set_column_width(id, 125 * PX).unwrap();
+                $host.preview_column_width(id, 150 * PX).unwrap();
+                assert_eq!(
+                    $capture(&$host).columns[0].manual_width_subpx,
+                    Some(125 * PX)
+                );
+                $apply(&mut $host, &saved).unwrap();
+                assert_eq!($host.measured_column_width(id), Some(95 * PX));
+                assert_eq!($host.solved_columns().cols[0].width_subpx, 95 * PX);
+                assert_eq!($capture(&$host), saved);
+            }};
+        }
+        verify!(grid, capture_layout, apply_layout);
+        verify!(table, capture_table_layout, apply_table_layout);
     }
     #[test]
     fn v6_layout_round_trips_across_both_hosts() {
@@ -207,6 +251,46 @@ mod snapshots {
         g.set_group_by(vec![FieldId(0)]).unwrap();
         g.set_group_key_mode(GroupKeyMode::TypedExact);
         g
+    }
+    #[test]
+    fn hidden_disclosure_intent_round_trips_while_filtered() {
+        let rows = [0, 0, 1, 1];
+        let src = SliceSource::new(SourceId(1), 1, &rows, |v, _| CellValue::Int(*v));
+        let mut grid = grouped();
+        let mut effects = EffectQueue::new(16);
+        grid.set_group_by(vec![FieldId(0), FieldId(1)]).unwrap();
+        grid.set_filter_expr(Some(FilterExpr::Predicate {
+            field: FieldId(0),
+            op: FilterOp::Equals(TypedValueKey::Int(0)),
+        }));
+        grid.prepare(&src, &mut effects).unwrap();
+        let mut saved = capture_view_state(&grid).unwrap();
+        saved.collapsed_group_paths = vec![
+            vec![(0, SerializedGroupValue::Int(0))],
+            vec![
+                (0, SerializedGroupValue::Int(0)),
+                (1, SerializedGroupValue::Int(0)),
+            ],
+            vec![(0, SerializedGroupValue::Int(1))],
+        ];
+        apply_view_state(&mut grid, &saved).unwrap();
+        let epoch = grid.prepare(&src, &mut effects).unwrap().view_epoch();
+        assert_eq!(grid.group_cache_stats().collapsed, 1);
+        assert_eq!(capture_view_state(&grid).unwrap(), saved);
+        assert_eq!(
+            grid.prepare(&src, &mut effects).unwrap().view_epoch(),
+            epoch
+        );
+        let parent = grid
+            .find_group_by_path(&[(FieldId(0), GroupValue::Int(0))])
+            .unwrap();
+        grid.set_group_expanded(parent, true);
+        grid.set_filter_expr(None);
+        assert_eq!(
+            grid.prepare(&src, &mut effects).unwrap().data_row_count(),
+            0
+        );
+        assert_eq!(grid.group_cache_stats().collapsed, 2);
     }
     #[test]
     fn switching_sources_before_prepare_does_not_replay_bound_paths() {
@@ -411,12 +495,15 @@ mod snapshots {
                 collapsed_group_paths: vec![vec![(0, SerializedGroupValue::Int(0))]],
                 tree_expansion_overrides: vec![(7, false), (8, true)],
             };
+            g.set_tree_expansion_for_source(SourceId(1), TreeExpansionState::new(ExpandDepth::All));
             apply_view_state(&mut g, &saved).unwrap();
+            assert_eq!(g.staged_source_count(), 1);
             let mut portable = capture_layout(&g);
             portable.tree = layout().tree;
             apply_layout(&mut g, &portable).unwrap();
             if bound {
                 g.prepare(&b, &mut q).unwrap();
+                assert_eq!(g.staged_source_count(), 1);
                 let other = capture_view_state(&g).unwrap();
                 assert!(
                     other.collapsed_group_paths.is_empty()
@@ -425,6 +512,7 @@ mod snapshots {
                 assert_eq!((other.scroll_x_subpx, other.scroll_y_subpx), (0, 0));
             }
             g.prepare(&a, &mut q).unwrap();
+            assert_eq!(g.staged_source_count(), 0);
             assert_eq!(capture_view_state(&g).unwrap(), saved);
             assert_eq!(g.tree_expand_depth(), ExpandDepth::Levels(3));
             assert_eq!(

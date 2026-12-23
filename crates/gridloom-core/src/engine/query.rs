@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use super::GridEngine;
+use super::staging::StagedTreeIntent;
 
 use crate::dataset::{CommitContext, PrepareContext};
 use crate::edit::HistoryOwner;
@@ -34,12 +35,6 @@ impl core::ops::BitOrAssign for PrepareDirty {
         self.0 |= rhs.0;
     }
 }
-#[derive(Debug, Default)]
-pub(super) struct SavedPosition {
-    scroll: Option<(SubPx, SubPx)>,
-    base: Option<Vec<(OccurrenceId, bool)>>,
-}
-
 impl GridEngine {
     /// Replaces persisted base intent without writing into a temporary filter overlay.
     pub fn set_tree_base_overrides(
@@ -63,9 +58,18 @@ impl GridEngine {
         if self.dataset.source_id() == Some(source) {
             self.clear_group_expansion_overrides();
             self.scroll_to(x, y, crate::AnchorMode::Anchor);
+            if self.max_staged_sources() == 0 {
+                self.set_group_expansion_paths(paths.into_iter().map(|p| (p, false)));
+                return;
+            }
         }
-        self.groups.stage_paths(source, paths);
-        self.staged_positions.entry(source).or_default().scroll = Some((x, y));
+        if let Some(saved) = self.staging.touch(source) {
+            saved.group_paths = Some(
+                self.groups
+                    .collect_paths(paths.into_iter().map(|p| (p, false))),
+            );
+            saved.scroll = Some((x, y));
+        }
     }
 
     /// Restore only base disclosure intent, inheriting portable policy at prepare time.
@@ -74,16 +78,24 @@ impl GridEngine {
         source: SourceId,
         entries: impl IntoIterator<Item = (OccurrenceId, bool)>,
     ) {
+        if self.max_staged_sources() == 0 {
+            if self.dataset.source_id() == Some(source) {
+                self.set_tree_base_overrides(entries);
+            }
+            return;
+        }
         let base: Vec<_> = entries.into_iter().collect();
         if self.dataset.source_id() == Some(source) {
             self.set_tree_base_overrides(base.iter().copied());
         }
-        self.staged_positions.entry(source).or_default().base = Some(base);
+        if let Some(saved) = self.staging.touch(source) {
+            saved.tree = Some(StagedTreeIntent::BaseOverrides(base));
+        }
     }
 
     pub(super) fn cancel_saved_scroll(&mut self) {
         if let Some(prepared) = self.dataset.prepared()
-            && let Some(saved) = self.staged_positions.get_mut(&prepared.token().source)
+            && let Some(saved) = self.staging.get_mut(prepared.token().source)
         {
             saved.scroll = None;
         }
@@ -132,24 +144,42 @@ impl GridEngine {
         self.set_filter(filter);
         self.query.filter.as_ref().map(|(id, _)| *id)
     }
+    /// Replaces pending paths, reading at most the group budget (at least one entry).
+    /// Unresolved paths remain until matched, replaced, cleared or a source switch.
     pub fn set_group_expansion_paths(
         &mut self,
         entries: impl IntoIterator<Item = (Vec<(FieldId, GroupValue)>, bool)>,
     ) {
+        if let Some(saved) = self
+            .dataset
+            .source_id()
+            .and_then(|id| self.staging.get_mut(id))
+        {
+            saved.group_paths = None;
+        }
         self.groups.set_group_expansion_paths(entries);
-        if !self.groups.pending.is_empty() {
+        if self.groups.pending_dirty {
             self.dirty |= PrepareDirty::ORDER;
         }
     }
     pub fn find_group_by_path(&self, path: &[(FieldId, GroupValue)]) -> Option<GroupId> {
         self.groups.interner.find(path)
     }
+    /// Includes collapsed paths waiting for a filter or ancestor to reveal them.
     pub fn collapsed_group_paths(&self) -> Vec<Vec<(FieldId, GroupValue)>> {
         self.groups
             .expansion
             .collapsed
             .iter()
             .filter_map(|&id| self.group_path(id))
+            .filter(|path| !self.groups.pending.contains_key(path))
+            .chain(
+                self.groups
+                    .pending
+                    .iter()
+                    .filter(|(_, expanded)| !**expanded)
+                    .map(|(path, _)| path.clone()),
+            )
             .collect()
     }
     pub fn retain_group_expansion_overrides(
@@ -182,7 +212,9 @@ impl GridEngine {
         self.tree_expansion.default_depth()
     }
     pub fn set_tree_expansion_for_source(&mut self, source: SourceId, state: TreeExpansionState) {
-        self.staged_trees.insert(source, state);
+        if let Some(saved) = self.staging.touch(source) {
+            saved.tree = Some(StagedTreeIntent::Full(state));
+        }
     }
     pub fn retain_tree_expansion_overrides(
         &mut self,
@@ -292,14 +324,30 @@ impl GridEngine {
         self.groups.interner.set_pinned(id, pinned)
     }
 
+    fn update_group(&mut self, id: GroupId, expanded: bool) -> bool {
+        let removed = self
+            .dataset
+            .source_id()
+            .and_then(|id| self.staging.get_mut(id))
+            .and_then(|state| state.group_paths.as_mut())
+            .is_some_and(|paths| {
+                self.groups
+                    .interner
+                    .path(id)
+                    .is_some_and(|p| paths.remove(&p).is_some())
+            });
+        let changed = self.groups.set_expanded(id, expanded) || removed;
+        if changed {
+            self.dirty |= PrepareDirty::ORDER;
+        }
+        changed
+    }
     /// Records explicit expansion intent for a group in the current source's trie.
     pub fn set_group_expanded(&mut self, id: GroupId, expanded: bool) -> bool {
         if self.groups.interner.node(id).is_none() {
             return false;
         }
-        if self.groups.set_expanded(id, expanded) {
-            self.dirty |= PrepareDirty::ORDER;
-        }
+        self.update_group(id, expanded);
         true
     }
 
@@ -309,16 +357,18 @@ impl GridEngine {
 
     /// Restores one group to its default expanded state on the next prepare.
     pub fn clear_group_expansion_override(&mut self, id: GroupId) -> bool {
-        let changed = self.groups.set_expanded(id, true);
-        if changed {
-            self.dirty |= PrepareDirty::ORDER;
-        }
-        changed
+        self.update_group(id, true)
     }
 
     /// Restores all groups to their default expanded state on the next prepare.
     pub fn clear_group_expansion_overrides(&mut self) -> bool {
-        let changed = self.groups.clear_overrides();
+        let staged = self
+            .dataset
+            .source_id()
+            .and_then(|id| self.staging.get_mut(id))
+            .and_then(|state| state.group_paths.take());
+        let changed =
+            self.groups.clear_overrides() || staged.is_some_and(|paths| !paths.is_empty());
         if changed {
             self.dirty |= PrepareDirty::ORDER;
         }
@@ -507,30 +557,28 @@ impl GridEngine {
             }
         }
 
-        let mut candidate_expansion =
-            if let Some(state) = self.staged_trees.get(&source.source_id()) {
-                state.clone()
-            } else if source_changed {
-                TreeExpansionState::new(self.configured_expand_depth)
-                    .with_filter_expand_policy(self.tree_expansion.filter_expand_policy())
-            } else {
-                self.tree_expansion.clone()
-            };
         let id = source.source_id();
-        let base_changed = self.dataset.source_id() != Some(id)
-            && self
-                .staged_positions
-                .get(&id)
-                .and_then(|saved| saved.base.as_ref())
-                .is_some_and(|base| {
-                    candidate_expansion.replace_base_overrides(base.iter().copied())
-                });
-        let mut groups = self.groups.stage(id, source_changed);
-        let order_dirty = self.dirty.affects_order()
-            || base_changed
-            || self.staged_trees.contains_key(&id)
-            || !groups.pending.is_empty();
-        let pins = self.pins.candidate(id, source_changed);
+        let staged = self.staging.get(id);
+        let tree = staged.and_then(|s| s.tree.as_ref());
+        let mut candidate_expansion = match tree {
+            Some(StagedTreeIntent::Full(state)) => state.clone(),
+            _ if source_changed => TreeExpansionState::new(self.configured_expand_depth)
+                .with_filter_expand_policy(self.tree_expansion.filter_expand_policy()),
+            _ => self.tree_expansion.clone(),
+        };
+        let tree_dirty = match tree {
+            Some(StagedTreeIntent::Full(_)) => true,
+            // A bound restore already applied the base. Preserve any subsequent user changes.
+            Some(StagedTreeIntent::BaseOverrides(base)) if self.dataset.source_id() != Some(id) => {
+                candidate_expansion.replace_base_overrides(base.iter().copied())
+            }
+            _ => false,
+        };
+        let mut groups = self
+            .groups
+            .stage(source_changed, staged.and_then(|s| s.group_paths.as_ref()));
+        let order_dirty = self.dirty.affects_order() || tree_dirty || groups.pending_dirty;
+        let pins = self.pins.candidate(staged, source_changed);
         let next_frame_id = self.frame_id.saturating_add(1);
         let candidate = self.dataset.build_prepare_candidate(
             source,
@@ -547,6 +595,7 @@ impl GridEngine {
                 next_frame_id,
                 scroll_y: self.view.viewport.scroll_y,
                 viewport: self.anchor_viewport(),
+                heights: staged.and_then(|s| s.heights.as_ref()),
                 pinned_rows: [&pins[0], &pins[1]],
             },
         )?;
@@ -563,10 +612,15 @@ impl GridEngine {
             self.view.viewport.scroll_x = SubPx::ZERO;
             self.view.viewport.scroll_y = SubPx::ZERO;
         }
-        groups.pending.clear();
+        groups.pending_dirty = false;
         self.groups = groups;
-        self.pins.commit(id, source_changed);
-        self.staged_trees.remove(&id);
+        let mut staged = self.staging.take(id).unwrap_or_default();
+        if self.dataset.source_id().is_none() {
+            self.staging.finish_binding();
+        }
+        let heights = staged.heights.take();
+        let restored = staged.scroll;
+        self.pins.commit(staged, source_changed);
         self.interaction
             .bind_source(source.source_id(), source.version_scope());
         candidate_expansion.clear_visible_toggle_cache();
@@ -585,6 +639,7 @@ impl GridEngine {
             .map(|e| (e.session_id, e.origin.occurrence));
         self.interaction.selection.focus = self.dataset.commit_prepared(
             candidate,
+            heights,
             source,
             CommitContext {
                 anchor_mode: self.anchor_mode,
@@ -595,10 +650,6 @@ impl GridEngine {
             },
             &mut self.view.viewport.scroll_y,
         );
-        let restored = self
-            .staged_positions
-            .remove(&id)
-            .and_then(|saved| saved.scroll);
         if let Some((x, y)) = restored {
             self.anchor_mode = crate::AnchorMode::Anchor;
             self.view.viewport.scroll_x = x;

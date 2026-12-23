@@ -14,9 +14,10 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 pub(crate) use anchor::AnchorViewport;
-use anchor::{CapturedAnchor, resolve_for_height, resolve_in_previous};
+use anchor::{CapturedAnchor, resolve_in_previous};
 
 use crate::axis::{AnchorMode, HeightMutationStatus, RowAxis, RowMeasurementStore};
+use crate::engine::staging::SourceStagingTable;
 use crate::error::{GridError, OverflowError, PlanError};
 use crate::geometry::VerticalLayout;
 use crate::group::GroupInterner;
@@ -36,34 +37,44 @@ pub(crate) const DEFAULT_PAGE_IN_FLIGHT: usize = 16;
 
 /// Pre-binding state before the first [`DataSource`] is prepared.
 ///
-/// Partitions source-scoped overrides and measurement keys by [`SourceId`] so pre-bind
-/// registrations for two different sources can never overwrite each other, while maintaining
-/// exact precedence (`source override > generic override > source measurement > default`)
-/// and per-source clearing of generic overrides.
+/// Generic overrides live here. The shared staging table owns per-source heights and
+/// exclusions. Precedence is source override, generic override, measurement, default.
 #[derive(Debug)]
 pub(crate) struct UnboundDatasetState {
     default_row_height_subpx: u32,
     empty_axis: RowAxis,
     pending_default_overrides: BTreeMap<MeasureTarget, u32>,
-    cleared_default_overrides_by_source: BTreeMap<SourceId, BTreeSet<MeasureTarget>>,
-    pending_by_source: BTreeMap<SourceId, RowMeasurementStore>,
     max_measured_entries: Option<usize>,
     page_tracker: PageRequestTracker,
 }
 
+#[derive(Debug)]
+pub(crate) struct PendingHeights {
+    store: RowMeasurementStore,
+    cleared: BTreeSet<MeasureTarget>,
+}
 impl UnboundDatasetState {
-    fn pending_store(&mut self, source: SourceId) -> &mut RowMeasurementStore {
-        self.pending_by_source.entry(source).or_insert_with(|| {
-            measurement_store(self.default_row_height_subpx, self.max_measured_entries)
-        })
+    fn empty_heights(&self) -> PendingHeights {
+        PendingHeights {
+            store: measurement_store(self.default_row_height_subpx, self.max_measured_entries),
+            cleared: BTreeSet::new(),
+        }
     }
-
-    fn active_heights_for(
+    fn pending<'a>(
         &self,
+        staging: &'a mut SourceStagingTable,
         source: SourceId,
-    ) -> impl Iterator<Item = (MeasureTarget, u32)> + '_ {
-        let cleared = self.cleared_default_overrides_by_source.get(&source);
-        let store = self.pending_by_source.get(&source);
+    ) -> Option<&'a mut PendingHeights> {
+        let state = staging.touch(source)?;
+        Some(state.heights.get_or_insert_with(|| self.empty_heights()))
+    }
+    fn active_heights_for<'a>(
+        &'a self,
+        source: SourceId,
+        pending: Option<&'a PendingHeights>,
+    ) -> impl Iterator<Item = (MeasureTarget, u32)> + 'a {
+        let cleared = pending.map(|p| &p.cleared);
+        let store = pending.map(|p| &p.store);
         let generic =
             self.pending_default_overrides
                 .iter()
@@ -82,17 +93,14 @@ impl UnboundDatasetState {
         scoped.chain(generic)
     }
 
-    fn take_measurements_for(&mut self, source: SourceId) -> RowMeasurementStore {
-        let default_h = self.default_row_height_subpx;
-        let cleared = self.cleared_default_overrides_by_source.remove(&source);
-        let mut store = self
-            .pending_by_source
-            .remove(&source)
-            .unwrap_or_else(|| measurement_store(default_h, self.max_measured_entries));
+    fn take_measurements_for(
+        &mut self,
+        source: SourceId,
+        pending: Option<PendingHeights>,
+    ) -> RowMeasurementStore {
+        let PendingHeights { mut store, cleared } = pending.unwrap_or_else(|| self.empty_heights());
         for (target, height) in core::mem::take(&mut self.pending_default_overrides) {
-            if !cleared.as_ref().is_some_and(|set| set.contains(&target))
-                && !store.has_override_for(target)
-            {
+            if !cleared.contains(&target) && !store.has_override_for(target) {
                 let _ = store.set_override(target, height);
             }
         }
@@ -249,6 +257,7 @@ pub(crate) struct PrepareContext<'a> {
     pub(crate) next_frame_id: u64,
     pub(crate) scroll_y: SubPx,
     pub(crate) viewport: AnchorViewport,
+    pub(crate) heights: Option<&'a PendingHeights>,
     pub(crate) pinned_rows: [&'a [PinnedRowSpec]; 2],
 }
 
@@ -299,8 +308,6 @@ impl BoundDataset {
             default_row_height_subpx,
             empty_axis,
             pending_default_overrides: BTreeMap::new(),
-            cleared_default_overrides_by_source: BTreeMap::new(),
-            pending_by_source: BTreeMap::new(),
             max_measured_entries: None,
             page_tracker: PageRequestTracker::new(DEFAULT_PAGE_IN_FLIGHT),
         })))
@@ -479,7 +486,7 @@ impl BoundDataset {
                     &prepared,
                     Some(source),
                     default_h,
-                    u.active_heights_for(incoming_source),
+                    u.active_heights_for(incoming_source, ctx.heights),
                 )?,
                 Self::Bound(b) => build_axes_for_view(
                     &prepared,
@@ -518,6 +525,7 @@ impl BoundDataset {
     pub(crate) fn commit_prepared(
         &mut self,
         candidate: PreparedCandidate,
+        heights: Option<PendingHeights>,
         source: &dyn DataSource,
         ctx: CommitContext<'_>,
         scroll_y: &mut SubPx,
@@ -576,7 +584,8 @@ impl BoundDataset {
                     b
                 }
                 Self::Unbound(unbound) => {
-                    let measurements = unbound.take_measurements_for(candidate.incoming_source);
+                    let measurements =
+                        unbound.take_measurements_for(candidate.incoming_source, heights);
                     let mut page_tracker = core::mem::replace(
                         &mut unbound.page_tracker,
                         PageRequestTracker::new(DEFAULT_PAGE_IN_FLIGHT),

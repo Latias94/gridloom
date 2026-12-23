@@ -104,7 +104,12 @@ impl ViewportLayoutKernel {
             &state.header_groups,
             self.viewport.width_subpx,
             policy,
-            &ColumnLayoutState::effective_overrides(&widths, None),
+            &ColumnLayoutState::effective_overrides(
+                &columns,
+                &widths,
+                &state.measured_widths,
+                None,
+            ),
         )?;
         Ok(Some(Candidate {
             columns,

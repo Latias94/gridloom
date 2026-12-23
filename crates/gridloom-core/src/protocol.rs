@@ -447,6 +447,54 @@ pub enum Effect {
     InvalidateSourceCache,
 }
 
+/// Destination for an effect produced by the interaction reducer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EffectOwner {
+    /// Route to [`GridEngine::apply_grid_effect`](crate::GridEngine::apply_grid_effect).
+    Engine,
+    /// Handle in the adapter, editor, or backend.
+    Host,
+}
+impl Effect {
+    /// Classifies routing independently of token freshness or whether the effect changes state.
+    pub const fn owner(self) -> EffectOwner {
+        match self {
+            Self::ColumnResizePreview { .. }
+            | Self::ColumnResizeCommit { .. }
+            | Self::ColumnResizeCancel { .. }
+            | Self::EnsureCellVisible { .. }
+            | Self::SetExpanded { .. }
+            | Self::ToggleSort { .. }
+            | Self::ToggleExpand { .. }
+            | Self::SetGroupExpanded { .. } => EffectOwner::Engine,
+            Self::NeedsRedraw
+            | Self::CapturePointer(..)
+            | Self::ReleasePointer(..)
+            | Self::RequestTick(..)
+            | Self::CursorChanged(..)
+            | Self::ScrollBy { .. }
+            | Self::BeginEditOverlay { .. }
+            | Self::CloseEditOverlay { .. }
+            | Self::RequestValidation { .. }
+            | Self::ApplyWrite { .. }
+            | Self::RequestClipboardCopy { .. }
+            | Self::RequestClipboardCut
+            | Self::RequestClipboardPaste
+            | Self::WriteSettled { .. }
+            | Self::HistoryBarrier { .. }
+            | Self::HostUndoRequest
+            | Self::HostRedoRequest
+            | Self::HistoryConflict(..)
+            | Self::AtomicWriteViolated { .. }
+            | Self::InvalidateSourceCache => EffectOwner::Host,
+        }
+    }
+    /// Whether this effect should be routed to the engine.
+    pub const fn is_engine_effect(self) -> bool {
+        matches!(self.owner(), EffectOwner::Engine)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectQueue {
     max_capacity: usize,

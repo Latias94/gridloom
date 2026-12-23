@@ -155,7 +155,8 @@ impl GridEngine {
     /// Heights evicted by a lower cap revert to their fallback on the next [`Self::prepare`].
     /// `None` leaves the cache unbounded; `Some(0)` disables measurement registration.
     pub fn set_max_measured_entries(&mut self, max: Option<usize>) {
-        self.dataset.set_max_measured_entries(max);
+        self.dataset
+            .set_max_measured_entries(max, &mut self.staging);
     }
 
     /// Configures the row measurement cache limit, retained across source switches.
@@ -220,6 +221,7 @@ impl GridEngine {
         (
             &mut self.dataset,
             HeightContext {
+                staging: &mut self.staging,
                 groups,
                 mode: self.anchor_mode,
                 layout: &mut self.view.vertical,

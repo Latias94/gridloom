@@ -10,8 +10,7 @@ mod navigation;
 mod pins;
 mod query;
 mod selection;
-use crate::SourceId;
-use alloc::collections::BTreeMap;
+pub(crate) mod staging;
 use pins::PinnedAndResidentState;
 use query::PrepareDirty;
 
@@ -38,8 +37,8 @@ use crate::interaction::{
     DirtyFlags, Effect, EffectQueue, HitHint, Input, InteractionState, ReduceContext,
 };
 use crate::layout_state::{
-    ColumnLayoutState, LayoutMutation, ViewportLayoutKernel, next_view_instance_id,
-    validate_hit_against_prepared,
+    ColumnLayoutState, LayoutMutation, MeasuredWidthEdit, ViewportLayoutKernel,
+    next_view_instance_id, validate_hit_against_prepared,
 };
 use crate::pipeline::{PreparedView, RemoteTreeBudgets, ViewEpochs};
 use crate::plan::{PageRequestTracker, QuerySpec};
@@ -64,8 +63,7 @@ pub struct GridEngine {
     configured_expand_depth: ExpandDepth,
     tree_expansion: TreeExpansionState,
     groups: GroupState,
-    staged_trees: BTreeMap<SourceId, TreeExpansionState>,
-    staged_positions: BTreeMap<SourceId, query::SavedPosition>,
+    staging: staging::SourceStagingTable,
     last_filter_id: u64,
     remote_tree_budgets: RemoteTreeBudgets,
 
@@ -73,7 +71,7 @@ pub struct GridEngine {
     anchor_mode: AnchorMode,
 
     pins: PinnedAndResidentState,
-    cancelled_gesture: crate::gesture::GestureFsm,
+    cancelled_gestures: Vec<crate::gesture::GestureFsm>,
     resize_handle_half_width_subpx: u32,
     drag_scroll_config: crate::DragScrollConfig,
     interaction: InteractionState,
@@ -94,6 +92,16 @@ impl GridEngine {
     /// Takes a verified reply by transaction ID. Only the last 256 undrained replies are kept.
     pub fn take_write_settlement(&mut self, tx_id: crate::TxId) -> Option<crate::WriteSettlement> {
         self.interaction.take_write_settlement(tx_id)
+    }
+
+    /// Undrained settlements evicted since the last take or source reset.
+    pub fn dropped_write_settlements(&self) -> u64 {
+        self.interaction.dropped_write_settlements()
+    }
+
+    /// Returns the eviction count and resets it without draining retained settlements.
+    pub fn take_dropped_write_settlements(&mut self) -> u64 {
+        self.interaction.take_dropped_write_settlements()
     }
 
     /// Removes all retained settlements in reply order, oldest first.
@@ -119,8 +127,7 @@ impl GridEngine {
             configured_expand_depth: ExpandDepth::None,
             tree_expansion: TreeExpansionState::default(),
             groups: GroupState::default(),
-            staged_trees: BTreeMap::new(),
-            staged_positions: BTreeMap::new(),
+            staging: staging::SourceStagingTable::default(),
             last_filter_id: 0,
             remote_tree_budgets: RemoteTreeBudgets::default(),
 
@@ -128,7 +135,7 @@ impl GridEngine {
             anchor_mode: AnchorMode::Anchor,
 
             pins: PinnedAndResidentState::default(),
-            cancelled_gesture: crate::gesture::GestureFsm::Idle,
+            cancelled_gestures: Vec::new(),
             resize_handle_half_width_subpx: DEFAULT_HANDLE_HALF_WIDTH_SUBPX,
             interaction: InteractionState::new_for_engine(
                 HistoryOwner::Host,
@@ -427,6 +434,7 @@ impl GridEngine {
                 next.columns.bump_layout_epoch();
             }
             let ctx = crate::dataset::HeightContext {
+                staging: &mut self.staging,
                 groups: self.dataset.prepared().map(|_| &self.groups.interner),
                 mode: if options.explicit_y {
                     AnchorMode::ExplicitJump
@@ -445,7 +453,8 @@ impl GridEngine {
         self.driving_signature = signature;
         self.frame_id = self.frame_id.saturating_add(1);
         if cancel && self.interaction.gesture != crate::gesture::GestureFsm::Idle {
-            self.cancelled_gesture = core::mem::take(&mut self.interaction.gesture);
+            self.cancelled_gestures
+                .push(core::mem::take(&mut self.interaction.gesture));
         }
         if mutation.order_changed {
             self.interaction.clear_pending_nav_focus();
@@ -461,11 +470,36 @@ impl GridEngine {
     /// Delivers pointer release and tick cancellation after a direction or pin-layout change.
     /// The next [`Self::reduce`] also delivers them if the host has not flushed them yet.
     pub fn flush_layout_effects(&mut self, effects: &mut EffectQueue) -> Result<(), CapacityError> {
-        if self.cancelled_gesture != crate::gesture::GestureFsm::Idle {
-            let mut staged = crate::gesture::StagedEffects::from([Effect::NeedsRedraw]);
-            self.cancelled_gesture.stage_release(&mut staged);
-            effects.try_push_slice(staged.as_slice())?;
-            self.cancelled_gesture = crate::gesture::GestureFsm::Idle;
+        self.append_layout_effects(effects)?;
+        self.cancelled_gestures.clear();
+        Ok(())
+    }
+
+    // Retain the queue until the enclosing operation has also committed.
+    fn append_layout_effects(&self, effects: &mut EffectQueue) -> Result<(), CapacityError> {
+        if self.cancelled_gestures.is_empty() {
+            return Ok(());
+        }
+        let releases = self.cancelled_gestures.iter().map(|gesture| {
+            let mut batch = crate::gesture::StagedEffects::from([]);
+            gesture.stage_release(&mut batch);
+            batch
+        });
+        let required = 1 + releases
+            .clone()
+            .map(|batch| batch.as_slice().len())
+            .sum::<usize>();
+        let available = effects.remaining();
+        if required > available {
+            return Err(CapacityError {
+                kind: crate::CapacityKind::Effects,
+                required,
+                available,
+            });
+        }
+        effects.try_push_slice(&[Effect::NeedsRedraw])?;
+        for batch in releases {
+            effects.try_push_slice(batch.as_slice())?;
         }
         Ok(())
     }
@@ -592,12 +626,57 @@ impl GridEngine {
         Ok(true)
     }
 
+    /// Last host measurement in subpixels, including values hidden by manual widths.
+    pub fn measured_column_width(&self, col_id: ColId) -> Option<u32> {
+        self.view.columns.measured_width(col_id)
+    }
+
+    /// Stores a transient `WidthPolicy::Auto` measurement. Unknown IDs and zero widths are invalid.
+    /// Other policies ignore measurements. Returns true only for a change to the
+    /// displayed layout. Shadowed measurements remain available after the override ends.
+    pub fn set_measured_column_width(
+        &mut self,
+        col_id: ColId,
+        width_subpx: u32,
+    ) -> Result<bool, GridError> {
+        self.edit_measured_widths(MeasuredWidthEdit::Set(col_id, width_subpx))
+    }
+    /// Removes a measurement, returning whether it existed. Unknown IDs are invalid.
+    pub fn clear_measured_column_width(&mut self, col_id: ColId) -> Result<bool, GridError> {
+        let present = self.measured_column_width(col_id).is_some();
+        self.edit_measured_widths(MeasuredWidthEdit::Clear(col_id))?;
+        Ok(present)
+    }
+    /// Clears all transient width measurements in one layout transaction.
+    pub fn clear_measured_column_widths(&mut self) -> Result<usize, GridError> {
+        let count = self.view.columns.measured_count();
+        self.edit_measured_widths(MeasuredWidthEdit::ClearAll)?;
+        Ok(count)
+    }
+    fn edit_measured_widths(&mut self, edit: MeasuredWidthEdit) -> Result<bool, GridError> {
+        let Some((next, mutation)) = self.view.prepare_measurement(edit)? else {
+            return Ok(false);
+        };
+        let changed = next.columns.solved_columns() != self.solved_columns();
+        if mutation.layout_changed {
+            self.commit_layout(next, mutation, LayoutOptions::default())?;
+            if let crate::GestureFsm::ResizingCol { layout_epoch, .. } =
+                &mut self.interaction.gesture
+            {
+                *layout_epoch = self.view.columns.layout_epoch();
+            }
+        } else {
+            self.view = next;
+        }
+        Ok(changed)
+    }
+
     /// Commits a manual width override for a column and re-solves column layout.
     pub fn set_column_width(&mut self, col_id: ColId, width_subpx: u32) -> Result<(), GridError> {
         self.mutate_columns(|layout, width| layout.commit_width(col_id, width_subpx, width))
     }
 
-    /// Clears any manual width override for a column and restores its `WidthPolicy`.
+    /// Clears any manual width override for a column and restores its measured or intrinsic width.
     pub fn clear_column_width(&mut self, col_id: ColId) -> Result<(), GridError> {
         self.mutate_columns(|layout, width| layout.clear_width(col_id, width))
     }
@@ -778,8 +857,7 @@ impl GridEngine {
             return Ok(DirtyFlags::NONE);
         }
         let effect_checkpoint = effects.as_slice().len();
-        let cancelled = self.cancelled_gesture;
-        self.flush_layout_effects(effects)?;
+        self.append_layout_effects(effects)?;
         let (center_x0_subpx, center_x1_subpx) = self
             .view
             .columns
@@ -875,10 +953,10 @@ impl GridEngine {
             Ok(dirty) => dirty,
             Err(err) => {
                 effects.truncate(effect_checkpoint);
-                self.cancelled_gesture = cancelled;
                 return Err(err);
             }
         };
+        self.cancelled_gestures.clear();
         let valid_hit = match hit {
             HitHint::Cell {
                 token,
@@ -922,10 +1000,6 @@ impl GridEngine {
     /// Returns false for stale or host-owned effects and for cells already in view.
     pub fn apply_grid_effect(&mut self, effect: Effect) -> Result<bool, GridError> {
         match effect {
-            Effect::ScrollBy { dx_subpx, dy_subpx } => {
-                self.scroll_by(dx_subpx, dy_subpx);
-                Ok(true)
-            }
             Effect::ToggleSort {
                 source,
                 col,
@@ -1020,5 +1094,63 @@ impl GridEngine {
             }
             _ => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CursorHint, GestureFsm, PointerId, SourceId};
+    #[test]
+    fn queued_cancellations_preflight_the_whole_batch() {
+        let mut g = GridEngine::new(Vec::new(), 20).unwrap();
+        // The public reducer normally flushes prior releases on the next input.
+        // Interrupt successive gestures directly to exercise multiple outstanding releases.
+        for n in 1..=8 {
+            g.interaction.gesture = GestureFsm::PressingHeader {
+                source: SourceId(1),
+                pointer: PointerId(n),
+                col: ColId(1),
+                display_col: 0,
+                start_x_subpx: 0,
+                additive: false,
+            };
+            g.set_columns(Vec::new()).unwrap();
+        }
+        let mut q = EffectQueue::new(17);
+        q.try_push_slice(&[Effect::HostUndoRequest]).unwrap();
+        let before = q.clone();
+        let err = g.flush_layout_effects(&mut q).unwrap_err();
+        assert_eq!((err.required, err.available), (17, 16));
+        assert_eq!(q, before);
+        q.clear();
+        let input = Input::PointerDown {
+            pointer: PointerId(9),
+            x_subpx: 0,
+            y_subpx: 0,
+            modifiers: crate::Modifiers::NONE,
+            button: crate::PointerButton::Primary,
+            click_count: 1,
+        };
+        let hit = HitHint::ResizeHandle {
+            token: g.current_token(),
+            col_id: ColId(1),
+            pin: PinZone::Center,
+            edge: crate::ResizeEdge::Right,
+            current_width_subpx: 80,
+        };
+        let err = g.reduce(input, hit, &mut q).unwrap_err();
+        assert_eq!((err.required, err.available), (2, 0));
+        assert_eq!(q.as_slice(), []);
+        g.flush_layout_effects(&mut q).unwrap();
+        let mut expected = alloc::vec![Effect::NeedsRedraw];
+        for n in 1..=8 {
+            expected.extend([
+                Effect::ReleasePointer(PointerId(n)),
+                Effect::CursorChanged(CursorHint::Default),
+            ]);
+        }
+        assert_eq!(q.as_slice(), expected);
+        assert_eq!(g.cancelled_gestures, []);
     }
 }
