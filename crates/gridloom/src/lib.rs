@@ -107,33 +107,15 @@ pub mod layout_config;
 pub mod sources;
 
 #[cfg(feature = "serde")]
-pub use layout_config::{
-    ColumnLayoutEntry, LAYOUT_SNAPSHOT_VERSION, LayoutSnapshot, SerializedGroupSortPolicy,
-    SerializedLayoutDirection, SerializedMissingOrder, SerializedNullOrder, SerializedPinZone,
-    SerializedSortDirection, SerializedTextCollation, SortLayoutEntry, apply_layout,
-    capture_layout,
-};
-pub use sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
+pub use layout_config::*;
+pub use sources::{DuplicateRowIdError, OwnedTableSource, OwnedTreeSource, SliceSource};
 
-/// Common types needed by most `gridloom` consumers.
+/// Core types and host adapters, including snapshots when the serde feature is enabled.
 pub mod prelude {
-    pub use crate::sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
-    pub use gridloom_core::{
-        Aggregation, AnchorMode, CellPatch, CellRange, CellValue, ChildPresence, ColId, ColumnDef,
-        ColumnFacets, ColumnFlags, ColumnGroup, ColumnGroupChild, CommittedPatch, CustomFilterId,
-        DataSource, DisplayKey, DragScrollConfig, DuplicateTargetPolicy, EditSessionId, Effect,
-        EffectQueue, ExpandDepth, FacetOrder, FieldId, FilterExpandPolicy, FilterExpr, FilterId,
-        FilterOp, FrameBuffers, GridEngine, GridError, GridViewSnapshot, GroupId, GroupSortPolicy,
-        GroupValue, HeaderId, HeightMutationStatus, HistoryBudget, HistoryOwner,
-        HistoryRecordOutcome, HitHint, HitTarget, Input, KeyCode, LayoutDirection, Modifiers,
-        NumericBound, OccurrenceId, OwnedValue, ParentMatchPolicy, PinDemotionPolicy, PinZone,
-        PinnedRowSpec, PointerButton, PointerId, QuerySpec, Read, RecordVersion, ResizeEdge, RowId,
-        SUBPX_PER_PX, ScaleQ16, SettlementOutcome, SortDirection, SortKeySpec, SortSpec, SourceId,
-        SubPx, SubtreeSelectionScope, SummaryId, SyntheticRowPastePolicy, TableView,
-        TreeDisclosureMetrics, TreeTopologySource, TsvDialect, TxId, TypedValueKey, VersionScope,
-        VerticalBand, VerticalLayout, ViewRank, Viewport, WidthPolicy, WriteOriginKind,
-        WriteOutcome, WriteSettlement, compute_column_facets, tree_disclosure_rect,
-    };
+    #[cfg(feature = "serde")]
+    pub use crate::layout_config::*;
+    pub use crate::sources::{DuplicateRowIdError, OwnedTableSource, OwnedTreeSource, SliceSource};
+    pub use gridloom_core::*;
 }
 
 #[cfg(test)]

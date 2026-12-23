@@ -292,9 +292,15 @@ impl GridEngine {
     }
     /// FNV-1a over little-endian column IDs and solved subpixel widths in display order.
     pub fn height_driving_width_signature(&self) -> u64 {
+        Self::driving_width_signature(self.columns(), self.solved_columns())
+    }
+    pub(super) fn driving_width_signature(
+        columns: &[crate::ColumnDef],
+        solved: &crate::SolvedColumns,
+    ) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for col in &self.solved_columns().cols {
-            if self.columns()[col.schema_index]
+        for col in &solved.cols {
+            if columns[col.schema_index]
                 .flags
                 .contains(ColumnFlags::HEIGHT_DRIVING)
             {
@@ -329,13 +335,20 @@ impl GridEngine {
         &mut self,
         source: Option<&dyn DataSource>,
     ) -> Result<(), GridError> {
-        if let Some(previous) = self.driving_signature {
-            let next = self.height_driving_width_signature();
-            if previous != next {
-                let (dataset, ctx) = self.height_context();
-                dataset.retain_heights(source, Retention::Measurements(&mut |_, _| false), ctx)?;
-                self.driving_signature = Some(next);
-            }
+        if self.driving_signature.is_some() {
+            self.invalidate_for_signature(self.height_driving_width_signature(), source)?;
+        }
+        Ok(())
+    }
+    pub(super) fn invalidate_for_signature(
+        &mut self,
+        next: u64,
+        source: Option<&dyn DataSource>,
+    ) -> Result<(), GridError> {
+        if self.driving_signature != Some(next) {
+            let (dataset, ctx) = self.height_context();
+            dataset.retain_heights(source, Retention::Measurements(&mut |_, _| false), ctx)?;
+            self.driving_signature = Some(next);
         }
         Ok(())
     }

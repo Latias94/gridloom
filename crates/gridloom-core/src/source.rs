@@ -251,16 +251,15 @@ impl Hash for NumericBound {
     }
 }
 
-/// A grouping key with one representation per mathematical number.
-/// Use [`Self::from_cell`] to canonicalize numeric cells before grouping.
+/// A grouping key. [`Self::from_cell`] coalesces equivalent numeric cells, while
+/// [`Self::from_cell_typed_exact`] keeps numeric types and the sign of zero distinct.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GroupValue {
     Null,
     Bool(bool),
     Int(i64),
-    #[non_exhaustive]
     UInt(u64),
-    #[non_exhaustive]
+    /// Raw IEEE 754 bits, preserved across saved group paths.
     Float(u64),
     NaN,
     Text(Box<str>),
@@ -542,7 +541,8 @@ pub trait BatchSink {
     fn on_column(&mut self, field: FieldId, start_row: u64, slice: ColumnSlice<'_>);
 }
 
-/// Optional columnar scan extension discovered via [`DataSource::batch_source`].
+/// Optional bulk-read adapter hook for host caches and renderers, discovered
+/// via [`DataSource::batch_source`]. Core `prepare` does not invoke this hook.
 pub trait BatchSource {
     fn scan_range(&self, start_row: u64, len: u32, fields: &[FieldId], sink: &mut dyn BatchSink);
 }

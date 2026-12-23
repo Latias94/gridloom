@@ -1,7 +1,7 @@
-use super::{AnchorViewport, GridEngine, LayoutMutation};
+use super::{AnchorViewport, GridEngine};
 use crate::{
-    AnchorMode, ColId, DataSource, GridError, HorizontalAnchorMode, PinZone, PinnedRowSpec,
-    PlanError, RowAxis, SubPx, VerticalBand, ViewRank, Viewport,
+    AnchorMode, ColId, DataSource, GridError, HorizontalAnchorMode, PinnedRowSpec, PlanError,
+    RowAxis, SubPx, VerticalBand, ViewRank, Viewport,
 };
 
 impl GridEngine {
@@ -31,34 +31,14 @@ impl GridEngine {
             }
             return Ok(());
         }
-        let width_changed = viewport.width_subpx != self.view.viewport.width_subpx;
-        let direction_changed = viewport.direction != self.view.viewport.direction;
         let explicit_scroll_x = viewport.scroll_x != self.view.viewport.scroll_x;
         let explicit_scroll_y = viewport.scroll_y != self.view.viewport.scroll_y;
-        let layout_changed = width_changed
-            || viewport.height_subpx != self.view.viewport.height_subpx
-            || viewport.scale != self.view.viewport.scale
-            || viewport.header_row_height_subpx != self.view.viewport.header_row_height_subpx;
-        let mut mutation = if width_changed {
-            self.view
-                .columns
-                .on_viewport_width_changed(viewport.width_subpx)?
-        } else {
-            LayoutMutation::default()
-        };
-        if direction_changed && !mutation.order_changed {
-            self.view.columns.bump_col_order_epoch();
-            mutation.order_changed = true;
-        } else if layout_changed && !mutation.layout_changed {
-            self.view.columns.bump_layout_epoch();
+        let mutation = self.view.update_viewport(viewport)?;
+        if explicit_scroll_y || explicit_scroll_x {
+            self.cancel_saved_scroll();
         }
-        self.view.viewport = viewport;
         self.finish_layout_mutation(mutation);
         self.invalidate_driving_widths_with_lease(source)?;
-        if explicit_scroll_x {
-            self.view.viewport.scroll_x = viewport.scroll_x;
-            self.clamp_scroll();
-        }
         if explicit_scroll_y {
             self.dataset.clear_pending_height_anchor();
         }
@@ -97,6 +77,7 @@ impl GridEngine {
         mode: Option<AnchorMode>,
         source: Option<&dyn DataSource>,
     ) {
+        self.cancel_saved_scroll();
         let previous = self.view.viewport;
         if let Some(mode) = mode {
             self.anchor_mode = mode;
@@ -209,19 +190,8 @@ impl GridEngine {
         current_scroll_x: SubPx,
         viewport_width_subpx: u32,
     ) -> Option<SubPx> {
-        let cols = self.solved_columns();
-        let index = cols.col_index_by_id(col_id)?;
-        let window = cols.center_window(viewport_width_subpx);
-        let max = cols.center_width.0.saturating_sub(window);
-        let current = current_scroll_x.0.min(max);
-        if cols.cols[index].effective_pin != PinZone::Center {
-            return Some(SubPx(current));
-        }
-        let start = cols.edges[index] - cols.left_width.0;
-        let end = cols.edges[index + 1] - cols.left_width.0;
-        Some(SubPx(
-            current.max(end.saturating_sub(window)).min(start).min(max),
-        ))
+        self.view
+            .reveal_column_scroll_offset(col_id, current_scroll_x, viewport_width_subpx)
     }
 
     /// Move by a body page measured from the row's leading edge. A nonzero page

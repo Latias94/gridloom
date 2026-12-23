@@ -162,7 +162,7 @@ pub use interaction::{
     CursorHint, DirtyFlags, Effect, EffectQueue, GestureFsm, HitHint, Input, InteractionState,
     KeyCode, Modifiers, PointerButton, ReduceContext, WheelUnit,
 };
-pub use layout_state::HorizontalAnchorMode;
+pub use layout_state::{ColumnLayoutItemPatch, ColumnLayoutPatch, HorizontalAnchorMode};
 pub use pipeline::{
     DirectMatch, PinnedRowSpec, PreparedRowInfo, PreparedView, RemoteTreeBudgets,
     RemoteTreeSegment, ViewEpochs, prepare_view, prepare_view_with_budgets,

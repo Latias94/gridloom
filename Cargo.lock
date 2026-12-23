@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "gridloom"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gridloom-core",
  "proptest",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "gridloom-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "gridloom",
@@ -288,14 +288,14 @@ dependencies = [
 
 [[package]]
 name = "gridloom-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "gridloom-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gridloom",
  "gridloom-core",

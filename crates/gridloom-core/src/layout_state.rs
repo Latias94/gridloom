@@ -27,6 +27,9 @@ use crate::plan::{QuerySpec, SortKeySpec};
 use crate::source::DataSource;
 use crate::units::{LayoutDirection, PinZone, SortDirection, SubPx, VerticalBand};
 
+mod patch;
+pub use patch::{ColumnLayoutItemPatch, ColumnLayoutPatch};
+
 pub(crate) const DEFAULT_MIN_CENTER_SUBPX: u64 = 120 * crate::units::SUBPX_PER_PX as u64;
 
 /// Assigns a process-unique non-zero instance ID for [`FrameToken`](crate::id::FrameToken).
@@ -237,20 +240,103 @@ impl ViewportLayoutKernel {
         apply: impl FnOnce(&mut ColumnLayoutState, u32) -> Result<LayoutMutation, GridError>,
     ) -> Result<LayoutMutation, GridError> {
         let anchor = self.capture_horizontal_anchor();
-        let mut mutation = apply(&mut self.columns, self.viewport.width_subpx)?;
+        let mutation = apply(&mut self.columns, self.viewport.width_subpx)?;
+        Ok(self.restore_anchor(anchor, mutation))
+    }
+
+    fn restore_anchor(
+        &self,
+        anchor: Option<(ColId, u64)>,
+        mut mutation: LayoutMutation,
+    ) -> LayoutMutation {
         if mutation.layout_changed
             && let Some(x) = anchor.and_then(|a| self.restore_horizontal_anchor(a))
         {
             mutation.restored_scroll_x = Some(x);
         }
+        mutation
+    }
+
+    fn update_direction(&mut self, direction: LayoutDirection, mutation: &mut LayoutMutation) {
+        if direction != self.viewport.direction {
+            self.viewport.direction = direction;
+            if !mutation.order_changed {
+                self.columns.col_order_epoch = self.columns.col_order_epoch.saturating_add(1);
+                mutation.order_changed = true;
+            }
+        }
+    }
+
+    pub(crate) fn update_viewport(
+        &mut self,
+        viewport: Viewport,
+    ) -> Result<LayoutMutation, GridError> {
+        let old = self.viewport;
+        let mut mutation = if old.width_subpx == viewport.width_subpx {
+            let layout_changed = old.height_subpx != viewport.height_subpx
+                || old.scale != viewport.scale
+                || old.header_row_height_subpx != viewport.header_row_height_subpx
+                || old.direction != viewport.direction;
+            if layout_changed {
+                self.columns.bump_layout_epoch();
+            }
+            LayoutMutation {
+                layout_changed,
+                ..LayoutMutation::default()
+            }
+        } else {
+            self.mutate_columns(|layout, _| layout.on_viewport_width_changed(viewport.width_subpx))?
+        };
+        self.update_direction(viewport.direction, &mut mutation);
+        if viewport.scroll_x != old.scroll_x {
+            mutation.restored_scroll_x = Some(viewport.scroll_x);
+        }
+        self.viewport = viewport;
         Ok(mutation)
     }
 
-    pub(crate) fn logical_headers(
+    pub(crate) fn reveal_column_scroll_offset(
+        &self,
+        col_id: ColId,
+        current_scroll_x: SubPx,
+        viewport_width_subpx: u32,
+    ) -> Option<SubPx> {
+        let cols = self.columns.solved_columns();
+        let index = cols.col_index_by_id(col_id)?;
+        let window = cols.center_window(viewport_width_subpx);
+        let max = cols.center_width.0.saturating_sub(window);
+        let current = current_scroll_x.0.min(max);
+        if cols.cols[index].effective_pin != PinZone::Center {
+            return Some(SubPx(current));
+        }
+        let start = cols.edges[index] - cols.left_width.0;
+        let end = cols.edges[index + 1] - cols.left_width.0;
+        Some(SubPx(
+            current.max(end.saturating_sub(window)).min(start).min(max),
+        ))
+    }
+
+    pub(crate) fn project_logical_headers(
         &self,
         include_overscan: bool,
-        emit: impl FnMut(LogicalHeaderCell),
+    ) -> Vec<Vec<LogicalHeaderCell>> {
+        let mut rows = alloc::vec![Vec::new(); usize::from(self.columns.compiled_headers().depth)];
+        self.logical_headers(include_overscan, |cell| {
+            rows[usize::from(cell.depth)].push(cell);
+        });
+        rows
+    }
+
+    pub(crate) fn project_logical_headers_into(
+        &self,
+        include_overscan: bool,
+        out: &mut Vec<LogicalHeaderCell>,
     ) {
+        out.clear();
+        self.logical_headers(include_overscan, |cell| out.push(cell));
+    }
+
+    fn logical_headers(&self, include_overscan: bool, emit: impl FnMut(LogicalHeaderCell)) {
         crate::geometry::logical_headers(
             self.columns.solved_columns(),
             self.columns.compiled_headers(),

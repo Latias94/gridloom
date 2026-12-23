@@ -1,7 +1,6 @@
 //! Versioned `serde` layout snapshot capture and lossless restoration (`--features serde`).
 
 use gridloom::prelude::*;
-use gridloom::{LayoutSnapshot, TextCollation, apply_layout, capture_layout};
 
 fn main() -> Result<(), GridError> {
     let columns = vec![
@@ -69,6 +68,8 @@ fn main() -> Result<(), GridError> {
         }],
     });
     engine.set_direction(LayoutDirection::Rtl);
+    engine.set_horizontal_anchor_mode(HorizontalAnchorMode::KeepLeadingCenterColumn);
+    engine.set_group_key_mode(GroupKeyMode::TypedExact);
     engine.set_group_by(vec![FieldId(0), FieldId(2)])?;
     engine.set_group_sort_policy(GroupSortPolicy::ByGroupValue(SortDirection::Descending));
 
@@ -95,6 +96,12 @@ fn main() -> Result<(), GridError> {
         "responsive Flex policy must stay unpinned after restore"
     );
     assert_eq!(capture_layout(&engine), snapshot);
+    let mut table = TableView::new(engine.columns().to_vec(), 20 * SUBPX_PER_PX)?;
+    apply_table_layout(&mut table, &parsed)?;
+    assert_eq!(
+        capture_table_layout(&table).presentation,
+        snapshot.presentation
+    );
     println!("Restored responsive width, RTL direction, grouping, and the custom sort key.");
     Ok(())
 }

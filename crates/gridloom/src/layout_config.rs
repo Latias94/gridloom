@@ -41,12 +41,14 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use gridloom_core::{
-    ColId, FieldId, GridEngine, GridError, GroupSortPolicy, LayoutDirection, MAX_GROUP_DEPTH,
-    MissingOrder, NullOrder, PinZone, SortDirection, SortKeySpec, SortSpec, TextCollation,
+    ColId, ColumnDef, ColumnLayoutItemPatch, ColumnLayoutPatch, ExpandDepth, FieldId,
+    FilterExpandPolicy, GridEngine, GridError, GroupKeyMode, GroupSortPolicy, HorizontalAnchorMode,
+    LayoutDirection, MAX_GROUP_DEPTH, MissingOrder, NullOrder, PinDemotionPolicy, PinZone,
+    ProjectionMode, QuerySpec, SortDirection, SortKeySpec, SortSpec, TableView, TextCollation,
 };
 
 /// Current layout snapshot schema version.
-pub const LAYOUT_SNAPSHOT_VERSION: u32 = 5;
+pub const LAYOUT_SNAPSHOT_VERSION: u32 = 6;
 
 /// Serializable physical direction of the center pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +266,164 @@ impl From<SerializedGroupSortPolicy> for GroupSortPolicy {
     }
 }
 
+mod view_state;
+pub use view_state::*;
+
+/// Serializable counterpart of [`PinDemotionPolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerializedPinDemotionPolicy {
+    PreserveCenter(u64),
+    Never,
+}
+impl From<PinDemotionPolicy> for SerializedPinDemotionPolicy {
+    fn from(value: PinDemotionPolicy) -> Self {
+        match value {
+            PinDemotionPolicy::PreserveCenter(n) => Self::PreserveCenter(n),
+            PinDemotionPolicy::Never => Self::Never,
+        }
+    }
+}
+impl From<SerializedPinDemotionPolicy> for PinDemotionPolicy {
+    fn from(value: SerializedPinDemotionPolicy) -> Self {
+        match value {
+            SerializedPinDemotionPolicy::PreserveCenter(n) => Self::PreserveCenter(n),
+            SerializedPinDemotionPolicy::Never => Self::Never,
+        }
+    }
+}
+/// Serializable counterpart of [`HorizontalAnchorMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerializedHorizontalAnchorMode {
+    ClampOnly,
+    KeepLeadingCenterColumn,
+}
+impl From<HorizontalAnchorMode> for SerializedHorizontalAnchorMode {
+    fn from(value: HorizontalAnchorMode) -> Self {
+        match value {
+            HorizontalAnchorMode::ClampOnly => Self::ClampOnly,
+            HorizontalAnchorMode::KeepLeadingCenterColumn => Self::KeepLeadingCenterColumn,
+        }
+    }
+}
+impl From<SerializedHorizontalAnchorMode> for HorizontalAnchorMode {
+    fn from(value: SerializedHorizontalAnchorMode) -> Self {
+        match value {
+            SerializedHorizontalAnchorMode::ClampOnly => Self::ClampOnly,
+            SerializedHorizontalAnchorMode::KeepLeadingCenterColumn => {
+                Self::KeepLeadingCenterColumn
+            }
+        }
+    }
+}
+/// Serializable counterpart of [`ProjectionMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerializedProjectionMode {
+    Local,
+    RemotePassthrough,
+}
+impl From<ProjectionMode> for SerializedProjectionMode {
+    fn from(value: ProjectionMode) -> Self {
+        match value {
+            ProjectionMode::Local => Self::Local,
+            ProjectionMode::RemotePassthrough => Self::RemotePassthrough,
+        }
+    }
+}
+impl From<SerializedProjectionMode> for ProjectionMode {
+    fn from(value: SerializedProjectionMode) -> Self {
+        match value {
+            SerializedProjectionMode::Local => Self::Local,
+            SerializedProjectionMode::RemotePassthrough => Self::RemotePassthrough,
+        }
+    }
+}
+/// Serializable counterpart of [`GroupKeyMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerializedGroupKeyMode {
+    NumericCoalesce,
+    TypedExact,
+}
+impl From<GroupKeyMode> for SerializedGroupKeyMode {
+    fn from(value: GroupKeyMode) -> Self {
+        match value {
+            GroupKeyMode::NumericCoalesce => Self::NumericCoalesce,
+            GroupKeyMode::TypedExact => Self::TypedExact,
+        }
+    }
+}
+impl From<SerializedGroupKeyMode> for GroupKeyMode {
+    fn from(value: SerializedGroupKeyMode) -> Self {
+        match value {
+            SerializedGroupKeyMode::NumericCoalesce => Self::NumericCoalesce,
+            SerializedGroupKeyMode::TypedExact => Self::TypedExact,
+        }
+    }
+}
+/// Serializable counterpart of [`ExpandDepth`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerializedExpandDepth {
+    None,
+    All,
+    Levels(u32),
+}
+impl From<ExpandDepth> for SerializedExpandDepth {
+    fn from(value: ExpandDepth) -> Self {
+        match value {
+            ExpandDepth::None => Self::None,
+            ExpandDepth::All => Self::All,
+            ExpandDepth::Levels(n) => Self::Levels(n),
+        }
+    }
+}
+impl From<SerializedExpandDepth> for ExpandDepth {
+    fn from(value: SerializedExpandDepth) -> Self {
+        match value {
+            SerializedExpandDepth::None => Self::None,
+            SerializedExpandDepth::All => Self::All,
+            SerializedExpandDepth::Levels(n) => Self::Levels(n),
+        }
+    }
+}
+/// Serializable counterpart of [`FilterExpandPolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerializedFilterExpandPolicy {
+    AutoExpandAncestors,
+    PreserveExpansion,
+}
+impl From<FilterExpandPolicy> for SerializedFilterExpandPolicy {
+    fn from(value: FilterExpandPolicy) -> Self {
+        match value {
+            FilterExpandPolicy::AutoExpandAncestors => Self::AutoExpandAncestors,
+            FilterExpandPolicy::PreserveExpansion => Self::PreserveExpansion,
+        }
+    }
+}
+impl From<SerializedFilterExpandPolicy> for FilterExpandPolicy {
+    fn from(value: SerializedFilterExpandPolicy) -> Self {
+        match value {
+            SerializedFilterExpandPolicy::AutoExpandAncestors => Self::AutoExpandAncestors,
+            SerializedFilterExpandPolicy::PreserveExpansion => Self::PreserveExpansion,
+        }
+    }
+}
+
+/// Portable layout preferences shared by grids and fixed-height tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresentationSnapshot {
+    pub default_row_height_subpx: Option<u32>,
+    pub pin_demotion_policy: SerializedPinDemotionPolicy,
+    pub horizontal_anchor_mode: SerializedHorizontalAnchorMode,
+    pub projection_mode: SerializedProjectionMode,
+    pub group_key_mode: SerializedGroupKeyMode,
+}
+
+/// Tree defaults. Occurrence-specific disclosure belongs to the source's view state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeLayoutSnapshot {
+    pub expand_depth: SerializedExpandDepth,
+    pub filter_expand_policy: SerializedFilterExpandPolicy,
+}
+
 /// Persistent user-facing column, sort, and grouping configuration snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutSnapshot {
@@ -273,22 +433,31 @@ pub struct LayoutSnapshot {
     pub sort: Vec<SortLayoutEntry>,
     pub group_by: Vec<u32>,
     pub group_sort: SerializedGroupSortPolicy,
+    #[serde(default)]
+    pub presentation: Option<PresentationSnapshot>,
+    #[serde(default)]
+    pub tree: Option<TreeLayoutSnapshot>,
 }
 
-/// Captures column layout, direction, grouping, and full sort policies.
-pub fn capture_layout(engine: &GridEngine) -> LayoutSnapshot {
-    let columns = engine
-        .columns()
+fn capture(
+    columns: &[ColumnDef],
+    manual_width: impl Fn(ColId) -> Option<u32>,
+    query: &QuerySpec,
+    direction: LayoutDirection,
+    height: u32,
+    policy: PinDemotionPolicy,
+    anchor: HorizontalAnchorMode,
+) -> LayoutSnapshot {
+    let columns = columns
         .iter()
         .map(|col| ColumnLayoutEntry {
             col_id: col.id.0,
             visible: col.visible,
             pin: col.pin.into(),
-            manual_width_subpx: engine.manual_width(col.id),
+            manual_width_subpx: manual_width(col.id),
         })
         .collect();
-    let sort = engine
-        .query()
+    let sort = query
         .sort
         .keys
         .iter()
@@ -303,71 +472,155 @@ pub fn capture_layout(engine: &GridEngine) -> LayoutSnapshot {
         .collect();
     LayoutSnapshot {
         version: LAYOUT_SNAPSHOT_VERSION,
-        direction: engine.viewport().direction.into(),
+        direction: direction.into(),
         columns,
         sort,
-        group_by: engine
-            .query()
-            .group_by
-            .iter()
-            .map(|field| field.0)
-            .collect(),
-        group_sort: engine.query().group_sort.into(),
+        group_by: query.group_by.iter().map(|field| field.0).collect(),
+        group_sort: query.group_sort.into(),
+        presentation: Some(PresentationSnapshot {
+            default_row_height_subpx: Some(height),
+            pin_demotion_policy: policy.into(),
+            horizontal_anchor_mode: anchor.into(),
+            projection_mode: query.projection_mode.into(),
+            group_key_mode: query.group_key_mode.into(),
+        }),
+        tree: None,
     }
 }
 
-/// Validates and applies a previously captured [`LayoutSnapshot`] to `engine`.
-///
-/// Rejects unsupported schema versions, duplicate column IDs, and zero width overrides
-/// before mutating `engine`.
-pub fn apply_layout(engine: &mut GridEngine, snapshot: &LayoutSnapshot) -> Result<(), GridError> {
-    if snapshot.version != LAYOUT_SNAPSHOT_VERSION {
-        return Err(GridError::InvalidInput);
-    }
-    if snapshot.group_by.len() > MAX_GROUP_DEPTH {
-        return Err(gridloom_core::PlanError::GroupDepthLimit.into());
-    }
-    let mut seen_cols = BTreeSet::new();
-    for entry in &snapshot.columns {
-        if !seen_cols.insert(entry.col_id) {
-            return Err(GridError::InvalidInput);
-        }
-        if entry.manual_width_subpx == Some(0) {
-            return Err(GridError::InvalidInput);
-        }
-    }
+/// Captures the portable layout, including tree defaults.
+pub fn capture_layout(engine: &GridEngine) -> LayoutSnapshot {
+    let mut snapshot = capture(
+        engine.columns(),
+        |id| engine.manual_width(id),
+        engine.query(),
+        engine.viewport().direction,
+        engine.default_row_height_subpx(),
+        engine.pin_demotion_policy(),
+        engine.horizontal_anchor_mode(),
+    );
+    snapshot.tree = Some(TreeLayoutSnapshot {
+        expand_depth: engine.tree_expand_depth().into(),
+        filter_expand_policy: engine.filter_expand_policy().into(),
+    });
+    snapshot
+}
 
-    let mut target_index = 0;
-    for entry in &snapshot.columns {
-        let col_id = ColId(entry.col_id);
-        if !engine.columns().iter().any(|c| c.id == col_id) {
-            continue;
+/// Captures a table layout without tree settings.
+pub fn capture_table_layout(table: &TableView) -> LayoutSnapshot {
+    capture(
+        table.columns(),
+        |id| table.manual_width(id),
+        table.query(),
+        table.viewport().direction,
+        table.default_row_height_subpx(),
+        table.pin_demotion_policy(),
+        table.horizontal_anchor_mode(),
+    )
+}
+
+impl LayoutSnapshot {
+    fn validate(
+        &self,
+        columns: &[ColumnDef],
+        query: &QuerySpec,
+        row_count: u64,
+    ) -> Result<(ColumnLayoutPatch, QuerySpec), GridError> {
+        if self.version != LAYOUT_SNAPSHOT_VERSION {
+            return Err(GridError::InvalidInput);
         }
-        engine.reorder_column(col_id, target_index)?;
-        target_index += 1;
-        engine.set_column_visible(col_id, entry.visible)?;
-        engine.set_column_pin(col_id, entry.pin.into())?;
-        if let Some(width) = entry.manual_width_subpx {
-            engine.set_column_width(col_id, width)?;
-        } else {
-            engine.clear_column_width(col_id)?;
+        if self.group_by.len() > MAX_GROUP_DEPTH {
+            return Err(gridloom_core::PlanError::GroupDepthLimit.into());
         }
+        if let Some(height) = self.presentation.and_then(|p| p.default_row_height_subpx) {
+            if height == 0 {
+                return Err(GridError::InvalidInput);
+            }
+            gridloom_core::RowAxis::fixed(row_count, height)?;
+        }
+        let existing: BTreeSet<_> = columns.iter().map(|c| c.id).collect();
+        let mut seen = BTreeSet::new();
+        let mut items = Vec::new();
+        for entry in &self.columns {
+            let col_id = ColId(entry.col_id);
+            if !seen.insert(col_id) || entry.manual_width_subpx == Some(0) {
+                return Err(GridError::InvalidInput);
+            }
+            if existing.contains(&col_id) {
+                items.push(ColumnLayoutItemPatch {
+                    col_id,
+                    visible: Some(entry.visible),
+                    pin: Some(entry.pin.into()),
+                    manual_width_subpx: Some(entry.manual_width_subpx),
+                });
+            }
+        }
+        let patch = ColumnLayoutPatch {
+            order: Some(items.iter().map(|i| i.col_id).collect()),
+            items,
+            direction: Some(self.direction.into()),
+            pin_demotion_policy: self.presentation.map(|p| p.pin_demotion_policy.into()),
+        };
+        let keys = self
+            .sort
+            .iter()
+            .map(|s| SortKeySpec {
+                field: FieldId(s.field_id),
+                direction: s.direction.into(),
+                nulls: s.nulls.into(),
+                missing: s.missing.into(),
+                collation: s.collation.into(),
+                compare_id: s.compare_id,
+            })
+            .collect();
+        let mut next = QuerySpec {
+            sort: SortSpec { keys },
+            group_by: self.group_by.iter().copied().map(FieldId).collect(),
+            group_sort: self.group_sort.into(),
+            ..query.clone()
+        };
+        if let Some(p) = self.presentation {
+            next.projection_mode = p.projection_mode.into();
+            next.group_key_mode = p.group_key_mode.into();
+        }
+        Ok((patch, next))
     }
-    let keys = snapshot
-        .sort
-        .iter()
-        .map(|s| SortKeySpec {
-            field: FieldId(s.field_id),
-            direction: s.direction.into(),
-            nulls: s.nulls.into(),
-            missing: s.missing.into(),
-            collation: s.collation.into(),
-            compare_id: s.compare_id,
-        })
-        .collect();
-    engine.set_sort(SortSpec { keys });
-    engine.set_group_by(snapshot.group_by.iter().copied().map(FieldId).collect())?;
-    engine.set_group_sort_policy(snapshot.group_sort.into());
-    engine.set_direction(snapshot.direction.into());
+}
+
+/// Validates all entries before applying known columns in one transaction.
+/// A conflicting edit leaves the query and presentation untouched.
+pub fn apply_layout(engine: &mut GridEngine, snapshot: &LayoutSnapshot) -> Result<(), GridError> {
+    let (patch, query) =
+        snapshot.validate(engine.columns(), engine.query(), engine.row_axis().len())?;
+    engine.apply_column_layout(&patch)?;
+    if let Some(p) = snapshot.presentation {
+        if let Some(height) = p.default_row_height_subpx {
+            engine.set_default_row_height(height)?;
+        }
+        engine.set_horizontal_anchor_mode(p.horizontal_anchor_mode.into());
+    }
+    engine.set_query(query)?;
+    if let Some(tree) = snapshot.tree {
+        engine.set_tree_expand_depth(tree.expand_depth.into());
+        engine.set_filter_expand_policy(tree.filter_expand_policy.into());
+    }
+    Ok(())
+}
+
+/// Restores the shared portion of a layout, skipping tree defaults and unknown columns.
+pub fn apply_table_layout(
+    table: &mut TableView,
+    snapshot: &LayoutSnapshot,
+) -> Result<(), GridError> {
+    let (patch, query) =
+        snapshot.validate(table.columns(), table.query(), table.row_axis().len())?;
+    table.apply_column_layout(&patch)?;
+    if let Some(p) = snapshot.presentation {
+        if let Some(height) = p.default_row_height_subpx {
+            table.set_default_row_height(height)?;
+        }
+        table.set_horizontal_anchor_mode(p.horizontal_anchor_mode.into());
+    }
+    table.set_query(query)?;
     Ok(())
 }

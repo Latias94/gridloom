@@ -36,3 +36,4 @@ cargo check -p gridloom-bench --benches --all-features
   - [ADR-0002: Short-Lease DataSource and Multi-Stage ExecutionPlan](docs/adr/0002-short-lease-datasource-and-execution-plan.md)
   - [ADR-0003: Fixed-Point Axes, Three-Pane Geometry, and Zero-Alloc Projection](docs/adr/0003-axis-geometry-and-zero-alloc-projection.md)
   - [ADR-0004: Atomic Reducer, Explicit Tree Overlays, and Single History Ownership](docs/adr/0004-atomic-reducer-and-single-history-ownership.md)
+  - [ADR-0005: v0.3 Host Ergonomics and Transactions](docs/adr/0005-v03-host-ergonomics-and-transactions.md)

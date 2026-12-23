@@ -34,7 +34,51 @@ impl core::ops::BitOrAssign for PrepareDirty {
         self.0 |= rhs.0;
     }
 }
+#[derive(Debug)]
+pub(super) struct SavedPosition {
+    scroll: Option<(SubPx, SubPx)>,
+    paths: alloc::collections::BTreeMap<crate::group::GroupPath, bool>,
+}
+
 impl GridEngine {
+    /// Replaces persisted base intent without writing into a temporary filter overlay.
+    pub fn set_tree_base_overrides(
+        &mut self,
+        entries: impl IntoIterator<Item = (OccurrenceId, bool)>,
+    ) {
+        self.tree_expansion.replace_base_overrides(entries);
+        self.dirty |= PrepareDirty::POLICY;
+    }
+
+    /// Restores collapsed paths and absolute scroll for one source. Retry the offsets
+    /// against the final row extent on the next successful prepare for that source.
+    pub fn restore_view_position_for_source(
+        &mut self,
+        source: SourceId,
+        paths: impl IntoIterator<Item = Vec<(FieldId, GroupValue)>>,
+        x: SubPx,
+        y: SubPx,
+    ) {
+        let saved = SavedPosition {
+            scroll: Some((x, y)),
+            paths: paths.into_iter().map(|path| (path, false)).collect(),
+        };
+        if self.prepared().is_some_and(|p| p.token().source == source) {
+            self.clear_group_expansion_overrides();
+            self.groups.pending.clear();
+            self.scroll_to(x, y, crate::AnchorMode::Anchor);
+        }
+        self.staged_positions.insert(source, saved);
+    }
+
+    pub(super) fn cancel_saved_scroll(&mut self) {
+        if let Some(prepared) = self.dataset.prepared()
+            && let Some(saved) = self.staged_positions.get_mut(&prepared.token().source)
+        {
+            saved.scroll = None;
+        }
+    }
+
     fn sync_filter_scope(&mut self) {
         self.tree_expansion
             .sync_filter(self.query.local_filter_id());
@@ -74,7 +118,12 @@ impl GridEngine {
         &mut self,
         entries: impl IntoIterator<Item = (Vec<(FieldId, GroupValue)>, bool)>,
     ) {
-        self.groups.pending = entries.into_iter().collect();
+        if let Some(view) = self.dataset.prepared()
+            && let Some(saved) = self.staged_positions.get_mut(&view.token().source)
+        {
+            saved.paths.clear();
+        }
+        self.groups.set_group_expansion_paths(entries);
         if !self.groups.pending.is_empty() {
             self.dirty |= PrepareDirty::ORDER;
         }
@@ -456,6 +505,14 @@ impl GridEngine {
             };
         let mut groups = self.groups.stage(source_changed);
         let id = source.source_id();
+        if let Some(saved) = self.staged_positions.get(&id)
+            && !saved.paths.is_empty()
+        {
+            groups.set_group_expansion_paths(saved.paths.clone());
+        }
+        let order_dirty = self.dirty.affects_order()
+            || self.staged_trees.contains_key(&id)
+            || !groups.pending.is_empty();
         let pins = self.pins.candidate(id, source_changed);
         let next_frame_id = self.frame_id.saturating_add(1);
         let candidate = self.dataset.build_prepare_candidate(
@@ -467,7 +524,7 @@ impl GridEngine {
                     groups: &mut groups,
                     remote_budgets: self.remote_tree_budgets,
                 },
-                order_dirty: self.dirty.affects_order() || self.staged_trees.contains_key(&id),
+                order_dirty,
                 instance_id: self.instance_id,
                 layout_epoch: self.view.columns.layout_epoch(),
                 next_frame_id,
@@ -518,7 +575,23 @@ impl GridEngine {
             },
             &mut self.view.viewport.scroll_y,
         );
+        let restored = self
+            .staged_positions
+            .remove(&id)
+            .and_then(|saved| saved.scroll);
+        if let Some((x, y)) = restored {
+            self.anchor_mode = crate::AnchorMode::Anchor;
+            self.view.viewport.scroll_x = x;
+            self.view.viewport.scroll_y = y;
+        }
         self.clamp_scroll();
+        if restored.is_some() {
+            self.dataset.capture_scroll_anchor(
+                self.anchor_viewport(),
+                self.view.viewport.scroll_y,
+                Some(source),
+            );
+        }
         self.refresh_resident_ranks(Some(source));
         let query_epoch = self.dataset.query_epoch();
         if self

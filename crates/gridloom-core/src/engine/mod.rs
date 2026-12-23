@@ -65,6 +65,7 @@ pub struct GridEngine {
     tree_expansion: TreeExpansionState,
     groups: GroupState,
     staged_trees: BTreeMap<SourceId, TreeExpansionState>,
+    staged_positions: BTreeMap<SourceId, query::SavedPosition>,
     last_filter_id: u64,
     remote_tree_budgets: RemoteTreeBudgets,
 
@@ -111,6 +112,7 @@ impl GridEngine {
             tree_expansion: TreeExpansionState::default(),
             groups: GroupState::default(),
             staged_trees: BTreeMap::new(),
+            staged_positions: BTreeMap::new(),
             last_filter_id: 0,
             remote_tree_budgets: RemoteTreeBudgets::default(),
 
@@ -183,8 +185,7 @@ impl GridEngine {
         )?;
         let mutation = self
             .view
-            .columns
-            .set_columns(columns, self.view.viewport.width_subpx)?;
+            .mutate_columns(|layout, width| layout.set_columns(columns, width))?;
         match self.interaction.selection.focus {
             FocusTarget::Header(col) | FocusTarget::Cell { col, .. }
                 if !self.view.columns.columns().iter().any(|c| c.id == col) =>
@@ -242,8 +243,7 @@ impl GridEngine {
         }
         let mutation = self
             .view
-            .columns
-            .set_pin_demotion_policy(policy, self.view.viewport.width_subpx)?;
+            .mutate_columns(|layout, width| layout.set_pin_demotion_policy(policy, width))?;
         self.finish_layout_mutation(mutation);
         self.invalidate_driving_widths()?;
         Ok(())
@@ -518,6 +518,35 @@ impl GridEngine {
         Ok(())
     }
 
+    /// Applies all column changes together. An unchanged patch preserves live gestures and epochs.
+    pub fn apply_column_layout(
+        &mut self,
+        patch: &crate::ColumnLayoutPatch,
+    ) -> Result<bool, GridError> {
+        let Some(next) = self
+            .view
+            .prepare_patch(patch, self.interaction.active_edit())?
+        else {
+            return Ok(false);
+        };
+        // Height reconciliation is the last fallible step before publishing the candidate.
+        if self.driving_signature.is_some() {
+            self.invalidate_for_signature(
+                Self::driving_width_signature(&next.columns, &next.solved),
+                None,
+            )?;
+        }
+        let mutation = self.view.commit_patch(next);
+        if !mutation.order_changed {
+            self.cancel_layout_gesture();
+            self.view
+                .columns
+                .invalidate_resize_gestures(self.interaction.next_resize_id());
+        }
+        self.finish_layout_mutation(mutation);
+        Ok(true)
+    }
+
     /// Commits a manual width override for a column and re-solves column layout.
     pub fn set_column_width(&mut self, col_id: ColId, width_subpx: u32) -> Result<(), GridError> {
         self.mutate_columns(|layout, width| layout.commit_width(col_id, width_subpx, width))
@@ -567,11 +596,7 @@ impl GridEngine {
         &self,
         include_overscan: bool,
     ) -> Vec<Vec<crate::LogicalHeaderCell>> {
-        let mut rows = alloc::vec![Vec::new(); usize::from(self.compiled_headers().depth)];
-        self.view.logical_headers(include_overscan, |cell| {
-            rows[usize::from(cell.depth)].push(cell);
-        });
-        rows
+        self.view.project_logical_headers(include_overscan)
     }
 
     /// Flat, depth-major form of [`Self::project_logical_headers`]. Reuses the output capacity.
@@ -580,9 +605,8 @@ impl GridEngine {
         include_overscan: bool,
         out: &mut Vec<crate::LogicalHeaderCell>,
     ) {
-        out.clear();
         self.view
-            .logical_headers(include_overscan, |cell| out.push(cell));
+            .project_logical_headers_into(include_overscan, out);
     }
 
     pub fn current_token(&self) -> FrameToken {

@@ -12,10 +12,25 @@ use crate::units::{LayoutDirection, PinZone, SubPx};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WidthPolicy {
     Fixed(u32),
-    Flex { weight: u16 },
-    Auto { fallback_subpx: u32 },
+    Flex {
+        weight: u16,
+    },
+    /// Uses the fallback clamped to the column bounds until the host measures content
+    /// and supplies an override via `set_column_width` or `apply_column_layout`.
+    Auto {
+        fallback_subpx: u32,
+    },
 }
 
+/// Column capabilities and host hints.
+///
+/// - **Engine-enforced** flags gate sort toggles (`SORTABLE`), resize handles
+///   (`RESIZABLE`) and editing (`EDITABLE`).
+/// - **Engine-assisted** flags identify tree disclosure (`TREE_PRIMARY`) and
+///   columns whose solved widths affect row measurements (`HEIGHT_DRIVING`).
+/// - **Host metadata** includes `FILTERABLE`, `GROUPABLE`, `REORDERABLE`, `PINNABLE`
+///   and `HIDDEN_BY_DEFAULT`. Hosts translate these hints into controls and initial
+///   visibility. Explicit layout and query APIs accept programmatic changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ColumnFlags(pub u16);
 
@@ -28,6 +43,9 @@ impl ColumnFlags {
     pub const REORDERABLE: Self = Self(1 << 4);
     pub const TREE_PRIMARY: Self = Self(1 << 5);
     pub const HEIGHT_DRIVING: Self = Self(1 << 6);
+    pub const GROUPABLE: Self = Self(1 << 7);
+    pub const PINNABLE: Self = Self(1 << 8);
+    pub const HIDDEN_BY_DEFAULT: Self = Self(1 << 9);
 
     pub const fn contains(self, flags: Self) -> bool {
         self.0 & flags.0 == flags.0

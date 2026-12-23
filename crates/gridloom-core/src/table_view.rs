@@ -1,4 +1,4 @@
-//! Lightweight flat-table [`TableView`] built on the shared `ColumnLayoutState` kernel.
+//! Lightweight flat-table [`TableView`] built on the shared `ViewportLayoutKernel`.
 //!
 //! For full `TreeGrid`, variable row heights, scroll anchoring, interaction reduction, and
 //! transactional editing/undo, see [`GridEngine`].
@@ -7,17 +7,18 @@ use alloc::vec::Vec;
 
 use crate::axis::RowAxis;
 use crate::column::{ColumnDef, ColumnGroup, CompiledHeaders, PinDemotionPolicy, SolvedColumns};
+use crate::dataset::AnchorViewport;
 use crate::error::{GridError, OverflowError, PlanError};
 use crate::geometry::{
     FrameBuffers, FrameRequirements, GridViewSnapshot, HitTarget, ProjectionInput, ResolvedHit,
-    VerticalLayout, Viewport, compute_frame_requirements, hit_test as raw_hit_test,
+    Viewport, compute_frame_requirements, hit_test as raw_hit_test,
     project_into_with_view_and_selections, resolve_hit_for_field,
 };
 use crate::group::{GroupSortPolicy, GroupState, MAX_GROUP_DEPTH};
 use crate::id::{ColId, FieldId, FilterId, FrameToken, SourceId};
 use crate::layout_state::{
-    ColumnLayoutState, DEFAULT_MIN_CENTER_SUBPX, next_view_instance_id, toggle_sort_in_query,
-    validate_hit_against_prepared,
+    ColumnLayoutState, LayoutMutation, ViewportLayoutKernel, next_view_instance_id,
+    toggle_sort_in_query, validate_hit_against_prepared,
 };
 use crate::pipeline::{
     CandidateExpansion, PreparedView, RemoteTreeBudgets, ViewEpochs, prepare_view_candidate,
@@ -26,6 +27,10 @@ use crate::plan::{FilterExpr, QuerySpec, SortSpec};
 use crate::source::DataSource;
 use crate::tree::TreeExpansionState;
 use crate::units::SUBPX_PER_PX;
+use crate::{
+    GroupId, GroupKeyMode, GroupValue, HorizontalAnchorMode, LayoutDirection, PinZone,
+    ProjectionMode, SubPx, ViewRank,
+};
 
 pub use crate::engine::GridEngine;
 
@@ -35,13 +40,13 @@ const DEFAULT_HANDLE_HALF_WIDTH_SUBPX: u32 = 4 * SUBPX_PER_PX;
 #[derive(Debug)]
 pub struct TableView {
     instance_id: u64,
-    layout: ColumnLayoutState,
+    view: ViewportLayoutKernel,
     query: QuerySpec,
     groups: GroupState,
     prepared: Option<PreparedView>,
     row_axis: RowAxis,
     row_height_subpx: u32,
-    viewport: Viewport,
+    last_filter_id: u64,
     resize_handle_half_width_subpx: u32,
     view_epoch: u64,
     frame_id: u64,
@@ -57,17 +62,16 @@ impl TableView {
             ..Viewport::default()
         };
         let row_axis = RowAxis::fixed(0, row_height_subpx)?;
-        let layout =
-            ColumnLayoutState::new(columns, viewport.width_subpx, DEFAULT_MIN_CENTER_SUBPX)?;
+        let view = ViewportLayoutKernel::new(columns, viewport)?;
         Ok(Self {
             instance_id: next_view_instance_id(),
-            layout,
+            view,
             query: QuerySpec::default(),
             groups: GroupState::default(),
             prepared: None,
             row_axis,
             row_height_subpx,
-            viewport,
+            last_filter_id: 0,
             resize_handle_half_width_subpx: DEFAULT_HANDLE_HALF_WIDTH_SUBPX,
             view_epoch: 0,
             frame_id: 0,
@@ -82,18 +86,151 @@ impl TableView {
 
     /// Replaces multi-level header groups transactionally.
     pub fn set_header_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), GridError> {
-        let _ = self.layout.set_header_groups(groups)?;
-        self.frame_id = self.frame_id.saturating_add(1);
+        self.view.columns.set_header_groups(groups)?;
+        self.finish_layout_mutation(LayoutMutation::default());
         Ok(())
     }
 
-    /// Replaces the column schema transactionally and prunes removed leaves from header groups.
-    pub fn set_columns(&mut self, columns: Vec<ColumnDef>) -> Result<(), GridError> {
-        let _ = self
-            .layout
-            .set_columns(columns, self.viewport.width_subpx)?;
+    fn clamp_scroll(&mut self) {
+        self.view.clamp_scroll(self.row_axis.total_extent());
+    }
+
+    fn finish_layout_mutation(&mut self, mutation: LayoutMutation) {
+        if let Some(x) = mutation.restored_scroll_x {
+            self.view.viewport.scroll_x = x;
+        }
+        self.view.vertical = self
+            .view
+            .vertical_layout(self.view.viewport.height_subpx, [0, 0]);
+        self.clamp_scroll();
         self.frame_id = self.frame_id.saturating_add(1);
+    }
+
+    fn mutate_columns(
+        &mut self,
+        apply: impl FnOnce(&mut ColumnLayoutState, u32) -> Result<LayoutMutation, GridError>,
+    ) -> Result<(), GridError> {
+        let mutation = self.view.mutate_columns(apply)?;
+        if mutation.layout_changed {
+            self.finish_layout_mutation(mutation);
+        }
         Ok(())
+    }
+
+    pub fn columns(&self) -> &[ColumnDef] {
+        self.view.columns.columns()
+    }
+    pub fn query(&self) -> &QuerySpec {
+        &self.query
+    }
+    pub fn manual_width(&self, col_id: ColId) -> Option<u32> {
+        self.view.columns.manual_width(col_id)
+    }
+    pub fn pin_demotion_policy(&self) -> PinDemotionPolicy {
+        self.view.columns.pin_demotion_policy()
+    }
+    pub fn col_order_epoch(&self) -> u64 {
+        self.view.columns.col_order_epoch()
+    }
+
+    /// Replaces the schema and prunes removed header leaves.
+    pub fn set_columns(&mut self, columns: Vec<ColumnDef>) -> Result<(), GridError> {
+        self.mutate_columns(|layout, width| layout.set_columns(columns, width))
+    }
+
+    /// Publishes one validated patch, returning false when the committed layout already matches.
+    pub fn apply_column_layout(
+        &mut self,
+        patch: &crate::ColumnLayoutPatch,
+    ) -> Result<bool, GridError> {
+        let Some(next) = self.view.prepare_patch(patch, None)? else {
+            return Ok(false);
+        };
+        let mutation = self.view.commit_patch(next);
+        self.finish_layout_mutation(mutation);
+        Ok(true)
+    }
+
+    /// Commits a manual width override for a column and re-solves column layout.
+    pub fn set_column_width(&mut self, col_id: ColId, width_subpx: u32) -> Result<(), GridError> {
+        self.mutate_columns(|layout, width| layout.commit_width(col_id, width_subpx, width))
+    }
+
+    /// Clears any manual width override for a column and restores its `WidthPolicy`.
+    pub fn clear_column_width(&mut self, col_id: ColId) -> Result<(), GridError> {
+        self.mutate_columns(|layout, width| layout.clear_width(col_id, width))
+    }
+
+    pub fn set_column_visible(&mut self, col_id: ColId, visible: bool) -> Result<(), GridError> {
+        self.mutate_columns(|layout, width| layout.set_visible(None, col_id, visible, width))
+    }
+
+    /// Changes a column's desired [`PinZone`] transactionally.
+    pub fn set_column_pin(&mut self, col_id: ColId, pin: PinZone) -> Result<(), GridError> {
+        self.mutate_columns(|layout, width| layout.set_pin(col_id, pin, width))
+    }
+
+    /// Moves a column to `new_index` transactionally in the schema order.
+    pub fn reorder_column(&mut self, col_id: ColId, new_index: usize) -> Result<(), GridError> {
+        self.mutate_columns(|layout, width| layout.reorder(col_id, new_index, width))
+    }
+
+    /// Moves a visible column relative to another column in its effective pin zone.
+    pub fn move_column_relative(
+        &mut self,
+        source: ColId,
+        target: ColId,
+        before_visual: bool,
+    ) -> Result<(), GridError> {
+        let direction = self.view.viewport.direction;
+        self.mutate_columns(|layout, width| {
+            layout.move_column_relative(source, target, before_visual, direction, width)
+        })
+    }
+
+    /// External headers by depth and visual order, even with zero internal header height.
+    /// Retains zero-span placeholders and all pinned cells, including fully clipped ones.
+    /// The center window optionally includes the viewport's column overscan.
+    pub fn project_logical_headers(
+        &self,
+        include_overscan: bool,
+    ) -> Vec<Vec<crate::LogicalHeaderCell>> {
+        self.view.project_logical_headers(include_overscan)
+    }
+
+    /// Flat, depth-major form of [`Self::project_logical_headers`]. Reuses the output capacity.
+    pub fn project_logical_headers_into(
+        &self,
+        include_overscan: bool,
+        out: &mut Vec<crate::LogicalHeaderCell>,
+    ) {
+        self.view
+            .project_logical_headers_into(include_overscan, out);
+    }
+
+    pub fn set_direction(&mut self, direction: LayoutDirection) {
+        if self.view.viewport.direction != direction {
+            self.view.viewport.direction = direction;
+            self.view.columns.bump_col_order_epoch();
+            self.finish_layout_mutation(LayoutMutation {
+                order_changed: true,
+                ..LayoutMutation::default()
+            });
+        }
+    }
+
+    pub fn horizontal_anchor_mode(&self) -> HorizontalAnchorMode {
+        self.view.horizontal_anchor_mode
+    }
+
+    pub fn set_horizontal_anchor_mode(&mut self, mode: HorizontalAnchorMode) {
+        self.view.horizontal_anchor_mode = mode;
+    }
+
+    #[must_use]
+    pub fn with_horizontal_anchor_mode(mut self, mode: HorizontalAnchorMode) -> Self {
+        self.set_horizontal_anchor_mode(mode);
+        self
     }
 
     /// Configures how pinned columns behave when the viewport is narrow.
@@ -107,14 +244,10 @@ impl TableView {
 
     /// Updates how pinned columns behave when the viewport is narrow.
     pub fn set_pin_demotion_policy(&mut self, policy: PinDemotionPolicy) -> Result<(), GridError> {
-        if self.layout.pin_demotion_policy() == policy {
+        if self.pin_demotion_policy() == policy {
             return Ok(());
         }
-        let _ = self
-            .layout
-            .set_pin_demotion_policy(policy, self.viewport.width_subpx)?;
-        self.frame_id = self.frame_id.saturating_add(1);
-        Ok(())
+        self.mutate_columns(|layout, width| layout.set_pin_demotion_policy(policy, width))
     }
 
     /// Returns the configured uniform row height in subpixels.
@@ -130,34 +263,156 @@ impl TableView {
         }
         self.row_height_subpx = height_subpx;
         self.row_axis = next_axis;
-        self.layout.bump_layout_epoch();
+        self.view.columns.bump_layout_epoch();
+        self.clamp_scroll();
         self.frame_id = self.frame_id.saturating_add(1);
         Ok(true)
     }
 
     /// Updates viewport dimensions, scale, or scroll offsets and re-solves column widths if needed.
     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), GridError> {
-        if viewport == self.viewport {
-            return Ok(());
+        if viewport != self.view.viewport {
+            let mutation = self.view.update_viewport(viewport)?;
+            self.finish_layout_mutation(mutation);
         }
-        let width_changed = viewport.width_subpx != self.viewport.width_subpx;
-        let layout_changed = width_changed
-            || viewport.height_subpx != self.viewport.height_subpx
-            || viewport.scale != self.viewport.scale
-            || viewport.header_row_height_subpx != self.viewport.header_row_height_subpx
-            || viewport.direction != self.viewport.direction;
-        if width_changed {
-            let _ = self
-                .layout
-                .on_viewport_width_changed(viewport.width_subpx)?;
-        } else if layout_changed {
-            self.layout.bump_layout_epoch();
-        }
-        self.viewport = viewport;
-        self.frame_id = self.frame_id.saturating_add(1);
         Ok(())
     }
 
+    pub fn scroll_to(&mut self, scroll_x: SubPx, scroll_y: SubPx) {
+        let old = self.viewport();
+        self.view.viewport.scroll_x = scroll_x;
+        self.view.viewport.scroll_y = scroll_y;
+        self.clamp_scroll();
+        if self.viewport() != old {
+            self.frame_id = self.frame_id.saturating_add(1);
+        }
+    }
+
+    pub fn scroll_by(&mut self, horizontal_subpx: i64, vertical_subpx: i64) {
+        let vp = self.viewport();
+        self.scroll_to(
+            SubPx(vp.scroll_x.0.saturating_add_signed(horizontal_subpx)),
+            SubPx(vp.scroll_y.0.saturating_add_signed(vertical_subpx)),
+        );
+    }
+
+    fn navigation_viewport(&self, height: u32, max_sticky_depth: u8) -> AnchorViewport {
+        AnchorViewport {
+            body_height: self.view.vertical_layout(height, [0, 0]).body_height(),
+            max_sticky_depth,
+        }
+    }
+
+    /// Align a visual body row point below sticky ancestors. Height includes headers
+    /// and pinned bands. Intra-row offsets are capped at the last subpixel.
+    pub fn scroll_offset_for_rank(
+        &self,
+        rank: ViewRank,
+        intra: SubPx,
+        viewport_height_subpx: u32,
+        max_sticky_depth: u8,
+    ) -> Option<SubPx> {
+        let view = self.prepared()?;
+        self.navigation_viewport(viewport_height_subpx, max_sticky_depth)
+            .offset_for_rank(view, self.row_axis(), view.visual_to_body(rank)?, intra)
+    }
+
+    /// Minimal scroll to show the entire row, counting a fully visible sticky copy.
+    /// Oversized rows align at the leading edge. Height includes headers and pins.
+    pub fn reveal_row_scroll_offset(
+        &self,
+        rank: ViewRank,
+        current_scroll_y: SubPx,
+        viewport_height_subpx: u32,
+        max_sticky_depth: u8,
+    ) -> Option<SubPx> {
+        let view = self.prepared()?;
+        self.navigation_viewport(viewport_height_subpx, max_sticky_depth)
+            .reveal_rank(
+                view,
+                self.row_axis(),
+                view.visual_to_body(rank)?,
+                current_scroll_y,
+            )
+    }
+
+    /// Minimal center-pane scroll in logical leading-edge coordinates (also in RTL).
+    pub fn reveal_column_scroll_offset(
+        &self,
+        col_id: ColId,
+        current_scroll_x: SubPx,
+        viewport_width_subpx: u32,
+    ) -> Option<SubPx> {
+        self.view
+            .reveal_column_scroll_offset(col_id, current_scroll_x, viewport_width_subpx)
+    }
+
+    pub fn set_query(&mut self, query: QuerySpec) -> Result<(), PlanError> {
+        if query.group_by.len() > MAX_GROUP_DEPTH {
+            return Err(PlanError::GroupDepthLimit);
+        }
+        if let Some((id, _)) = &query.filter {
+            self.last_filter_id = self.last_filter_id.max(id.0);
+        }
+        self.query = query;
+        Ok(())
+    }
+    pub fn projection_mode(&self) -> ProjectionMode {
+        self.query.projection_mode
+    }
+    pub fn set_projection_mode(&mut self, mode: ProjectionMode) {
+        self.query.projection_mode = mode;
+    }
+    #[must_use]
+    pub fn with_projection_mode(mut self, mode: ProjectionMode) -> Self {
+        self.set_projection_mode(mode);
+        self
+    }
+    pub fn set_seek_ordinal(&mut self, ordinal: Option<u64>) {
+        self.query.seek_ordinal = ordinal;
+    }
+    pub fn set_group_key_mode(&mut self, mode: GroupKeyMode) {
+        self.query.group_key_mode = mode;
+    }
+    pub fn set_group_budget(&mut self, max_groups: usize) {
+        self.groups.interner.max_nodes = max_groups;
+    }
+    pub fn set_group_expanded(&mut self, id: GroupId, expanded: bool) -> bool {
+        if self.groups.interner.node(id).is_none() {
+            return false;
+        }
+        self.groups.expansion.set_expanded(id, expanded);
+        true
+    }
+    pub fn toggle_group_expanded(&mut self, id: GroupId) -> bool {
+        self.set_group_expanded(id, !self.groups.expansion.is_expanded(id))
+    }
+    pub fn set_group_expansion_paths(
+        &mut self,
+        entries: impl IntoIterator<Item = (Vec<(FieldId, GroupValue)>, bool)>,
+    ) {
+        self.groups.set_group_expansion_paths(entries);
+    }
+    pub fn clear_group_expansion_override(&mut self, id: GroupId) -> bool {
+        self.groups.expansion.clear_override(id)
+    }
+    pub fn clear_group_expansion_overrides(&mut self) -> bool {
+        self.groups.expansion.clear_overrides()
+    }
+    pub fn retain_group_expansion_overrides(
+        &mut self,
+        mut keep: impl FnMut(GroupId) -> bool,
+    ) -> usize {
+        let ids = &mut self.groups.expansion.collapsed;
+        let before = ids.len();
+        ids.retain(|&id| keep(id));
+        before - ids.len()
+    }
+    pub fn set_filter_expr(&mut self, expr: Option<FilterExpr>) -> Option<FilterId> {
+        let filter = expr.map(|expr| (FilterId(self.last_filter_id.saturating_add(1)), expr));
+        self.set_filter(filter);
+        self.query.filter.as_ref().map(|(id, _)| *id)
+    }
     /// Replaces the active sort specification.
     pub fn set_sort(&mut self, sort: SortSpec) {
         self.query.sort = sort;
@@ -165,11 +420,19 @@ impl TableView {
 
     /// Toggles sorting on `col_id` (`Asc -> Desc -> None`, or additive multi-column sort).
     pub fn toggle_sort(&mut self, col_id: ColId, additive: bool) {
-        let _ = toggle_sort_in_query(self.layout.columns(), &mut self.query, col_id, additive);
+        let _ = toggle_sort_in_query(
+            self.view.columns.columns(),
+            &mut self.query,
+            col_id,
+            additive,
+        );
     }
 
     /// Replaces or clears the active filter expression.
     pub fn set_filter(&mut self, filter: Option<(FilterId, FilterExpr)>) {
+        if let Some((id, _)) = &filter {
+            self.last_filter_id = self.last_filter_id.max(id.0);
+        }
         self.query.filter = filter;
     }
 
@@ -194,7 +457,7 @@ impl TableView {
             query_epoch: 1,
             paging_epoch: 1,
             view_epoch: next_view_epoch,
-            layout_epoch: self.layout.layout_epoch(),
+            layout_epoch: self.view.columns.layout_epoch(),
             frame_id: next_frame_id,
         };
         let source_changed = self
@@ -214,11 +477,13 @@ impl TableView {
         )?;
         prepared.reconcile_epochs(self.prepared.as_ref());
         let axis = RowAxis::fixed(prepared.row_count(), self.row_height_subpx)?;
+        groups.pending.clear();
         self.groups = groups;
         self.view_epoch = next_view_epoch;
         self.frame_id = next_frame_id;
         self.row_axis = axis;
         self.prepared = Some(prepared);
+        self.clamp_scroll();
         Ok(self.prepared.as_ref().expect("just stored"))
     }
 
@@ -227,11 +492,11 @@ impl TableView {
     }
 
     pub fn solved_columns(&self) -> &SolvedColumns {
-        self.layout.solved_columns()
+        self.view.columns.solved_columns()
     }
 
     pub fn compiled_headers(&self) -> &CompiledHeaders {
-        self.layout.compiled_headers()
+        self.view.columns.compiled_headers()
     }
 
     pub fn row_axis(&self) -> &RowAxis {
@@ -239,10 +504,22 @@ impl TableView {
     }
 
     pub fn viewport(&self) -> Viewport {
-        self.viewport
+        self.view.viewport
     }
 
-    fn current_token(&self) -> FrameToken {
+    pub fn epochs(&self) -> ViewEpochs {
+        let t = self.current_token();
+        ViewEpochs {
+            instance_id: t.instance_id,
+            query_epoch: t.query_epoch,
+            paging_epoch: t.paging_epoch,
+            view_epoch: t.view_epoch,
+            layout_epoch: t.layout_epoch,
+            frame_id: t.frame_id,
+        }
+    }
+
+    pub fn current_token(&self) -> FrameToken {
         self.prepared.as_ref().map_or(
             FrameToken {
                 instance_id: self.instance_id,
@@ -255,12 +532,12 @@ impl TableView {
                 query_epoch: 0,
                 paging_epoch: 0,
                 view_epoch: self.view_epoch,
-                layout_epoch: self.layout.layout_epoch(),
+                layout_epoch: self.view.columns.layout_epoch(),
                 frame_id: self.frame_id,
             },
             |p| FrameToken {
                 instance_id: self.instance_id,
-                layout_epoch: self.layout.layout_epoch(),
+                layout_epoch: self.view.columns.layout_epoch(),
                 frame_id: self.frame_id,
                 ..p.token()
             },
@@ -268,26 +545,12 @@ impl TableView {
     }
 
     fn projection_input(&self) -> ProjectionInput<'_> {
-        let headers = self.layout.compiled_headers();
-        ProjectionInput {
-            token: self.current_token(),
-            rows: &self.row_axis,
-            columns: self.layout.solved_columns(),
-            headers: (headers.depth > 0).then_some(headers),
-            viewport: self.viewport,
-            vertical_layout: VerticalLayout::new(
-                self.viewport.height_subpx,
-                u64::from(headers.depth) * u64::from(self.viewport.header_row_height_subpx),
-                0,
-                0,
-            ),
-            pinned_top_axis: None,
-            pinned_bottom_axis: None,
-            pinned_resident_ranks: &[],
-            interaction_residents: &[],
-            group_spans: self.prepared().and_then(PreparedView::group_spans),
-            resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
-        }
+        self.view.projection_input(
+            self.current_token(),
+            &self.row_axis,
+            self.prepared(),
+            self.resize_handle_half_width_subpx,
+        )
     }
 
     /// Computes exact zero-allocation buffer requirements for the current frame.

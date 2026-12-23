@@ -37,6 +37,13 @@ pub(crate) struct GroupState {
     pub pending: BTreeMap<GroupPath, bool>,
 }
 impl GroupState {
+    pub(crate) fn set_group_expansion_paths(
+        &mut self,
+        entries: impl IntoIterator<Item = (GroupPath, bool)>,
+    ) {
+        self.pending = entries.into_iter().collect();
+    }
+
     pub(crate) fn stage(&self, switched: bool) -> Self {
         Self {
             interner: self.interner.stage(switched, self.interner.max_nodes),

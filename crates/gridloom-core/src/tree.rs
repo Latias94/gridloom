@@ -383,6 +383,29 @@ impl TreeExpansionState {
         }
     }
 
+    /// Explicit base disclosure intent, independent of temporary filter overrides.
+    pub fn base_overrides(&self) -> impl Iterator<Item = (OccurrenceId, bool)> + '_ {
+        self.base_overrides
+            .iter()
+            .map(|(&occ, &expanded)| (occ, expanded))
+    }
+
+    pub(crate) fn replace_base_overrides(
+        &mut self,
+        entries: impl IntoIterator<Item = (OccurrenceId, bool)>,
+    ) {
+        self.base_overrides.clear();
+        self.pending_base_toggles.clear();
+        if self.use_filter_scope() {
+            self.base_overrides.extend(entries);
+        } else {
+            self.visible_override_fresh.clear();
+            for (occ, expanded) in entries {
+                self.set_expanded(occ, expanded);
+            }
+        }
+    }
+
     pub(crate) fn default_depth(&self) -> ExpandDepth {
         self.default_depth
     }

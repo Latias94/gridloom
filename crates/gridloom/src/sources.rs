@@ -17,6 +17,24 @@ use gridloom_core::{
     TreeTopologySource, VersionScope, WriteOutcome,
 };
 
+/// The first repeated key encountered while indexing a slice, with zero-based positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DuplicateRowIdError {
+    pub row_id: RowId,
+    pub first_index: usize,
+    pub duplicate_index: usize,
+}
+impl fmt::Display for DuplicateRowIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "duplicate row ID {} at indices {} and {}",
+            self.row_id.0, self.first_index, self.duplicate_index
+        )
+    }
+}
+impl core::error::Error for DuplicateRowIdError {}
+
 /// Zero-copy **read-only** lease over an existing slice `&[T]`.
 ///
 /// Row identity defaults to 1-based ordinal `RowId(index as u64 + 1)`. Because slices have no
@@ -116,6 +134,30 @@ where
             key_fn,
             key_index: Some(index),
         }
+    }
+
+    /// Builds a reverse index, rejecting the first duplicate key.
+    pub fn try_with_row_id_indexed<K2>(
+        self,
+        key_fn: K2,
+    ) -> Result<SliceSource<'a, T, F, K2>, DuplicateRowIdError>
+    where
+        K2: Fn(&T, usize) -> RowId,
+    {
+        let mut index = BTreeMap::new();
+        for (duplicate_index, item) in self.rows.iter().enumerate() {
+            let row_id = key_fn(item, duplicate_index);
+            if let Some(first_index) = index.insert(row_id, duplicate_index) {
+                return Err(DuplicateRowIdError {
+                    row_id,
+                    first_index,
+                    duplicate_index,
+                });
+            }
+        }
+        let mut source = self.with_row_id(key_fn);
+        source.key_index = Some(index);
+        Ok(source)
     }
 
     fn find_row_index(&self, row: RowId) -> Option<usize> {
