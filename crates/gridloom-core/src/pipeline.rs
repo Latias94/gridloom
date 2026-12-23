@@ -213,6 +213,15 @@ impl PreparedView {
         self.token.paging_epoch
     }
 
+    /// Returns the backend snapshot revision captured when this view was prepared.
+    ///
+    /// Pass this value (not `token().data_rev`) to [`PageKey::snapshot_rev`](crate::PageKey::snapshot_rev)
+    /// and [`PageRequestTracker::accept`](crate::PageRequestTracker::accept) so page backfills within
+    /// the same logical snapshot do not cancel sibling in-flight page requests.
+    pub const fn snapshot_revision(&self) -> u64 {
+        self.snapshot_rev
+    }
+
     pub const fn view_epoch(&self) -> u64 {
         self.token.view_epoch
     }

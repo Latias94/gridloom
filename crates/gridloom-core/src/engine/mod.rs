@@ -354,9 +354,55 @@ impl GridEngine {
             .initialize_edit(session_id, target, original)
     }
 
+    /// Returns the active edit session, if an inline editor overlay is open.
+    pub fn active_edit(&self) -> Option<&crate::EditSession> {
+        self.interaction.active_edit()
+    }
+
+    /// Borrows an in-flight write transaction by [`TxId`](crate::TxId) when handling [`Effect::ApplyWrite`].
+    pub fn in_flight_write(&self, tx_id: crate::TxId) -> Option<&crate::InFlightWrite> {
+        self.interaction.in_flight.get(tx_id)
+    }
+
     /// Lowering the budget leaves existing requests live and limits new registrations.
     pub fn set_page_request_budget(&mut self, max_in_flight: usize) {
         self.page_tracker_mut().set_capacity(max_in_flight);
+    }
+
+    /// Builds a [`PageKey`](crate::PageKey) stamped with the currently prepared source,
+    /// paging epoch, and backend [`PreparedView::snapshot_revision`], returning `None` if unbound.
+    pub fn make_page_key(
+        &self,
+        route: crate::PageRoute,
+        start: u64,
+        limit: u32,
+        projection_hash: u64,
+        request_id: crate::RequestId,
+    ) -> Option<crate::PageKey> {
+        let view = self.prepared()?;
+        Some(crate::PageKey {
+            source: view.token().source,
+            paging_epoch: view.paging_epoch(),
+            snapshot_rev: view.snapshot_revision(),
+            route,
+            projection_hash,
+            start,
+            limit,
+            request_id,
+        })
+    }
+
+    /// Accepts a completed remote page reply against the currently prepared source, paging epoch,
+    /// and backend snapshot revision. Returns `false` if unbound, stale, or not in flight.
+    pub fn accept_page_reply(&mut self, reply: crate::PageKey) -> bool {
+        let Some(view) = self.prepared() else {
+            return false;
+        };
+        let source = view.token().source;
+        let paging_epoch = view.paging_epoch();
+        let snapshot_rev = view.snapshot_revision();
+        self.page_tracker_mut()
+            .accept(reply, source, paging_epoch, snapshot_rev)
     }
 
     pub fn page_tracker(&self) -> &PageRequestTracker {

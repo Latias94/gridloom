@@ -14,7 +14,7 @@ Bring your own renderer (GPUI, egui, iced, wgpu, web/WASM, or TUI) — Gridloom 
 [![no_std + alloc](https://img.shields.io/badge/no__std-alloc-informational.svg)](#feature-flags)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](#crates)
 
-[Quick start](#quick-start) · [Design pillars](#design-pillars) · [Examples](#examples) · [Benchmarks](#benchmarks) · [Crates](#crates) · [Architecture](ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
+[Quick start](#quick-start) · [Host integration guide](docs/HOST_INTEGRATION_GUIDE.md) · [Design pillars](#design-pillars) · [Examples](#examples) · [Benchmarks](#benchmarks) · [Crates](#crates) · [Architecture](ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
 ## Design pillars
 
@@ -31,14 +31,14 @@ With Rust **1.88** or later, add `gridloom` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-gridloom = "0.2"
+gridloom = "0.3"
 ```
 
-Both crates use `#![no_std] + alloc`. Enable `serde` to persist layout snapshots.
+Both crates use `#![no_std] + alloc`. Enable `serde` to persist portable layout snapshots (`LayoutSnapshot` v6) and source-scoped view state (`ViewStateSnapshot` v1).
 
 ```toml
 [dependencies]
-gridloom = { version = "0.2", features = ["serde"] }
+gridloom = { version = "0.3", features = ["serde"] }
 ```
 
 ### Minimal `TableView` over a slice
@@ -146,13 +146,15 @@ Measured with `cargo bench -p gridloom-bench --bench gridloom_bench` on an Intel
 | `gridloom-testkit` | Workspace only | Linear & pixel-by-pixel DPI reference oracles, counting allocator (10,000-frame 0-alloc gate), deterministic dual-host replay harness, and `proptest` invariants. |
 | `gridloom-bench` | Workspace only | Criterion microbenchmarks for 1M × 200 projection, hit-testing, variable-height axes, sorting, and TreeGrid filtering. |
 
-## Architecture & ADRs
+## Architecture, Guides & ADRs
 
+- [docs/HOST_INTEGRATION_GUIDE.md](docs/HOST_INTEGRATION_GUIDE.md) — End-to-end host integration best practices (frame loop, `EffectOwner` routing, `display_rows()`, variable heights, `Auto` widths, `RemotePassthrough`, `WriteSettlement` Host Undo, persistence, and anti-patterns).
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Module topology, data flow, and hard invariants.
 - [ADR-0001](docs/adr/0001-identity-topology-and-anti-aba.md) — Identity, DAG topology, and anti-ABA writes.
 - [ADR-0002](docs/adr/0002-short-lease-datasource-and-execution-plan.md) — Short-lease `DataSource` and multi-stage execution plan.
 - [ADR-0003](docs/adr/0003-axis-geometry-and-zero-alloc-projection.md) — Fixed-point axes, three-pane geometry, and zero-allocation projection.
 - [ADR-0004](docs/adr/0004-atomic-reducer-and-single-history-ownership.md) — Atomic reducer, explicit tree overlays, and single history ownership.
+- [ADR-0005](docs/adr/0005-v03-host-ergonomics-and-transactions.md) — v0.3 host ergonomics, transactional layouts, and source-scoped protocols.
 
 ## License
 

@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- **Measurement & height lifecycle APIs**: `clear_row_measurements(_with_source)`, `retain_row_measurements(_with_source)`, `invalidate_row_measurements_except_width_sig(_with_source)`, `reconcile_measurement_identities` (three-state safe on windowed sources), `clear/retain_row_height_overrides(_with_source)`, `record_row_measurements(_with_source)` batched height updates, `StaleHeightPolicy::{KeepUntilMeasured, RevertToFallback}`, `height_driving_width_signature()`, `auto_invalidate_height_driving`, and an `O(1)` `RowAxis::fixed` fast path when clearing measurements with zero overrides.
+- **`WidthPolicy::Auto` measured column widths**: `measured_column_width`, `set_measured_column_width`, `clear_measured_column_width`, and `clear_measured_column_widths` on both `GridEngine` and `TableView` (`preview > manual > measured > fallback`), kept cleanly separate from persisted `manual_widths`.
+- **Zero-allocation snapshot helpers & external headers**: `GridViewSnapshot::display_rows()`, `columns_in_visual_order()`, `columns_in_pane()`, `column_by_visual_index()`, `center_clip_subpx()`, `unoccluded_body_clip_y()`, `pane_clips_subpx`, `content_point_subpx()`, `HeaderFragment` `col_start`/`col_end`, `SelectionFragment` `range_index`/`active`, `LogicalHeaderCell` + `project_logical_headers(_into)` (including `header_row_height_subpx == 0`), and `SolvedColumns` / `RowAxis` range overlap helpers.
+- **Sticky-safe navigation & scroll anchoring**: `scroll_offset_for_rank`, `reveal_row_scroll_offset`, `reveal_column_scroll_offset`, `page_row`, `scroll_to_row(_with_source)`, lease-aware `capture_scroll_anchor_with_source` / `scroll_to_with_source` / `scroll_by_with_source` / `set_viewport_with_source`, `HorizontalAnchorMode::KeepLeadingCenterColumn`, and symmetric pinned-band getters (`pinned_row_specs`, `row_axis_for_band`, `row_height_at`).
+- **Remote passthrough, paging & analytics**: `ProjectionMode::RemotePassthrough`, wired `SourceCapabilities::remote_grouping`, `FlatTailPolicy::Placeholder`, `DataSource::snapshot_revision()`, `PreparedView::snapshot_revision()`, `PreparedView::{locate_display_key_with_source, source_ordinal_at, data_row_count, nth_data_rank, next_page_hint}`, `GridEngine::{make_page_key, accept_page_reply, set_page_request_budget}`, `PageRequestTracker::{pending, iter_pending, cancel, retain, capacity, remaining}`, `GroupKeyMode::TypedExact`, `Aggregation::SumExact` (`group/footer_aggregates_exact`), read-only `column_facets_for_query`, and `set_filter_expr`.
+- **Transactional editing, Host Undo & scoped effects**: `GridError::ActiveEditConflict`, `Input::SetDraftValue`, `EditSessionId`-scoped `TextInput`/`ImeComposition`, `plan_paste_patches_with`, `WriteSettlement` + `Effect::WriteSettled` + `take/drain_write_settlements` + `dropped_write_settlements`, `HistoryRecordOutcome::SkippedOverBudget` + `Effect::HistoryBarrier`, `EffectOwner` (`Effect::owner` / `is_engine_effect`), `EffectQueue::{capacity, len, is_empty, drain}`, `GridEngine::{active_edit, in_flight_write}`, `KeyCode::Paste`/`Cut` effects, DAG occurrence/subtree selection (`select_tree_subtree`, `retire_selection_identities`, `clear_selection_preserving_focus`), `TreeDisclosureMetrics` + `tree_disclosure_rect` + `hit_hint_for_tree`, `resolve_pending_focus`, `navigation_target`, `DragScrollConfig` 2D auto-scroll with sub-millisecond remainder accumulation, and dynamic variable-height `PageUp`/`PageDown`.
+- **Transactional column layouts, `TableView` parity & facade v6**: `ColumnLayoutPatch` + `apply_column_layout(_with_default_height)` + `try_set_direction`, unified `ViewportLayoutKernel` powering full `TableView` parity & scroll clamping, unified bounded `SourceStagingTable` (`clear_staged_source`, `clear_all_staged_sources`, `staged_source_count`, `set_max_staged_sources`), persistent nested/filtered group path intents, `SliceSource::try_with_row_id_indexed` + `DuplicateRowIdError`, `LayoutSnapshot` v6 (`PresentationSnapshot`, `TreeLayoutSnapshot`, `capture/apply_table_layout`), source-scoped `ViewStateSnapshot` v1 (`capture/apply_view_state`), `docs/HOST_INTEGRATION_GUIDE.md`, and `docs/adr/0005-v03-host-ergonomics-and-transactions.md`.
+
+### Breaking Changes
+- `Input::TextInput` and `Input::ImeComposition` now carry `session_id: EditSessionId`.
+- `Effect::ToggleSort`, `Effect::ToggleExpand`, `Effect::SetExpanded`, `Effect::SetGroupExpanded`, and `Effect::EnsureCellVisible` carry source/epoch stamps.
+- `GridEngine::clear_override` / `clear_overrides` renamed to `clear_group_expansion_override` / `clear_group_expansion_overrides`.
+- `LAYOUT_SNAPSHOT_VERSION` bumped from `5` to `6`.
+- `HeaderFragment`, `SelectionFragment`, and `GridViewSnapshot` gained new public fields (`col_start`/`col_end`, `range_index`/`active`, `pane_clips_subpx`).
+
 ## [0.2.0]
 
 - Exact mixed numeric comparison, Unicode lowercase text matching, and revisioned host comparators and predicates.
@@ -45,6 +63,7 @@ Initial public release of **Gridloom** (`gridloom-core` and `gridloom`), a pure-
 - **Verification & benchmarking workspace (`gridloom-testkit`, `gridloom-bench`):**
   - Linear and pixel-by-pixel DPI reference oracles, 10,000-frame 0-allocation `GlobalAlloc` gate, deterministic dual-host trace replay harness, `proptest` invariant suites, and Criterion microbenchmarks.
 
-[Unreleased]: https://github.com/Latias94/gridloom/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Latias94/gridloom/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Latias94/gridloom/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Latias94/gridloom/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/gridloom/releases/tag/v0.1.0

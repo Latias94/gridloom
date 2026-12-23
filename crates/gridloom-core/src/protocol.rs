@@ -509,12 +509,29 @@ impl EffectQueue {
         }
     }
 
+    pub const fn capacity(&self) -> usize {
+        self.max_capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     pub fn remaining(&self) -> usize {
         self.max_capacity - self.items.len()
     }
 
     pub fn as_slice(&self) -> &[Effect] {
         &self.items
+    }
+
+    /// Drains all queued effects in FIFO order while retaining internal buffer capacity.
+    pub fn drain(&mut self) -> alloc::vec::Drain<'_, Effect> {
+        self.items.drain(..)
     }
 
     pub fn clear(&mut self) {

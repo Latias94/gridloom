@@ -20,7 +20,7 @@ For most applications, prefer the [`gridloom`](https://crates.io/crates/gridloom
 - **Unified query + DAG-safe `TreeGrid` pipeline**: total-order multi-key sort, 3-valued `FilterExpr`, iterative `TreeIndex` (100k+ depth), separate `RowId` / `OccurrenceId`, and reversible filter expansion state.
 - **Atomic interaction & anti-ABA OCC**: bounded `EffectQueue`, capture-first gestures, token-verified `HitHint`s, single-authority `HistoryOwner`, and streaming bounded TSV/CSV codecs.
 
-See the [repository README](https://github.com/Latias94/gridloom) and [API documentation](https://docs.rs/gridloom-core) for guides, examples, and benchmarks.
+See the [repository README](https://github.com/Latias94/gridloom), [Host Integration Guide](https://github.com/Latias94/gridloom/blob/main/docs/HOST_INTEGRATION_GUIDE.md), and [API documentation](https://docs.rs/gridloom-core) for guides, examples, and benchmarks.
 
 ## License
 
