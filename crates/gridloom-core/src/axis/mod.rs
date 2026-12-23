@@ -492,6 +492,17 @@ impl RowAxis {
         }
     }
 
+    /// Ranks intersecting the half-open global interval, clipped to this axis.
+    pub fn overlapping_rows(&self, start_subpx: SubPx, end_subpx: SubPx) -> core::ops::Range<u64> {
+        let end = end_subpx.min(self.total_extent());
+        if start_subpx >= end {
+            return 0..0;
+        }
+        let first = self.locate(start_subpx).expect("inside axis").0;
+        let last = self.locate(SubPx(end.0 - 1)).expect("inside axis").0;
+        first..last + 1
+    }
+
     /// Returns the containing rank and the offset from that row's leading edge.
     pub fn locate(&self, y: SubPx) -> Option<(u64, SubPx)> {
         if y >= self.total_extent() {

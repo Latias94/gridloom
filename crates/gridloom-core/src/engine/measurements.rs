@@ -35,7 +35,7 @@ impl GridEngine {
         let (dataset, ctx) = self.height_context();
         let changed = dataset.set_default_row_height(source, height_subpx, ctx)?;
         if changed {
-            self.layout.bump_layout_epoch();
+            self.view.columns.bump_layout_epoch();
             self.frame_id = self.frame_id.saturating_add(1);
             self.clamp_scroll();
         }
@@ -222,9 +222,9 @@ impl GridEngine {
             HeightContext {
                 groups,
                 mode: self.anchor_mode,
-                layout: &mut self.vertical_layout,
-                depth: self.viewport.sticky_depth(),
-                scroll: &mut self.viewport.scroll_y,
+                layout: &mut self.view.vertical,
+                depth: self.view.viewport.sticky_depth(),
+                scroll: &mut self.view.viewport.scroll_y,
             },
         )
     }
@@ -323,11 +323,17 @@ impl GridEngine {
         self
     }
     pub(super) fn invalidate_driving_widths(&mut self) -> Result<(), GridError> {
+        self.invalidate_driving_widths_with_lease(None)
+    }
+    pub(super) fn invalidate_driving_widths_with_lease(
+        &mut self,
+        source: Option<&dyn DataSource>,
+    ) -> Result<(), GridError> {
         if let Some(previous) = self.driving_signature {
             let next = self.height_driving_width_signature();
             if previous != next {
                 let (dataset, ctx) = self.height_context();
-                dataset.retain_heights(None, Retention::Measurements(&mut |_, _| false), ctx)?;
+                dataset.retain_heights(source, Retention::Measurements(&mut |_, _| false), ctx)?;
                 self.driving_signature = Some(next);
             }
         }

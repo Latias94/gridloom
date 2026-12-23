@@ -141,10 +141,11 @@ pub use edit::{
 pub use engine::GridEngine;
 pub use error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError, TopologyError};
 pub use geometry::{
-    ColBand, FrameBuffers, FrameRequirements, GridViewSnapshot, HeaderFragment, HitTarget,
-    ProjectionInput, ResizeHandleRect, ResolvedHit, RowBand, RowIdentityMode, SelectionFragment,
-    StickyGroupFragment, VerticalLayout, Viewport, compute_frame_requirements, hit_test,
-    project_into, project_into_with_view_and_selections, resolve_hit, resolve_hit_for_field,
+    ColBand, DisplayRowsIter, FrameBuffers, FrameRequirements, GridViewSnapshot, HeaderFragment,
+    HitTarget, LogicalHeaderCell, ProjectionInput, ResizeHandleRect, ResolvedHit, RowBand,
+    RowIdentityMode, SelectionFragment, StickyGroupFragment, VerticalLayout, Viewport,
+    VisualColsIter, compute_frame_requirements, hit_test, project_into,
+    project_into_with_view_and_selections, resolve_hit, resolve_hit_for_field,
 };
 pub use group::{
     DEFAULT_GROUP_BUDGET, GroupCacheStats, GroupExpansionState, GroupInterner, GroupNode,
@@ -160,6 +161,7 @@ pub use interaction::{
     CursorHint, DirtyFlags, Effect, EffectQueue, GestureFsm, HitHint, Input, InteractionState,
     KeyCode, Modifiers, PointerButton, ReduceContext, WheelUnit,
 };
+pub use layout_state::HorizontalAnchorMode;
 pub use pipeline::{
     DirectMatch, PinnedRowSpec, PreparedRowInfo, PreparedView, RemoteTreeBudgets,
     RemoteTreeSegment, ViewEpochs, prepare_view, prepare_view_with_budgets,

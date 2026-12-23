@@ -107,8 +107,26 @@ fn digest_is_sensitive_to_each_new_geometry_and_identity_field() {
     let mut selections = snapshot.selections.to_vec();
     assert_eq!(selections[0].band, VerticalBand::Body);
     selections[0].band = VerticalBand::PinnedTop;
+    let mut range_index = snapshot.selections.to_vec();
+    range_index[0].range_index += 1;
+    let mut active = snapshot.selections.to_vec();
+    active[0].active = !active[0].active;
+    let mut pane_clips_subpx = snapshot.pane_clips_subpx;
+    pane_clips_subpx[1].0 += 1;
     let shift_start = |(start, end)| (start + 1, end);
     for modified in [
+        gridloom_core::GridViewSnapshot {
+            pane_clips_subpx,
+            ..snapshot
+        },
+        gridloom_core::GridViewSnapshot {
+            selections: &range_index,
+            ..snapshot
+        },
+        gridloom_core::GridViewSnapshot {
+            selections: &active,
+            ..snapshot
+        },
         gridloom_core::GridViewSnapshot {
             pinned_top_rows: &top,
             ..snapshot
@@ -215,6 +233,20 @@ fn digest_captures_each_sticky_header_and_pane_field() {
         panic!("expected leaf header")
     };
     for (field, changed) in [
+        (
+            "header.col_start",
+            HeaderFragment {
+                col_start: header.col_start + 1,
+                ..header
+            },
+        ),
+        (
+            "header.col_end",
+            HeaderFragment {
+                col_end: header.col_end + 1,
+                ..header
+            },
+        ),
         (
             "header.kind leaf id",
             HeaderFragment {

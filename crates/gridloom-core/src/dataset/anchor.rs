@@ -116,6 +116,75 @@ impl AnchorViewport {
         SubPx(desired)
     }
 
+    /// Align the point with the exposed body, or its own sticky slot. At a push-off
+    /// plateau the last matching scroll puts the incoming header in its final slot.
+    pub(crate) fn offset_for_rank(
+        self,
+        view: &PreparedView,
+        axis: &RowAxis,
+        rank: ViewRank,
+        intra: SubPx,
+    ) -> Option<SubPx> {
+        let point = axis
+            .prefix(rank.0)?
+            .0
+            .checked_add(intra.0.min(u64::from(axis.height_at(rank.0)? - 1)))?;
+        let limit = point.min(axis.total_extent().0.saturating_sub(self.body_height));
+        if self.max_sticky_depth == 0 || view.group_spans().is_none() {
+            return Some(SubPx(limit));
+        }
+        let past = |scroll: u64| {
+            let stack = self.sticky(view, axis, scroll, self.max_sticky_depth);
+            let inset = stack
+                .layers()
+                .iter()
+                .find(|layer| layer.rank == rank)
+                .map_or(stack.sticky_inset_subpx, |layer| layer.clip_start_subpx);
+            scroll.saturating_add(inset) > point
+        };
+        Some(SubPx(if past(limit) {
+            first_scroll(0, limit, past).saturating_sub(1)
+        } else {
+            limit
+        }))
+    }
+
+    pub(crate) fn reveal_rank(
+        self,
+        view: &PreparedView,
+        axis: &RowAxis,
+        rank: ViewRank,
+        current: SubPx,
+    ) -> Option<SubPx> {
+        let start = axis.prefix(rank.0)?.0;
+        let height = u64::from(axis.height_at(rank.0)?);
+        let bottom_aligned = (start + height).saturating_sub(self.body_height);
+        let current = current
+            .0
+            .min(axis.total_extent().0.saturating_sub(self.body_height));
+        if self.max_sticky_depth == 0 || view.group_spans().is_none() {
+            return Some(SubPx(current.max(bottom_aligned).min(start)));
+        }
+        let candidate = current.max(bottom_aligned);
+        // Full visibility requires the bottom edge inside the viewport and the top
+        // below the stack. A complete sticky copy also satisfies both conditions.
+        let obscured = |scroll: u64| {
+            let stack = self.sticky(view, axis, scroll, self.max_sticky_depth);
+            if let Some(layer) = stack.layers().iter().find(|layer| layer.rank == rank) {
+                return layer.clip_end_subpx - layer.clip_start_subpx < height;
+            }
+            scroll.saturating_add(stack.sticky_inset_subpx) > start
+        };
+        if !obscured(candidate) {
+            return Some(SubPx(candidate));
+        }
+        if candidate > bottom_aligned && !obscured(bottom_aligned) {
+            return Some(SubPx(first_scroll(bottom_aligned, candidate, obscured) - 1));
+        }
+        // The row cannot fit even at its earliest bottom-aligned position.
+        self.offset_for_rank(view, axis, rank, SubPx::ZERO)
+    }
+
     fn restore_visible_point(
         self,
         view: &PreparedView,
@@ -151,19 +220,12 @@ impl AnchorViewport {
         if exposed_guess == point {
             return guess;
         }
-        let (mut low, mut high) = if exposed_guess < point {
+        let (start, end) = if exposed_guess < point {
             (guess, maximum)
         } else {
             (0, guess)
         };
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if exposed(mid) < point {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
+        let low = first_scroll(start, end, |scroll| exposed(scroll) >= point);
         let left = low.saturating_sub(1);
         if exposed(left).abs_diff(point) < exposed(low).abs_diff(point) {
             left
@@ -171,6 +233,19 @@ impl AnchorViewport {
             low
         }
     }
+}
+
+// The upper bound is known to satisfy the predicate, or is the clamped limit.
+fn first_scroll(mut low: u64, mut high: u64, reached: impl Fn(u64) -> bool) -> u64 {
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if reached(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low
 }
 
 fn outgoing_edges(view: &PreparedView, axis: &RowAxis, id: GroupId) -> Option<(u64, u64)> {

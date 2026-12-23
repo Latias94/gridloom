@@ -273,7 +273,12 @@ impl GridEngine {
 
     /// Toggles sorting on `col_id`, preserving custom sort options. Call [`Self::prepare`] to materialize.
     pub fn toggle_sort(&mut self, col_id: ColId, additive: bool) {
-        if toggle_sort_in_query(self.layout.columns(), &mut self.query, col_id, additive) {
+        if toggle_sort_in_query(
+            self.view.columns.columns(),
+            &mut self.query,
+            col_id,
+            additive,
+        ) {
             self.dirty |= PrepareDirty::ORDER;
         }
     }
@@ -464,9 +469,9 @@ impl GridEngine {
                 },
                 order_dirty: self.dirty.affects_order() || self.staged_trees.contains_key(&id),
                 instance_id: self.instance_id,
-                layout_epoch: self.layout.layout_epoch(),
+                layout_epoch: self.view.columns.layout_epoch(),
                 next_frame_id,
-                scroll_y: self.viewport.scroll_y,
+                scroll_y: self.view.viewport.scroll_y,
                 viewport: self.anchor_viewport(),
                 pinned_rows: [&pins[0], &pins[1]],
             },
@@ -475,10 +480,11 @@ impl GridEngine {
         // All fallible work succeeded — commit atomically!
         if source_changed {
             self.interaction.on_source_changed(effects)?;
-            self.layout
+            self.view
+                .columns
                 .discard_preview_on_source_switch(self.interaction.next_resize_id());
-            self.viewport.scroll_x = SubPx::ZERO;
-            self.viewport.scroll_y = SubPx::ZERO;
+            self.view.viewport.scroll_x = SubPx::ZERO;
+            self.view.viewport.scroll_y = SubPx::ZERO;
         }
         groups.pending.clear();
         self.groups = groups;
@@ -491,7 +497,7 @@ impl GridEngine {
 
         self.frame_id = next_frame_id;
         self.dirty = PrepareDirty::default();
-        self.vertical_layout = candidate.vertical_layout(self.vertical_layout);
+        self.view.vertical = candidate.vertical_layout(self.view.vertical);
 
         let viewport = self.anchor_viewport();
         let focus = self.interaction.selection.focus;
@@ -510,7 +516,7 @@ impl GridEngine {
                 edit: edit_info,
                 groups: &self.groups.interner,
             },
-            &mut self.viewport.scroll_y,
+            &mut self.view.viewport.scroll_y,
         );
         self.clamp_scroll();
         self.refresh_resident_ranks(Some(source));
@@ -526,8 +532,8 @@ impl GridEngine {
         }
         self.interaction.selection.on_view_or_columns_changed(
             self.dataset.view_epoch(),
-            self.layout.col_order_epoch(),
-            self.viewport.direction,
+            self.view.columns.col_order_epoch(),
+            self.view.viewport.direction,
         );
         Ok(self.dataset.prepared().expect("just committed"))
     }

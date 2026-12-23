@@ -12,7 +12,7 @@ pub(super) fn project_selection_ranges(
     let direction = input.viewport.direction;
     let scale = input.viewport.scale;
     let columns = input.columns;
-    for range in stack.iter().copied().chain(active) {
+    for (range_index, range) in stack.iter().copied().chain(active).enumerate() {
         for strip in &projection.strips {
             let Some(axis) = strip.axis else { continue };
             let first = range
@@ -65,6 +65,8 @@ pub(super) fn project_selection_ranges(
                     }
                 }
                 out.push(SelectionFragment {
+                    range_index,
+                    active: range_index == stack.len(),
                     pin: pane.pin,
                     band: strip.band,
                     phys_rect,

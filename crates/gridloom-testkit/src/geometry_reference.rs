@@ -397,6 +397,8 @@ impl<'a> GeometryReference<'a> {
                     }
                 }
                 fragments.push(SelectionFragment {
+                    range_index: 0,
+                    active: true,
                     band,
                     pin,
                     phys_rect,

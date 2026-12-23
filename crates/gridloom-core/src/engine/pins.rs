@@ -1,46 +1,28 @@
 use super::{GridEngine, PrepareDirty};
-use crate::{
-    DataSource, DisplayKey, OccurrenceId, PinnedRowSpec, PlanError, SourceId, SummaryId,
-    VerticalBand, ViewRank,
-};
-use alloc::{collections::BTreeMap, vec::Vec};
+use crate::{DataSource, DisplayKey, PinnedRowSpec, PlanError, SourceId, VerticalBand, ViewRank};
+use alloc::{borrow::Cow, collections::BTreeMap, vec::Vec};
 
 #[derive(Debug, Default)]
 struct Band {
-    summaries: Vec<(usize, SummaryId)>,
-    data: Vec<OccurrenceId>,
+    specs: Vec<PinnedRowSpec>,
 }
 impl Band {
-    fn rows(&self, switched: bool) -> Vec<PinnedRowSpec> {
-        let mut summaries = self.summaries.iter().peekable();
-        let mut rows =
-            Vec::with_capacity(self.summaries.len() + if switched { 0 } else { self.data.len() });
-        if !switched {
-            for &occ in &self.data {
-                while let Some(&(_, id)) = summaries.next_if(|&&(i, _)| i == rows.len()) {
-                    rows.push(PinnedRowSpec::Summary(id));
-                }
-                rows.push(PinnedRowSpec::Data(occ));
-            }
-        }
-        rows.extend(summaries.map(|&(_, id)| PinnedRowSpec::Summary(id)));
-        rows
+    // The ordered slice belongs to the current source. Only summary identities
+    // are portable, and a successful switch replaces this entire slice.
+    fn summaries(&self) -> impl Iterator<Item = crate::SummaryId> + '_ {
+        self.specs.iter().filter_map(|spec| match spec {
+            PinnedRowSpec::Summary(id) => Some(*id),
+            PinnedRowSpec::Data(_) => None,
+        })
     }
     fn replace(&mut self, rows: impl IntoIterator<Item = PinnedRowSpec>) -> bool {
         let mut changed = false;
-        let mut data = 0;
-        let mut summaries = 0;
-        for (i, row) in rows.into_iter().enumerate() {
-            match row {
-                PinnedRowSpec::Data(occ) => changed |= replace_at(&mut self.data, &mut data, occ),
-                PinnedRowSpec::Summary(id) => {
-                    changed |= replace_at(&mut self.summaries, &mut summaries, (i, id));
-                }
-            }
+        let mut count = 0;
+        for row in rows {
+            changed |= replace_at(&mut self.specs, &mut count, row);
         }
-        changed |= data != self.data.len() || summaries != self.summaries.len();
-        self.data.truncate(data);
-        self.summaries.truncate(summaries);
+        changed |= count != self.specs.len();
+        self.specs.truncate(count);
         changed
     }
 }
@@ -71,20 +53,36 @@ pub(super) struct PinnedAndResidentState {
     staged: BTreeMap<SourceId, Staged>,
 }
 impl PinnedAndResidentState {
-    pub(super) fn candidate(&self, id: SourceId, switched: bool) -> [Vec<PinnedRowSpec>; 2] {
-        core::array::from_fn(
-            |i| match self.staged.get(&id).and_then(|s| s.bands[i].as_ref()) {
-                Some(band) => band.rows(false),
-                None => self.bands[i].rows(switched),
-            },
-        )
+    pub(super) fn specs(&self, band: VerticalBand) -> &[PinnedRowSpec] {
+        match band {
+            VerticalBand::PinnedTop => &self.bands[0].specs,
+            VerticalBand::PinnedBottom => &self.bands[1].specs,
+            _ => &[],
+        }
+    }
+    pub(super) fn candidate(&self, id: SourceId, switched: bool) -> [Cow<'_, [PinnedRowSpec]>; 2] {
+        core::array::from_fn(|i| {
+            if let Some(staged) = self.staged.get(&id).and_then(|s| s.bands[i].as_ref()) {
+                Cow::Borrowed(staged.specs.as_slice())
+            } else if switched {
+                Cow::Owned(
+                    self.bands[i]
+                        .summaries()
+                        .map(PinnedRowSpec::Summary)
+                        .collect(),
+                )
+            } else {
+                Cow::Borrowed(self.bands[i].specs.as_slice())
+            }
+        })
     }
     pub(super) fn commit(&mut self, id: SourceId, switched: bool) {
         if switched {
             self.keys.clear();
             self.ranks.clear();
             for band in &mut self.bands {
-                band.data.clear();
+                band.specs
+                    .retain(|spec| matches!(spec, PinnedRowSpec::Summary(_)));
             }
         }
         if let Some(staged) = self.staged.remove(&id) {

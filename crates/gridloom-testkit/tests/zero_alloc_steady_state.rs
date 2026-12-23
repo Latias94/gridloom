@@ -258,7 +258,10 @@ fn steady_state_projection_and_hit_test_allocate_zero_bytes_across_10000_frames(
             ) {
                 hit_acc += 1;
             }
-            black_box(snap.rows.len());
+            black_box(snap.display_rows().count());
+            black_box(snap.columns_in_visual_order().rev().count());
+            black_box(snap.content_point_subpx(180, 140));
+            black_box(snap.column_by_visual_index(1));
             black_box(snap.selections.len());
         }
         hit_acc
@@ -366,10 +369,27 @@ fn grouped_rtl_with_pins_stays_allocation_free_and_checks_every_buffer_atomicall
             .all(|pair| pair[0].rank < pair[1].rank)
     );
     check_capacity_atomicity(&engine, req, &buffers);
+    let mut external_headers = Vec::new();
+    engine.project_logical_headers_into(true, &mut external_headers);
     let ((), allocs) = measure_allocs(|| {
         for _ in 0..1_000 {
             let snapshot = engine.project_into(&mut buffers).unwrap();
             assert_eq!(snapshot.sticky.len(), 2);
+            assert_eq!(
+                snapshot
+                    .display_rows()
+                    .filter(|(_, sticky)| *sticky)
+                    .count(),
+                2
+            );
+            for column in snapshot.columns_in_visual_order() {
+                assert_eq!(
+                    snapshot.column_by_visual_index(column.visual_col),
+                    Some(column)
+                );
+            }
+            engine.project_logical_headers_into(true, &mut external_headers);
+            black_box(&external_headers);
             assert!(snapshot.rows.iter().all(|row| row.key.is_some()));
             assert!(matches!(
                 engine.hit_test(&snapshot, 40, snapshot.body_clip_y.0),

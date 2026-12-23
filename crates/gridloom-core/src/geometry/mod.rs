@@ -108,6 +108,9 @@ pub struct ColBand {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeaderFragment {
+    /// Half-open display column interval of the original, pane-split span.
+    pub col_start: u32,
+    pub col_end: u32,
     pub kind: HeaderKind,
     pub pin: PinZone,
     pub depth: u16,
@@ -120,6 +123,8 @@ pub struct HeaderFragment {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StickyGroupFragment {
+    pub clip_y0: i64,
+    pub clip_y1: i64,
     pub group_id: GroupId,
     pub rank: ViewRank,
     pub depth: u16,
@@ -131,6 +136,9 @@ pub struct StickyGroupFragment {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectionFragment {
+    /// Index in the selection stack, or its length for the active range.
+    pub range_index: usize,
+    pub active: bool,
     pub pin: PinZone,
     pub band: VerticalBand,
     pub phys_rect: PhysicalRect,
@@ -270,6 +278,9 @@ pub struct GridViewSnapshot<'b> {
     /// Boundaries of the three pane slices in `cols`.
     pub col_splits: [usize; 4],
     pub pane_clips: [PhysicalRect; 3],
+    /// Logical viewport-local clips in left, center, right order.
+    pub pane_clips_subpx: [(i64, i64); 3],
+    pub body_clip_y_subpx: (i64, i64),
     pub header_clip_y: (i32, i32),
     pub pinned_top_clip_y: (i32, i32),
     pub body_clip_y: (i32, i32),
@@ -303,6 +314,9 @@ pub struct ProjectionInput<'a> {
 mod hit;
 mod projection;
 mod selection;
+mod snapshot;
+pub(crate) use projection::logical_headers;
+pub use snapshot::{DisplayRowsIter, LogicalHeaderCell, VisualColsIter};
 
 pub use hit::{HitTarget, ResolvedHit, hit_test, resolve_hit, resolve_hit_for_field};
 pub use projection::{
@@ -659,6 +673,8 @@ mod tests {
                 group_id: OUTER,
                 rank: ViewRank(0),
                 depth: 0,
+                clip_y0: 231,
+                clip_y1: 313,
                 local_y0: 123,
                 local_y1: 313,
                 phys_y0: 4,
@@ -685,6 +701,8 @@ mod tests {
         )
         .unwrap();
         buffers.selections.push(SelectionFragment {
+            range_index: 0,
+            active: true,
             pin: PinZone::Center,
             band: VerticalBand::Body,
             phys_rect: PhysicalRect {

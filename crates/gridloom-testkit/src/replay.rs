@@ -154,6 +154,14 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
     hasher.write_u64(snapshot.content_size.1.0);
     hasher.write_u64(snapshot.direction as u64);
     hasher.write_u64(snapshot.identity_mode as u64);
+    for (start, end) in snapshot
+        .pane_clips_subpx
+        .into_iter()
+        .chain([snapshot.body_clip_y_subpx])
+    {
+        hasher.write_i64(start);
+        hasher.write_i64(end);
+    }
     for clip in snapshot.pane_clips {
         hasher.write_i32(clip.x0);
         hasher.write_i32(clip.y0);
@@ -191,6 +199,8 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
     }
     hasher.write_u64(snapshot.headers.len() as u64);
     for header in snapshot.headers {
+        hasher.write_u64(u64::from(header.col_start));
+        hasher.write_u64(u64::from(header.col_end));
         let (kind, id) = match header.kind {
             HeaderKind::Group(id) => (0, id.0),
             HeaderKind::Leaf(id) => (1, id.0),
@@ -215,6 +225,8 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
     }
     hasher.write_u64(snapshot.sticky.len() as u64);
     for sticky in snapshot.sticky {
+        hasher.write_i64(sticky.clip_y0);
+        hasher.write_i64(sticky.clip_y1);
         hasher.write_u64(sticky.group_id.0);
         hasher.write_u64(sticky.rank.0);
         hasher.write_u64(u64::from(sticky.depth));
@@ -223,6 +235,8 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
     }
     hasher.write_u64(snapshot.selections.len() as u64);
     for sel in snapshot.selections {
+        hasher.write_u64(sel.range_index as u64);
+        hasher.write_u64(u64::from(sel.active));
         hasher.write_i32(sel.phys_rect.x0);
         hasher.write_i32(sel.phys_rect.y0);
         hasher.write_i32(sel.phys_rect.x1);

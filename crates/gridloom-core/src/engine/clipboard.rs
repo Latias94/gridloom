@@ -30,13 +30,13 @@ impl GridEngine {
             return Ok(());
         };
         prepared.validate_lease(source)?;
-        if self.layout.preview_order_diverged() {
+        if self.view.columns.preview_order_diverged() {
             return Err(GridError::InvalidInput);
         }
         export_view_range(
             prepared,
-            self.layout.solved_columns(),
-            self.viewport.direction,
+            self.view.columns.solved_columns(),
+            self.view.viewport.direction,
             source,
             range,
             sink,
@@ -66,13 +66,13 @@ impl GridEngine {
             return Ok(());
         };
         prepared.validate_lease(source)?;
-        if self.layout.preview_order_diverged() {
+        if self.view.columns.preview_order_diverged() {
             return Err(GridError::InvalidInput);
         }
         export_view_range(
             prepared,
-            self.layout.solved_columns(),
-            self.viewport.direction,
+            self.view.columns.solved_columns(),
+            self.view.viewport.direction,
             source,
             range,
             sink,
@@ -98,15 +98,15 @@ impl GridEngine {
         let Some(prepared) = self.dataset.prepared() else {
             return Ok(Vec::new());
         };
-        if self.layout.preview_order_diverged() {
+        if self.view.columns.preview_order_diverged() {
             return Err(GridError::InvalidInput);
         }
         plan_view_paste_patches(
             PasteView {
                 prepared,
-                solved: self.layout.solved_columns(),
-                columns: self.layout.columns(),
-                direction: self.viewport.direction,
+                solved: self.view.columns.solved_columns(),
+                columns: self.view.columns.columns(),
+                direction: self.view.viewport.direction,
                 token,
             },
             origin,

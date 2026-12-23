@@ -18,7 +18,9 @@ use crate::column::{
     compile_headers_for_schema, prune_header_groups, solve_column_widths_with_policy,
 };
 use crate::error::{GridError, OverflowError, PlanError};
-use crate::geometry::{HitTarget, RowIdentityMode};
+use crate::geometry::{
+    HitTarget, LogicalHeaderCell, ProjectionInput, RowIdentityMode, VerticalLayout, Viewport,
+};
 use crate::id::{ColId, FieldId};
 use crate::pipeline::{PreparedView, validate_frame_lease};
 use crate::plan::{QuerySpec, SortKeySpec};
@@ -157,6 +159,132 @@ struct ResizePreviewState {
     order_diverged: bool,
 }
 
+/// Policy for horizontal scroll when the column layout changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HorizontalAnchorMode {
+    #[default]
+    ClampOnly,
+    /// Preserve the column at the center pane's leading edge (right in RTL)
+    /// and its intra-column offset. Falls back to clamping if it leaves the pane.
+    KeepLeadingCenterColumn,
+}
+
+#[derive(Debug)]
+pub(crate) struct ViewportLayoutKernel {
+    pub(crate) columns: ColumnLayoutState,
+    pub(crate) viewport: Viewport,
+    pub(crate) vertical: VerticalLayout,
+    pub(crate) horizontal_anchor_mode: HorizontalAnchorMode,
+}
+
+impl ViewportLayoutKernel {
+    pub(crate) fn new(columns: Vec<ColumnDef>, viewport: Viewport) -> Result<Self, GridError> {
+        let columns =
+            ColumnLayoutState::new(columns, viewport.width_subpx, DEFAULT_MIN_CENTER_SUBPX)?;
+        let mut kernel = Self {
+            columns,
+            viewport,
+            vertical: VerticalLayout::default(),
+            horizontal_anchor_mode: HorizontalAnchorMode::default(),
+        };
+        kernel.vertical = kernel.vertical_layout(viewport.height_subpx, [0, 0]);
+        Ok(kernel)
+    }
+
+    pub(crate) fn vertical_layout(&self, height: u32, [top, bottom]: [u64; 2]) -> VerticalLayout {
+        let header = u64::from(self.columns.compiled_headers().depth)
+            * u64::from(self.viewport.header_row_height_subpx);
+        VerticalLayout::new(height, header, top, bottom)
+    }
+
+    pub(crate) fn clamp_scroll(&mut self, extent: SubPx) {
+        let cols = self.columns.solved_columns();
+        let vp = &mut self.viewport;
+        let width = cols.center_window(vp.width_subpx);
+        vp.scroll_x.0 = vp.scroll_x.0.min(cols.center_width.0.saturating_sub(width));
+        vp.scroll_y.0 = vp
+            .scroll_y
+            .0
+            .min(extent.0.saturating_sub(self.vertical.body_height()));
+    }
+
+    fn capture_horizontal_anchor(&self) -> Option<(ColId, u64)> {
+        let cols = self.columns.solved_columns();
+        if self.horizontal_anchor_mode == HorizontalAnchorMode::ClampOnly
+            || cols.center_window(self.viewport.width_subpx) == 0
+        {
+            return None;
+        }
+        let x = cols.left_width.0.checked_add(self.viewport.scroll_x.0)?;
+        let index = cols.edges[1..].partition_point(|&edge| edge <= x);
+        (index < cols.center_end).then(|| (cols.cols[index].col_id, x - cols.edges[index]))
+    }
+
+    fn restore_horizontal_anchor(&self, (id, intra): (ColId, u64)) -> Option<SubPx> {
+        let cols = self.columns.solved_columns();
+        let index = cols.col_index_by_id(id)?;
+        let col = &cols.cols[index];
+        if col.effective_pin != PinZone::Center {
+            return None;
+        }
+        let start = cols.edges[index] - cols.left_width.0;
+        let offset = intra.min(u64::from(col.width_subpx.saturating_sub(1)));
+        Some(SubPx(start + offset))
+    }
+
+    pub(crate) fn mutate_columns(
+        &mut self,
+        apply: impl FnOnce(&mut ColumnLayoutState, u32) -> Result<LayoutMutation, GridError>,
+    ) -> Result<LayoutMutation, GridError> {
+        let anchor = self.capture_horizontal_anchor();
+        let mut mutation = apply(&mut self.columns, self.viewport.width_subpx)?;
+        if mutation.layout_changed
+            && let Some(x) = anchor.and_then(|a| self.restore_horizontal_anchor(a))
+        {
+            mutation.restored_scroll_x = Some(x);
+        }
+        Ok(mutation)
+    }
+
+    pub(crate) fn logical_headers(
+        &self,
+        include_overscan: bool,
+        emit: impl FnMut(LogicalHeaderCell),
+    ) {
+        crate::geometry::logical_headers(
+            self.columns.solved_columns(),
+            self.columns.compiled_headers(),
+            self.viewport,
+            include_overscan,
+            emit,
+        );
+    }
+
+    pub(crate) fn projection_input<'a>(
+        &'a self,
+        token: crate::FrameToken,
+        rows: &'a crate::RowAxis,
+        prepared: Option<&'a PreparedView>,
+        resize_handle_half_width_subpx: u32,
+    ) -> ProjectionInput<'a> {
+        let headers = self.columns.compiled_headers();
+        ProjectionInput {
+            token,
+            rows,
+            columns: self.columns.solved_columns(),
+            headers: (headers.depth > 0).then_some(headers),
+            viewport: self.viewport,
+            vertical_layout: self.vertical,
+            pinned_top_axis: None,
+            pinned_bottom_axis: None,
+            pinned_resident_ranks: &[],
+            interaction_residents: &[],
+            group_spans: prepared.and_then(PreparedView::group_spans),
+            resize_handle_half_width_subpx,
+        }
+    }
+}
+
 /// Outcome of a committed column-layout mutation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LayoutMutation {
@@ -275,15 +403,6 @@ impl ColumnLayoutState {
     pub(crate) fn bump_col_order_epoch(&mut self) {
         self.bump_layout_epoch();
         self.col_order_epoch = self.col_order_epoch.saturating_add(1);
-    }
-
-    /// Computes horizontal bounds of the center scroll pane for `viewport_width_subpx`.
-    pub(crate) fn center_pane_bounds_subpx(&self, viewport_width_subpx: u32) -> (i64, i64) {
-        let solved = self.solved_columns();
-        let width = u64::from(viewport_width_subpx);
-        let left_clip = solved.left_width.0.min(width);
-        let right_clip = width.saturating_sub(solved.right_width.0).max(left_clip);
-        (left_clip as i64, right_clip as i64)
     }
 
     fn effective_overrides(

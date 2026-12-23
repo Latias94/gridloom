@@ -1,11 +1,12 @@
 //! Full single-authority headless Data Grid and `TreeGrid` engine.
 //!
-//! Orchestrates `ColumnLayoutState`, `BoundDataset`, and [`InteractionState`]
+//! Orchestrates `ViewportLayoutKernel`, `BoundDataset`, and [`InteractionState`]
 //! under strict transactional boundaries without retaining host data borrows.
 
 mod analytics;
 mod clipboard;
 mod measurements;
+mod navigation;
 mod pins;
 mod query;
 use crate::SourceId;
@@ -36,7 +37,7 @@ use crate::interaction::{
     DirtyFlags, Effect, EffectQueue, HitHint, Input, InteractionState, ReduceContext,
 };
 use crate::layout_state::{
-    ColumnLayoutState, DEFAULT_MIN_CENTER_SUBPX, LayoutMutation, next_view_instance_id,
+    ColumnLayoutState, LayoutMutation, ViewportLayoutKernel, next_view_instance_id,
     validate_hit_against_prepared,
 };
 use crate::pipeline::{PreparedView, RemoteTreeBudgets, ViewEpochs};
@@ -44,7 +45,7 @@ use crate::plan::{PageRequestTracker, QuerySpec};
 use crate::selection::{CellRange, FocusTarget, MatchMembership};
 use crate::source::{DataSource, OwnedValue};
 use crate::tree::{ExpandDepth, TreeExpansionState};
-use crate::units::{LayoutDirection, PinZone, SUBPX_PER_PX, SubPx, VerticalBand};
+use crate::units::{LayoutDirection, PinZone, SUBPX_PER_PX, VerticalBand};
 
 const DEFAULT_HANDLE_HALF_WIDTH_SUBPX: u32 = 4 * SUBPX_PER_PX;
 const DEFAULT_CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -57,7 +58,7 @@ const DEFAULT_CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug)]
 pub struct GridEngine {
     instance_id: u64,
-    layout: ColumnLayoutState,
+    view: ViewportLayoutKernel,
     query: QuerySpec,
     configured_expand_depth: ExpandDepth,
     tree_expansion: TreeExpansionState,
@@ -68,8 +69,7 @@ pub struct GridEngine {
 
     dataset: BoundDataset,
     anchor_mode: AnchorMode,
-    viewport: Viewport,
-    vertical_layout: VerticalLayout,
+
     pins: PinnedAndResidentState,
     cancelled_gesture: crate::gesture::GestureFsm,
     resize_handle_half_width_subpx: u32,
@@ -88,19 +88,11 @@ impl GridEngine {
             header_row_height_subpx: 28 * SUBPX_PER_PX,
             ..Viewport::default()
         };
-        let layout =
-            ColumnLayoutState::new(columns, viewport.width_subpx, DEFAULT_MIN_CENTER_SUBPX)?;
+        let view = ViewportLayoutKernel::new(columns, viewport)?;
         let dataset = BoundDataset::new(default_row_height_subpx)?;
-        let vertical_layout = VerticalLayout::new(
-            viewport.height_subpx,
-            u64::from(layout.compiled_headers().depth)
-                * u64::from(viewport.header_row_height_subpx),
-            0,
-            0,
-        );
         Ok(Self {
             instance_id: next_view_instance_id(),
-            layout,
+            view,
             query: QuerySpec::default(),
             configured_expand_depth: ExpandDepth::None,
             tree_expansion: TreeExpansionState::default(),
@@ -111,8 +103,7 @@ impl GridEngine {
 
             dataset,
             anchor_mode: AnchorMode::Anchor,
-            viewport,
-            vertical_layout,
+
             pins: PinnedAndResidentState::default(),
             cancelled_gesture: crate::gesture::GestureFsm::Idle,
             resize_handle_half_width_subpx: DEFAULT_HANDLE_HALF_WIDTH_SUBPX,
@@ -157,8 +148,8 @@ impl GridEngine {
 
     /// Replaces multi-level column header groups transactionally.
     pub fn set_header_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), GridError> {
-        if let Some(saved_scroll_x) = self.layout.set_header_groups(groups)? {
-            self.viewport.scroll_x = saved_scroll_x;
+        if let Some(saved_scroll_x) = self.view.columns.set_header_groups(groups)? {
+            self.view.viewport.scroll_x = saved_scroll_x;
             self.invalidate_driving_widths()?;
         }
         self.refresh_vertical_layout();
@@ -185,11 +176,12 @@ impl GridEngine {
             }
         }
         let mutation = self
-            .layout
-            .set_columns(columns, self.viewport.width_subpx)?;
+            .view
+            .columns
+            .set_columns(columns, self.view.viewport.width_subpx)?;
         match self.interaction.selection.focus {
             FocusTarget::Header(col) | FocusTarget::Cell { col, .. }
-                if !self.layout.columns().iter().any(|c| c.id == col) =>
+                if !self.view.columns.columns().iter().any(|c| c.id == col) =>
             {
                 self.interaction.selection.focus = FocusTarget::None;
                 let _ = self.dataset.sync_focus_resident(None, FocusTarget::None);
@@ -198,7 +190,8 @@ impl GridEngine {
         }
         self.cancel_layout_gesture();
         let preview_scroll = self
-            .layout
+            .view
+            .columns
             .invalidate_resize_gestures(self.interaction.next_resize_id());
         self.finish_layout_mutation(LayoutMutation {
             restored_scroll_x: mutation.restored_scroll_x.or(preview_scroll),
@@ -224,7 +217,7 @@ impl GridEngine {
 
     /// Returns the active pinned-column demotion policy.
     pub fn pin_demotion_policy(&self) -> PinDemotionPolicy {
-        self.layout.pin_demotion_policy()
+        self.view.columns.pin_demotion_policy()
     }
 
     /// Configures how pinned columns behave when the viewport is narrow.
@@ -238,12 +231,13 @@ impl GridEngine {
 
     /// Updates how pinned columns behave when the viewport is narrow.
     pub fn set_pin_demotion_policy(&mut self, policy: PinDemotionPolicy) -> Result<(), GridError> {
-        if self.layout.pin_demotion_policy() == policy {
+        if self.view.columns.pin_demotion_policy() == policy {
             return Ok(());
         }
         let mutation = self
-            .layout
-            .set_pin_demotion_policy(policy, self.viewport.width_subpx)?;
+            .view
+            .columns
+            .set_pin_demotion_policy(policy, self.view.viewport.width_subpx)?;
         self.finish_layout_mutation(mutation);
         self.invalidate_driving_widths()?;
         Ok(())
@@ -258,20 +252,20 @@ impl GridEngine {
     }
 
     pub fn columns(&self) -> &[ColumnDef] {
-        self.layout.columns()
+        self.view.columns.columns()
     }
 
     /// Returns the committed manual width override for `col_id`, if any (excluding live drag preview).
     pub fn manual_width(&self, col_id: ColId) -> Option<u32> {
-        self.layout.manual_width(col_id)
+        self.view.columns.manual_width(col_id)
     }
 
     pub fn solved_columns(&self) -> &SolvedColumns {
-        self.layout.solved_columns()
+        self.view.columns.solved_columns()
     }
 
     pub fn compiled_headers(&self) -> &CompiledHeaders {
-        self.layout.compiled_headers()
+        self.view.columns.compiled_headers()
     }
 
     pub fn query(&self) -> &QuerySpec {
@@ -291,11 +285,11 @@ impl GridEngine {
     }
 
     pub fn viewport(&self) -> Viewport {
-        self.viewport
+        self.view.viewport
     }
 
     pub fn vertical_layout(&self) -> VerticalLayout {
-        self.vertical_layout
+        self.view.vertical
     }
 
     #[must_use]
@@ -305,9 +299,9 @@ impl GridEngine {
     }
 
     pub fn set_direction(&mut self, direction: LayoutDirection) {
-        if self.viewport.direction != direction {
-            self.viewport.direction = direction;
-            self.layout.bump_col_order_epoch();
+        if self.view.viewport.direction != direction {
+            self.view.viewport.direction = direction;
+            self.view.columns.bump_col_order_epoch();
             self.finish_layout_mutation(LayoutMutation {
                 order_changed: true,
                 ..LayoutMutation::default()
@@ -506,17 +500,17 @@ impl GridEngine {
         let Some(prepared) = self.dataset.prepared() else {
             return false;
         };
-        if self.layout.preview_order_diverged()
+        if self.view.columns.preview_order_diverged()
             || row >= prepared.row_count()
-            || col >= self.layout.solved_columns().cols.len() as u32
+            || col >= self.view.columns.solved_columns().cols.len() as u32
         {
             return false;
         }
         self.interaction.selection.ranges.begin(
             (
                 self.dataset.view_epoch(),
-                self.layout.col_order_epoch(),
-                self.viewport.direction,
+                self.view.columns.col_order_epoch(),
+                self.view.viewport.direction,
             ),
             row,
             col,
@@ -553,17 +547,17 @@ impl GridEngine {
         let Some(prepared) = self.dataset.prepared() else {
             return false;
         };
-        if self.layout.preview_order_diverged()
+        if self.view.columns.preview_order_diverged()
             || row >= prepared.row_count()
-            || col >= self.layout.solved_columns().cols.len() as u32
+            || col >= self.view.columns.solved_columns().cols.len() as u32
         {
             return false;
         }
         self.interaction.selection.ranges.extend(
             (
                 self.dataset.view_epoch(),
-                self.layout.col_order_epoch(),
-                self.viewport.direction,
+                self.view.columns.col_order_epoch(),
+                self.view.viewport.direction,
             ),
             row,
             col,
@@ -618,54 +612,32 @@ impl GridEngine {
             query_epoch: self.dataset.query_epoch(),
             paging_epoch: self.prepared().map_or(0, PreparedView::paging_epoch),
             view_epoch: self.dataset.view_epoch(),
-            layout_epoch: self.layout.layout_epoch(),
+            layout_epoch: self.view.columns.layout_epoch(),
             frame_id: self.frame_id,
         }
     }
 
     pub fn col_order_epoch(&self) -> u64 {
-        self.layout.col_order_epoch()
+        self.view.columns.col_order_epoch()
     }
 
     fn refresh_vertical_layout(&mut self) {
-        let [top, bottom] = self.dataset.pinned_extents();
-        self.vertical_layout = VerticalLayout::new(
-            self.viewport.height_subpx,
-            u64::from(self.layout.compiled_headers().depth)
-                * u64::from(self.viewport.header_row_height_subpx),
-            top,
-            bottom,
+        self.view.vertical = self.view.vertical_layout(
+            self.view.viewport.height_subpx,
+            self.dataset.pinned_extents(),
         );
     }
 
     fn anchor_viewport(&self) -> AnchorViewport {
         AnchorViewport {
-            body_height: self.vertical_layout.body_height(),
-            max_sticky_depth: self.viewport.sticky_depth(),
+            body_height: self.view.vertical.body_height(),
+            max_sticky_depth: self.view.viewport.sticky_depth(),
         }
     }
 
     fn clamp_scroll(&mut self) {
-        let (cx0, cx1) = self
-            .layout
-            .center_pane_bounds_subpx(self.viewport.width_subpx);
-        let center_window = (cx1 - cx0).max(0) as u64;
-        let max_x = self
-            .layout
-            .solved_columns()
-            .center_width
-            .0
-            .saturating_sub(center_window);
-        self.viewport.scroll_x = SubPx(self.viewport.scroll_x.0.min(max_x));
-
-        let body_h = self.vertical_layout.body_height();
-        let max_y = self
-            .dataset
-            .row_axis()
-            .total_extent()
-            .0
-            .saturating_sub(body_h);
-        self.viewport.scroll_y = SubPx(self.viewport.scroll_y.0.min(max_y));
+        self.view
+            .clamp_scroll(self.dataset.row_axis().total_extent());
     }
 
     fn finish_layout_mutation(&mut self, mutation: LayoutMutation) {
@@ -674,17 +646,18 @@ impl GridEngine {
         if mutation.order_changed {
             self.cancel_layout_gesture();
             let preview_scroll = self
-                .layout
+                .view
+                .columns
                 .invalidate_resize_gestures(self.interaction.next_resize_id());
             restored_scroll_x = restored_scroll_x.or(preview_scroll);
             self.interaction.selection.on_view_or_columns_changed(
                 self.dataset.view_epoch(),
-                self.layout.col_order_epoch(),
-                self.viewport.direction,
+                self.view.columns.col_order_epoch(),
+                self.view.viewport.direction,
             );
         }
         if let Some(saved_scroll_x) = restored_scroll_x {
-            self.viewport.scroll_x = saved_scroll_x;
+            self.view.viewport.scroll_x = saved_scroll_x;
         }
         self.refresh_vertical_layout();
         self.clamp_scroll();
@@ -709,82 +682,6 @@ impl GridEngine {
         Ok(())
     }
 
-    /// Updates viewport parameters, re-solving column widths if the width changed.
-    pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), GridError> {
-        if viewport == self.viewport {
-            return Ok(());
-        }
-        let width_changed = viewport.width_subpx != self.viewport.width_subpx;
-        let direction_changed = viewport.direction != self.viewport.direction;
-        let explicit_scroll_x = viewport.scroll_x != self.viewport.scroll_x;
-        let explicit_scroll_y = viewport.scroll_y != self.viewport.scroll_y;
-        let layout_changed = width_changed
-            || viewport.height_subpx != self.viewport.height_subpx
-            || viewport.scale != self.viewport.scale
-            || viewport.header_row_height_subpx != self.viewport.header_row_height_subpx;
-        let mut mutation = if width_changed {
-            self.layout
-                .on_viewport_width_changed(viewport.width_subpx)?
-        } else {
-            LayoutMutation::default()
-        };
-        if direction_changed && !mutation.order_changed {
-            self.layout.bump_col_order_epoch();
-            mutation.order_changed = true;
-        } else if layout_changed && !mutation.layout_changed {
-            self.layout.bump_layout_epoch();
-        }
-        self.viewport = viewport;
-        self.finish_layout_mutation(mutation);
-        self.invalidate_driving_widths()?;
-        if explicit_scroll_x {
-            self.viewport.scroll_x = viewport.scroll_x;
-            self.clamp_scroll();
-        }
-        if explicit_scroll_y {
-            self.dataset.clear_pending_height_anchor();
-        }
-        self.dataset
-            .capture_scroll_anchor(self.anchor_viewport(), self.viewport.scroll_y, None);
-        Ok(())
-    }
-
-    /// Scrolls by signed subpixel deltas with saturating arithmetic, clamping to content bounds.
-    pub fn scroll_by(&mut self, horizontal_subpx: i64, vertical_subpx: i64) {
-        let prev_x = self.viewport.scroll_x;
-        let prev_y = self.viewport.scroll_y;
-        self.viewport.scroll_x = SubPx(prev_x.0.saturating_add_signed(horizontal_subpx));
-        self.viewport.scroll_y = SubPx(prev_y.0.saturating_add_signed(vertical_subpx));
-        self.clamp_scroll();
-        if self.viewport.scroll_y != prev_y {
-            self.dataset.clear_pending_height_anchor();
-        }
-        if self.viewport.scroll_x != prev_x || self.viewport.scroll_y != prev_y {
-            self.frame_id = self.frame_id.saturating_add(1);
-            self.dataset.capture_scroll_anchor(
-                self.anchor_viewport(),
-                self.viewport.scroll_y,
-                None,
-            );
-        }
-    }
-
-    /// Jumps directly to an explicit scroll position under the given [`AnchorMode`].
-    pub fn scroll_to(&mut self, scroll_x: SubPx, scroll_y: SubPx, mode: AnchorMode) {
-        self.anchor_mode = mode;
-        let prev_x = self.viewport.scroll_x;
-        let prev_y = self.viewport.scroll_y;
-        self.viewport.scroll_x = scroll_x;
-        self.viewport.scroll_y = scroll_y;
-        self.clamp_scroll();
-        self.dataset.clear_pending_height_anchor();
-        if self.viewport.scroll_x != prev_x || self.viewport.scroll_y != prev_y {
-            self.frame_id = self.frame_id.saturating_add(1);
-        }
-        self.dataset
-            .capture_scroll_anchor(self.anchor_viewport(), self.viewport.scroll_y, None);
-    }
-
     /// Sets a live column resize preview without mutating committed `manual_widths`,
     /// bumping `layout_epoch`, or permanently clearing visual selections if pin demotion occurs.
     pub fn preview_column_width(
@@ -792,11 +689,11 @@ impl GridEngine {
         col_id: ColId,
         width_subpx: u32,
     ) -> Result<(), GridError> {
-        if self.layout.preview_width(
+        if self.view.columns.preview_width(
             col_id,
             width_subpx,
-            self.viewport.width_subpx,
-            self.viewport.scroll_x,
+            self.view.viewport.width_subpx,
+            self.view.viewport.scroll_x,
             None,
         )? {
             self.finish_width_preview();
@@ -806,14 +703,14 @@ impl GridEngine {
     }
 
     fn finish_width_preview(&mut self) {
-        if self.layout.preview_order_diverged()
+        if self.view.columns.preview_order_diverged()
             && matches!(
                 self.interaction.gesture,
                 crate::gesture::GestureFsm::ResizingCol { .. }
                     | crate::gesture::GestureFsm::BoxSelecting { .. }
             )
         {
-            self.layout.bump_col_order_epoch();
+            self.view.columns.bump_col_order_epoch();
             self.finish_layout_mutation(LayoutMutation {
                 order_changed: true,
                 ..LayoutMutation::default()
@@ -827,9 +724,9 @@ impl GridEngine {
     /// Cancels any active live column resize preview, losslessly restoring `Flex`, `Auto`,
     /// the pre-drag horizontal scroll position, and intact visual selections.
     pub fn cancel_column_width_preview(&mut self) -> Result<(), GridError> {
-        if let Some(saved_scroll_x) = self.layout.cancel_preview() {
+        if let Some(saved_scroll_x) = self.view.columns.cancel_preview() {
             self.frame_id = self.frame_id.saturating_add(1);
-            self.viewport.scroll_x = saved_scroll_x;
+            self.view.viewport.scroll_x = saved_scroll_x;
             self.invalidate_driving_widths()?;
             self.clamp_scroll();
         }
@@ -838,68 +735,51 @@ impl GridEngine {
 
     /// Cancels a live resize preview only if it belongs to `col_id`.
     pub fn cancel_column_width_preview_for(&mut self, col_id: ColId) -> Result<(), GridError> {
-        let (_, restored) = self.layout.cancel_preview_for(col_id, None);
+        let (_, restored) = self.view.columns.cancel_preview_for(col_id, None);
         if let Some(saved_scroll_x) = restored {
             self.frame_id = self.frame_id.saturating_add(1);
-            self.viewport.scroll_x = saved_scroll_x;
+            self.view.viewport.scroll_x = saved_scroll_x;
             self.invalidate_driving_widths()?;
             self.clamp_scroll();
         }
         Ok(())
     }
 
+    fn mutate_columns(
+        &mut self,
+        apply: impl FnOnce(&mut ColumnLayoutState, u32) -> Result<LayoutMutation, GridError>,
+    ) -> Result<(), GridError> {
+        let mutation = self.view.mutate_columns(apply)?;
+        if mutation.layout_changed {
+            self.finish_layout_mutation(mutation);
+            self.invalidate_driving_widths()?;
+        }
+        Ok(())
+    }
+
     /// Commits a manual width override for a column and re-solves column layout.
     pub fn set_column_width(&mut self, col_id: ColId, width_subpx: u32) -> Result<(), GridError> {
-        let mutation = self
-            .layout
-            .commit_width(col_id, width_subpx, self.viewport.width_subpx)?;
-        self.finish_layout_mutation(mutation);
-        self.invalidate_driving_widths()?;
-        Ok(())
+        self.mutate_columns(|layout, width| layout.commit_width(col_id, width_subpx, width))
     }
 
     /// Clears any manual width override for a column and restores its `WidthPolicy`.
     pub fn clear_column_width(&mut self, col_id: ColId) -> Result<(), GridError> {
-        let mutation = self.layout.clear_width(col_id, self.viewport.width_subpx)?;
-        self.finish_layout_mutation(mutation);
-        self.invalidate_driving_widths()?;
-        Ok(())
+        self.mutate_columns(|layout, width| layout.clear_width(col_id, width))
     }
 
     /// Shows or hides a column transactionally and invalidates column-order-scoped visual ranges.
     pub fn set_column_visible(&mut self, col_id: ColId, visible: bool) -> Result<(), GridError> {
-        let mutation = self
-            .layout
-            .set_visible(col_id, visible, self.viewport.width_subpx)?;
-        if mutation.layout_changed {
-            self.finish_layout_mutation(mutation);
-            self.invalidate_driving_widths()?;
-        }
-        Ok(())
+        self.mutate_columns(|layout, width| layout.set_visible(col_id, visible, width))
     }
 
     /// Changes a column's desired [`PinZone`] transactionally and invalidates visual ranges if order changes.
     pub fn set_column_pin(&mut self, col_id: ColId, pin: PinZone) -> Result<(), GridError> {
-        let mutation = self
-            .layout
-            .set_pin(col_id, pin, self.viewport.width_subpx)?;
-        if mutation.layout_changed {
-            self.finish_layout_mutation(mutation);
-            self.invalidate_driving_widths()?;
-        }
-        Ok(())
+        self.mutate_columns(|layout, width| layout.set_pin(col_id, pin, width))
     }
 
     /// Moves a column to `new_index` transactionally in the schema order.
     pub fn reorder_column(&mut self, col_id: ColId, new_index: usize) -> Result<(), GridError> {
-        let mutation = self
-            .layout
-            .reorder(col_id, new_index, self.viewport.width_subpx)?;
-        if mutation.layout_changed {
-            self.finish_layout_mutation(mutation);
-            self.invalidate_driving_widths()?;
-        }
-        Ok(())
+        self.mutate_columns(|layout, width| layout.reorder(col_id, new_index, width))
     }
 
     /// Moves a visible column relative to another column in its effective pin zone.
@@ -909,33 +789,53 @@ impl GridEngine {
         target: ColId,
         before_visual: bool,
     ) -> Result<(), GridError> {
-        let mutation = self.layout.move_column_relative(
-            source,
-            target,
-            before_visual,
-            self.viewport.direction,
-            self.viewport.width_subpx,
-        )?;
-        if mutation.layout_changed {
-            self.finish_layout_mutation(mutation);
-            self.invalidate_driving_widths()?;
-        }
-        Ok(())
+        let direction = self.view.viewport.direction;
+        self.mutate_columns(|layout, width| {
+            layout.move_column_relative(source, target, before_visual, direction, width)
+        })
+    }
+
+    /// External headers by depth and visual order, even with zero internal header height.
+    /// Retains zero-span placeholders and all pinned cells, including fully clipped ones.
+    /// The center window optionally includes the viewport's column overscan.
+    pub fn project_logical_headers(
+        &self,
+        include_overscan: bool,
+    ) -> Vec<Vec<crate::LogicalHeaderCell>> {
+        let mut rows = alloc::vec![Vec::new(); usize::from(self.compiled_headers().depth)];
+        self.view.logical_headers(include_overscan, |cell| {
+            rows[usize::from(cell.depth)].push(cell);
+        });
+        rows
+    }
+
+    /// Flat, depth-major form of [`Self::project_logical_headers`]. Reuses the output capacity.
+    pub fn project_logical_headers_into(
+        &self,
+        include_overscan: bool,
+        out: &mut Vec<crate::LogicalHeaderCell>,
+    ) {
+        out.clear();
+        self.view
+            .logical_headers(include_overscan, |cell| out.push(cell));
     }
 
     pub fn current_token(&self) -> FrameToken {
-        self.dataset
-            .current_token(self.instance_id, self.layout.layout_epoch(), self.frame_id)
+        self.dataset.current_token(
+            self.instance_id,
+            self.view.columns.layout_epoch(),
+            self.frame_id,
+        )
     }
 
     fn active_selection_ranges(&self) -> (&[CellRange], Option<CellRange>) {
-        if self.layout.preview_order_diverged() {
+        if self.view.columns.preview_order_diverged() {
             return (&[], None);
         }
         let ranges = &self.interaction.selection.ranges;
         if ranges.view_epoch == self.dataset.view_epoch()
-            && ranges.col_order_epoch == self.layout.col_order_epoch()
-            && ranges.direction == self.viewport.direction
+            && ranges.col_order_epoch == self.view.columns.col_order_epoch()
+            && ranges.direction == self.view.viewport.direction
         {
             (&ranges.stack, ranges.current)
         } else {
@@ -957,21 +857,18 @@ impl GridEngine {
         &'a self,
         interaction_residents: &'a [ViewRank],
     ) -> ProjectionInput<'a> {
-        let headers = self.layout.compiled_headers();
         let [pinned_top_axis, pinned_bottom_axis] = self.dataset.pinned_axes();
         ProjectionInput {
-            token: self.current_token(),
-            rows: self.dataset.row_axis(),
-            columns: self.layout.solved_columns(),
-            headers: (headers.depth > 0).then_some(headers),
-            viewport: self.viewport,
-            vertical_layout: self.vertical_layout,
             pinned_top_axis,
             pinned_bottom_axis,
             pinned_resident_ranks: &self.pins.ranks,
             interaction_residents,
-            group_spans: self.prepared().and_then(PreparedView::group_spans),
-            resize_handle_half_width_subpx: self.resize_handle_half_width_subpx,
+            ..self.view.projection_input(
+                self.current_token(),
+                self.row_axis(),
+                self.prepared(),
+                self.resize_handle_half_width_subpx,
+            )
         }
     }
 
@@ -1073,7 +970,7 @@ impl GridEngine {
                 pin,
                 edge,
             } => {
-                let solved = self.layout.solved_columns();
+                let solved = self.view.columns.solved_columns();
                 let Some(idx) = solved.col_index_by_id(col_id) else {
                     return Ok(HitHint::Empty);
                 };
@@ -1093,7 +990,7 @@ impl GridEngine {
                 token, kind, pin, ..
             } => match kind {
                 HeaderKind::Leaf(col_id) => {
-                    let solved = self.layout.solved_columns();
+                    let solved = self.view.columns.solved_columns();
                     let display_col = solved
                         .col_index_by_id(col_id)
                         .map_or(0, |idx| solved.cols[idx].display_index);
@@ -1139,7 +1036,7 @@ impl GridEngine {
             };
         }
         let solved = self.solved_columns();
-        let Some(visual_col) = solved.display_to_visual(display_col, self.viewport.direction)
+        let Some(visual_col) = solved.display_to_visual(display_col, self.view.viewport.direction)
         else {
             return HitHint::Empty;
         };
@@ -1172,8 +1069,8 @@ impl GridEngine {
             return Ok(HitHint::Empty);
         };
         prepared.validate_lease(source)?;
-        let solved = self.layout.solved_columns();
-        let direction = self.viewport.direction;
+        let solved = self.view.columns.solved_columns();
+        let direction = self.view.viewport.direction;
         let focus = self.interaction.selection.focus;
         let locate = |key| self.dataset.focus_rank_with_source(focus, key, source);
         let position = match focus {
@@ -1183,12 +1080,12 @@ impl GridEngine {
             }
             FocusTarget::None
                 if self.interaction.has_pending_nav_focus()
-                    && !self.layout.preview_order_diverged() =>
+                    && !self.view.columns.preview_order_diverged() =>
             {
                 let Some((lead_row, lead_col)) = self.interaction.visual_lead_cell(
                     (
                         self.dataset.view_epoch(),
-                        self.layout.col_order_epoch(),
+                        self.view.columns.col_order_epoch(),
                         direction,
                     ),
                     prepared.row_count(),
@@ -1220,8 +1117,10 @@ impl GridEngine {
         let cancelled = self.cancelled_gesture;
         self.flush_layout_effects(effects)?;
         let (center_x0_subpx, center_x1_subpx) = self
-            .layout
-            .center_pane_bounds_subpx(self.viewport.width_subpx);
+            .view
+            .columns
+            .solved_columns()
+            .center_clip_subpx(self.view.viewport.width_subpx);
         let can_write_history = self
             .dataset
             .capabilities()
@@ -1229,9 +1128,9 @@ impl GridEngine {
         let current_token = self.current_token();
         let ctx = ReduceContext {
             token: current_token,
-            col_order_epoch: self.layout.col_order_epoch(),
-            direction: self.viewport.direction,
-            vertical_layout: self.vertical_layout,
+            col_order_epoch: self.view.columns.col_order_epoch(),
+            direction: self.view.viewport.direction,
+            vertical_layout: self.view.vertical,
             band: match hit {
                 HitHint::Cell { band, .. } => band,
                 HitHint::ResizeHandle { .. } | HitHint::Header { .. } => VerticalBand::Header,
@@ -1244,7 +1143,7 @@ impl GridEngine {
                 _ => true,
             },
             row_count: self.prepared().map_or(0, PreparedView::row_count),
-            col_count: self.layout.solved_columns().cols.len() as u32,
+            col_count: self.view.columns.solved_columns().cols.len() as u32,
             center_x0_subpx,
             center_x1_subpx,
             can_write_history,
@@ -1266,7 +1165,7 @@ impl GridEngine {
             input,
             &ctx,
             effects,
-            self.layout.preview_order_diverged(),
+            self.view.columns.preview_order_diverged(),
         ) {
             Ok(dirty) => dirty,
             Err(err) => {
@@ -1339,11 +1238,11 @@ impl GridEngine {
                 col,
                 width_subpx,
             } => {
-                if self.layout.preview_width(
+                if self.view.columns.preview_width(
                     col,
                     width_subpx,
-                    self.viewport.width_subpx,
-                    self.viewport.scroll_x,
+                    self.view.viewport.width_subpx,
+                    self.view.viewport.scroll_x,
                     Some(gesture_id),
                 )? {
                     self.interaction.advance_resize_id_past(gesture_id);
@@ -1357,11 +1256,11 @@ impl GridEngine {
                 col,
                 width_subpx,
             } => {
-                if let Some(mutation) = self.layout.commit_resize_drag(
+                if let Some(mutation) = self.view.columns.commit_resize_drag(
                     col,
                     width_subpx,
                     gesture_id,
-                    self.viewport.width_subpx,
+                    self.view.viewport.width_subpx,
                 )? {
                     self.interaction.advance_resize_id_past(gesture_id);
                     if mutation.layout_changed {
@@ -1371,12 +1270,14 @@ impl GridEngine {
                             let active_w = match self.interaction.gesture {
                                 crate::gesture::GestureFsm::ResizingCol {
                                     col: active_col, ..
-                                } if active_col != col => self.layout.committed_width(active_col),
+                                } if active_col != col => {
+                                    self.view.columns.committed_width(active_col)
+                                }
                                 _ => None,
                             };
                             self.interaction.sync_resize_gesture_after_unrelated_commit(
                                 col,
-                                self.layout.layout_epoch(),
+                                self.view.columns.layout_epoch(),
                                 active_w,
                             );
                         }
@@ -1387,13 +1288,14 @@ impl GridEngine {
             Effect::ColumnResizeCancel {
                 gesture_id, col, ..
             } => {
-                let (accepted, restored) = self.layout.cancel_preview_for(col, Some(gesture_id));
+                let (accepted, restored) =
+                    self.view.columns.cancel_preview_for(col, Some(gesture_id));
                 if accepted {
                     self.interaction.advance_resize_id_past(gesture_id);
                 }
                 if let Some(saved_scroll_x) = restored {
                     self.frame_id = self.frame_id.saturating_add(1);
-                    self.viewport.scroll_x = saved_scroll_x;
+                    self.view.viewport.scroll_x = saved_scroll_x;
                     self.invalidate_driving_widths()?;
                     self.clamp_scroll();
                 }

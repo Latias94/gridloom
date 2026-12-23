@@ -176,6 +176,16 @@ impl BoundViewState {
         source: Option<&dyn DataSource>,
     ) {
         self.scroll_anchor = self.compute_scroll_anchor(viewport, scroll_y, source);
+        // A deferred height update takes precedence on the next prepare. Upgrade
+        // its gap too, preserving the original pre-resize intra-row offset.
+        if let Some(lease) = source
+            && let Some(pending) = &mut self.pending_height_anchor
+            && matches!(pending.key, crate::DisplayKey::Gap { .. })
+            && self.prepared.is_identity_flat()
+            && let Some(info) = self.prepared.row_info_validated(pending.rank, Some(lease))
+        {
+            pending.key = info.key;
+        }
     }
 
     fn resident_ordinals(&self, ctx: CommitContext<'_>) -> ResidentOrdinals {

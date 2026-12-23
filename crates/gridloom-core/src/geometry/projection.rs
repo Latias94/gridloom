@@ -7,6 +7,7 @@ use super::{
     ResizeHandleRect, RowBand, RowIdentityMode, SelectionFragment, StickyGroupFragment,
     VerticalLayout, Viewport,
 };
+use super::{CompiledHeaders, LogicalHeaderCell, SolvedColumns};
 use crate::axis::RowAxis;
 use crate::column::{HeaderKind, HeaderSpan};
 use crate::error::{GridError, OverflowError, PlanError};
@@ -142,6 +143,178 @@ impl Pane {
     }
 }
 
+impl SolvedColumns {
+    /// Horizontal center clip after giving the left pane precedence over the right.
+    pub fn center_clip_subpx(&self, viewport_width_subpx: u32) -> (i64, i64) {
+        let width = u64::from(viewport_width_subpx);
+        let left = self.left_width.0.min(width);
+        (
+            left as i64,
+            width.saturating_sub(self.right_width.0).max(left) as i64,
+        )
+    }
+
+    pub(crate) fn center_window(&self, width: u32) -> u64 {
+        let (start, end) = self.center_clip_subpx(width);
+        (end - start) as u64
+    }
+
+    fn panes(&self, vp: Viewport) -> ([Pane; 3], u64) {
+        let (left, right) = self.center_clip_subpx(vp.width_subpx);
+        let width = i64::from(vp.width_subpx);
+        let scroll = vp
+            .scroll_x
+            .0
+            .min(self.center_width.0.saturating_sub((right - left) as u64));
+        let pane = |pin, origin, start, end, range| {
+            Pane::new(pin, origin, Span { start, end }, &self.edges, range, vp)
+        };
+        (
+            [
+                pane(PinZone::Left, 0, 0, left, 0..self.left_count),
+                pane(
+                    PinZone::Center,
+                    self.left_width.0 + scroll,
+                    left,
+                    right,
+                    self.left_count..self.center_end,
+                ),
+                pane(
+                    PinZone::Right,
+                    self.total_width.0 - (width - right) as u64,
+                    right,
+                    width,
+                    self.center_end..self.cols.len(),
+                ),
+            ],
+            scroll,
+        )
+    }
+
+    /// Unclipped local edges of a nonempty display-index range within one pane.
+    pub fn local_span_subpx(
+        &self,
+        col_range: Range<usize>,
+        viewport_width_subpx: u32,
+        scroll_x: SubPx,
+        direction: LayoutDirection,
+    ) -> Option<(i64, i64)> {
+        if col_range.is_empty() || col_range.end > self.cols.len() {
+            return None;
+        }
+        let (panes, _) = self.panes(Viewport {
+            width_subpx: viewport_width_subpx,
+            scroll_x,
+            direction,
+            ..Viewport::default()
+        });
+        let pane = &panes[self.cols[col_range.start].effective_pin as usize];
+        if col_range.end > pane.display.end {
+            return None;
+        }
+        let x = pane.local_span(self.edges[col_range.start], self.edges[col_range.end]);
+        Some((x.start, x.end))
+    }
+
+    /// Global visual index ranges intersecting a half-open logical content interval,
+    /// split by pane. Only the center indices are reflected in RTL.
+    pub fn overlapping_cols(
+        &self,
+        start_subpx: SubPx,
+        end_subpx: SubPx,
+        direction: LayoutDirection,
+    ) -> [Range<usize>; 3] {
+        let first = self.edges[1..].partition_point(|&edge| edge <= start_subpx.0);
+        let end = self.edges[..self.cols.len()].partition_point(|&edge| edge < end_subpx.0);
+        [
+            0..self.left_count,
+            self.left_count..self.center_end,
+            self.center_end..self.cols.len(),
+        ]
+        .map(|pane| {
+            let start = first.max(pane.start);
+            let stop = end.min(pane.end);
+            if start_subpx >= end_subpx || start >= stop {
+                return 0..0;
+            }
+            let a = self
+                .display_to_visual(start, direction)
+                .expect("inside pane");
+            let b = self
+                .display_to_visual(stop - 1, direction)
+                .expect("inside pane");
+            a.min(b)..a.max(b) + 1
+        })
+    }
+}
+
+impl Pane {
+    fn header(&self, span: HeaderSpan, edges: &[u64]) -> Option<LogicalHeaderCell> {
+        if span.pin != self.pin {
+            return None;
+        }
+        let x = self.local_span(
+            *edges.get(span.col_start as usize)?,
+            *edges.get(span.col_end as usize)?,
+        );
+        let clip = x.clipped(self.clip);
+        let sticky_label_x_subpx =
+            if span.pin == PinZone::Center && matches!(span.kind, HeaderKind::Group(_)) {
+                if self.reversed { clip.end } else { clip.start }
+            } else {
+                x.start
+            };
+        Some(LogicalHeaderCell {
+            kind: span.kind,
+            pin: span.pin,
+            depth: span.depth,
+            row_span: span.row_span,
+            col_start: span.col_start,
+            col_end: span.col_end,
+            local_x0: x.start,
+            local_x1: x.end,
+            clip_x0: clip.start,
+            clip_x1: clip.end,
+            sticky_label_x_subpx,
+            visible: clip.start < clip.end,
+        })
+    }
+}
+
+pub(crate) fn logical_headers(
+    columns: &SolvedColumns,
+    headers: &CompiledHeaders,
+    vp: Viewport,
+    include_overscan: bool,
+    mut emit: impl FnMut(LogicalHeaderCell),
+) {
+    let (panes, _) = columns.panes(vp);
+    for row in &headers.rows {
+        for pane in &panes {
+            let range = if pane.pin != PinZone::Center {
+                &pane.display
+            } else if include_overscan {
+                &pane.projected
+            } else {
+                &pane.visible
+            };
+            if range.is_empty() {
+                continue;
+            }
+            let start = row.partition_point(|s| s.col_end as usize <= range.start);
+            let end = row.partition_point(|s| (s.col_start as usize) < range.end);
+            let cells = row[start..end]
+                .iter()
+                .filter_map(|&span| pane.header(span, &columns.edges));
+            if pane.reversed {
+                cells.rev().for_each(&mut emit);
+            } else {
+                cells.for_each(&mut emit);
+            }
+        }
+    }
+}
+
 pub(super) struct RowStrip<'a> {
     pub(super) axis: Option<&'a RowAxis>,
     pub(super) visual_start: u64,
@@ -212,7 +385,7 @@ pub(super) struct Projection<'a> {
 impl<'a> Projection<'a> {
     fn new(input: &ProjectionInput<'a>) -> Result<Self, OverflowError> {
         let vp = input.viewport;
-        let width = u64::from(vp.width_subpx);
+
         validate_viewport(vp)?;
 
         let columns = input.columns;
@@ -236,53 +409,7 @@ impl<'a> Projection<'a> {
             return Err(OverflowError::ViewportOverflow);
         }
 
-        let left_clip = left_end.min(width);
-        let right_clip = width.saturating_sub(columns.right_width.0).max(left_clip);
-        let center_window = right_clip - left_clip;
-        let scroll_x = vp
-            .scroll_x
-            .0
-            .min(columns.center_width.0.saturating_sub(center_window));
-        let center_origin = left_end
-            .checked_add(scroll_x)
-            .ok_or(OverflowError::TotalExtentOverflow)?;
-        let right_origin = total_width - (width - right_clip);
-        let panes = [
-            Pane::new(
-                PinZone::Left,
-                0,
-                Span {
-                    start: 0,
-                    end: left_clip as i64,
-                },
-                &columns.edges,
-                0..columns.left_count,
-                vp,
-            ),
-            Pane::new(
-                PinZone::Center,
-                center_origin,
-                Span {
-                    start: left_clip as i64,
-                    end: right_clip as i64,
-                },
-                &columns.edges,
-                columns.left_count..columns.center_end,
-                vp,
-            ),
-            Pane::new(
-                PinZone::Right,
-                right_origin,
-                Span {
-                    start: right_clip as i64,
-                    end: width as i64,
-                },
-                &columns.edges,
-                columns.center_end..count,
-                vp,
-            ),
-        ];
-
+        let (panes, scroll_x) = columns.panes(vp);
         let layout = input.vertical_layout;
         if layout.clip(VerticalBand::PinnedBottom).1 != vp.height_subpx {
             return Err(OverflowError::ViewportOverflow);
@@ -424,39 +551,31 @@ impl<'a> Projection<'a> {
     }
 
     fn header_fragment(&self, pane: &Pane, span: HeaderSpan) -> Option<HeaderFragment> {
-        if span.pin != pane.pin
-            || span.row_span == 0
-            || matches!(span.kind, HeaderKind::Placeholder(_))
-        {
+        if span.row_span == 0 || matches!(span.kind, HeaderKind::Placeholder(_)) {
             return None;
         }
-        let edges = &self.input.columns.edges;
-        let x = pane.local_span(
-            *edges.get(span.col_start as usize)?,
-            *edges.get(span.col_end as usize)?,
-        );
+        let cell = pane.header(span, &self.input.columns.edges)?;
+        let x = Span {
+            start: cell.local_x0,
+            end: cell.local_x1,
+        };
         let row_height = i64::from(self.input.viewport.header_row_height_subpx);
         let y = Span {
             start: i64::from(span.depth) * row_height,
             end: (i64::from(span.depth) + i64::from(span.row_span)) * row_height,
         };
-        let clip_x = x.clipped(pane.clip);
+        let clip_x = Span {
+            start: cell.clip_x0,
+            end: cell.clip_x1,
+        };
         let clip_y = y.clipped(self.header);
         let phys_rect = clip_x.snapped_rect(clip_y, self.input.viewport.scale);
         if phys_rect.is_empty() {
             return None;
         }
-        let sticky_label_x_subpx =
-            if span.pin == PinZone::Center && matches!(span.kind, HeaderKind::Group(_)) {
-                if pane.reversed {
-                    clip_x.end
-                } else {
-                    clip_x.start
-                }
-            } else {
-                x.start
-            };
         Some(HeaderFragment {
+            col_start: span.col_start,
+            col_end: span.col_end,
             kind: span.kind,
             pin: span.pin,
             depth: span.depth,
@@ -464,7 +583,7 @@ impl<'a> Projection<'a> {
             local_rect: x.rect(y),
             clip_rect: clip_x.rect(clip_y),
             phys_rect,
-            sticky_label_x_subpx,
+            sticky_label_x_subpx: cell.sticky_label_x_subpx,
         })
     }
 
@@ -555,6 +674,8 @@ impl<'a> Projection<'a> {
             };
             let (phys_y0, phys_y1) = clip.snapped(scale);
             (phys_y0 < phys_y1).then_some(StickyGroupFragment {
+                clip_y0: clip.start,
+                clip_y1: clip.end,
                 group_id: layer.id,
                 rank: ViewRank(body.visual_start + layer.rank.0),
                 depth: layer.depth,
@@ -613,20 +734,12 @@ fn window_len(window: &Range<u64>) -> Result<usize, OverflowError> {
 }
 
 fn row_window(axis: &RowAxis, scroll: u64, height: u64, overscan: u16) -> Range<u64> {
-    let end = scroll.saturating_add(height).min(axis.total_extent().0);
-    if scroll >= end {
-        return 0..0;
+    let visible = axis.overlapping_rows(SubPx(scroll), SubPx(scroll.saturating_add(height)));
+    if visible.is_empty() {
+        return visible;
     }
-    let first = axis
-        .locate(SubPx(scroll))
-        .expect("scroll intersects the axis")
-        .0;
-    let last = axis
-        .locate(SubPx(end - 1))
-        .expect("end intersects the axis")
-        .0;
     let overscan = u64::from(overscan);
-    first.saturating_sub(overscan)..(last + 1).saturating_add(overscan).min(axis.len())
+    visible.start.saturating_sub(overscan)..visible.end.saturating_add(overscan).min(axis.len())
 }
 
 fn validate_viewport(vp: Viewport) -> Result<(), OverflowError> {
@@ -773,6 +886,11 @@ pub fn project_into_with_view_and_selections<'b>(
         selections: &buffers.selections,
         handles: &buffers.handles,
         col_splits,
+        body_clip_y_subpx: (body.start, body.end),
+        pane_clips_subpx: projection
+            .panes
+            .each_ref()
+            .map(|p| (p.clip.start, p.clip.end)),
         pane_clips: projection
             .panes
             .map(|pane| pane.clip.snapped_rect(viewport_y, scale)),
