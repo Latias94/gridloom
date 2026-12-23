@@ -191,6 +191,31 @@ impl SolvedColumns {
         )
     }
 
+    /// Closest visible column, including pinned panes and partially clipped edges.
+    pub(crate) fn drag_column(&self, vp: Viewport, x: i64) -> Option<u32> {
+        self.panes(vp)
+            .0
+            .into_iter()
+            .filter(|p| !p.visible.is_empty())
+            .filter_map(|p| {
+                let span = p
+                    .local_span(self.edges[p.visible.start], self.edges[p.visible.end])
+                    .clipped(p.clip);
+                let local = x.clamp(span.start, span.end - 1);
+                let offset = if p.reversed {
+                    p.clip.end - 1 - local
+                } else {
+                    local - p.clip.start
+                };
+                let point = p.origin.checked_add(offset as u64)?;
+                let display = self.edges[1..].partition_point(|&edge| edge <= point);
+                let visual = self.display_to_visual(display, vp.direction)?;
+                Some((x.abs_diff(local), visual as u32))
+            })
+            .min()
+            .map(|(_, visual)| visual)
+    }
+
     /// Unclipped local edges of a nonempty display-index range within one pane.
     pub fn local_span_subpx(
         &self,

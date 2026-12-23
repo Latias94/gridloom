@@ -257,8 +257,8 @@ impl GridEngine {
         retention: Retention<'_>,
     ) -> Result<usize, GridError> {
         let (dataset, ctx) = self.height_context();
-        let n = dataset.retain_heights(source, retention, ctx)?;
-        if n != 0 {
+        let (geometry_changed, n) = dataset.retain_heights(source, retention, ctx)?;
+        if geometry_changed {
             self.frame_id = self.frame_id.saturating_add(1);
         }
         Ok(n)

@@ -65,6 +65,7 @@ pub struct GridEngine {
     tree_expansion: TreeExpansionState,
     groups: GroupState,
     staging: staging::SourceStagingTable,
+    bound_scroll: Option<(crate::SubPx, crate::SubPx)>,
     last_filter_id: u64,
     remote_tree_budgets: RemoteTreeBudgets,
 
@@ -127,6 +128,7 @@ impl GridEngine {
             tree_expansion: TreeExpansionState::default(),
             groups: GroupState::default(),
             staging: staging::SourceStagingTable::default(),
+            bound_scroll: None,
             last_filter_id: 0,
             remote_tree_budgets: RemoteTreeBudgets::default(),
 
@@ -178,16 +180,9 @@ impl GridEngine {
     /// Replaces multi-level column header groups transactionally.
     pub fn set_header_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), GridError> {
         let mut next = self.view.clone();
-        let restored_scroll_x = next.columns.set_header_groups(groups)?;
-        self.commit_layout(
-            next,
-            LayoutMutation {
-                layout_changed: true,
-                restored_scroll_x,
-                ..LayoutMutation::default()
-            },
-            LayoutOptions::default(),
-        )
+        let mutation = next.columns.set_header_groups(groups)?;
+        self.commit_layout(next, mutation, LayoutOptions::default())?;
+        Ok(())
     }
 
     /// Replaces the column schema transactionally, pruning removed leaves from active
@@ -406,8 +401,12 @@ impl GridEngine {
     }
 
     /// Accepts a completed remote page reply against the currently prepared source, paging epoch,
-    /// and backend snapshot revision. Returns `false` if unbound, stale, or not in flight.
+    /// and backend snapshot revision. Rejects stale or unregistered replies, including
+    /// those arriving while order changes await preparation.
     pub fn accept_page_reply(&mut self, reply: crate::PageKey) -> bool {
+        if self.dirty.affects_order() {
+            return false;
+        }
         let Some(view) = self.prepared() else {
             return false;
         };
@@ -468,7 +467,7 @@ impl GridEngine {
         mut next: ViewportLayoutKernel,
         mutation: LayoutMutation,
         options: LayoutOptions<'_>,
-    ) -> Result<(), GridError> {
+    ) -> Result<ViewportLayoutKernel, GridError> {
         let cancel = mutation.order_changed || options.cancel_gesture;
         let saved = if cancel {
             next.columns
@@ -508,7 +507,7 @@ impl GridEngine {
                 .reconcile_layout_heights(options.source, height, clear, ctx)?;
         }
         next.clamp_scroll(self.dataset.row_axis().total_extent());
-        self.view = next;
+        let prior = core::mem::replace(&mut self.view, next);
         self.driving_signature = signature;
         self.frame_id = self.frame_id.saturating_add(1);
         if cancel && self.interaction.gesture != crate::gesture::GestureFsm::Idle {
@@ -523,7 +522,7 @@ impl GridEngine {
                 self.view.viewport.direction,
             );
         }
-        Ok(())
+        Ok(prior)
     }
 
     /// Delivers pointer release and tick cancellation after a direction or pin-layout change.
@@ -570,12 +569,18 @@ impl GridEngine {
         col_id: ColId,
         width_subpx: u32,
     ) -> Result<(), GridError> {
-        self.preview_width(col_id, width_subpx, None)
+        self.preview_width(col_id, width_subpx, None).map(|_| ())
     }
 
-    fn preview_width(&mut self, col: ColId, width: u32, id: Option<u64>) -> Result<(), GridError> {
+    fn preview_width(
+        &mut self,
+        col: ColId,
+        width: u32,
+        id: Option<u64>,
+    ) -> Result<bool, GridError> {
         let mut next = self.view.clone();
-        if next.preview_width(col, width, id)? {
+        let accepted = next.preview_width(col, width, id)?;
+        if accepted {
             let order_changed = next.columns.preview_order_diverged()
                 && matches!(
                     self.interaction.gesture,
@@ -596,27 +601,27 @@ impl GridEngine {
                 self.interaction.advance_resize_id_past(id);
             }
         }
-        Ok(())
+        Ok(accepted)
     }
 
     /// Restores committed widths and the pre-drag horizontal scroll position.
     pub fn cancel_column_width_preview(&mut self) -> Result<(), GridError> {
-        self.cancel_preview(None, None)
+        self.cancel_preview(None, None).map(|_| ())
     }
 
     /// Cancels a live resize preview only if it belongs to the given column.
     pub fn cancel_column_width_preview_for(&mut self, col: ColId) -> Result<(), GridError> {
-        self.cancel_preview(Some(col), None)
+        self.cancel_preview(Some(col), None).map(|_| ())
     }
 
-    fn cancel_preview(&mut self, col: Option<ColId>, id: Option<u64>) -> Result<(), GridError> {
+    fn cancel_preview(&mut self, col: Option<ColId>, id: Option<u64>) -> Result<bool, GridError> {
         let mut next = self.view.clone();
         let (accepted, restored_scroll_x) = match col {
             Some(col) => next.columns.cancel_preview_for(col, id),
             None => (true, next.columns.cancel_preview()),
         };
         if !accepted {
-            return Ok(());
+            return Ok(false);
         }
         if restored_scroll_x.is_some() {
             self.commit_layout(
@@ -633,7 +638,7 @@ impl GridEngine {
         if let Some(id) = id {
             self.interaction.advance_resize_id_past(id);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn mutate_columns(
@@ -716,18 +721,21 @@ impl GridEngine {
         let Some((next, mutation)) = self.view.prepare_measurement(edit)? else {
             return Ok(false);
         };
-        let changed = next.columns.solved_columns() != self.solved_columns();
-        if mutation.layout_changed {
-            self.commit_layout(next, mutation, LayoutOptions::default())?;
-            if let crate::GestureFsm::ResizingCol { layout_epoch, .. } =
-                &mut self.interaction.gesture
-            {
-                *layout_epoch = self.view.columns.layout_epoch();
-            }
+        let prior_epoch = self.view.columns.layout_epoch();
+        let before = if mutation.layout_changed {
+            self.commit_layout(next, mutation, LayoutOptions::default())?
         } else {
-            self.view = next;
+            core::mem::replace(&mut self.view, next)
+        };
+        if let crate::GestureFsm::ResizingCol {
+            layout_epoch, col, ..
+        } = &mut self.interaction.gesture
+            && *layout_epoch == prior_epoch
+            && self.view.columns.committed_width(*col) == before.columns.committed_width(*col)
+        {
+            *layout_epoch = self.view.columns.layout_epoch();
         }
-        Ok(changed)
+        Ok(before.columns.solved_columns() != self.solved_columns())
     }
 
     /// Commits a manual width override for a column and re-solves column layout.
@@ -916,7 +924,9 @@ impl GridEngine {
             return Ok(DirtyFlags::NONE);
         }
         let effect_checkpoint = effects.as_slice().len();
+        let entry_available = effects.remaining();
         self.append_layout_effects(effects)?;
+        let flushed_count = effects.as_slice().len() - effect_checkpoint;
         let (center_x0_subpx, center_x1_subpx) = self
             .view
             .columns
@@ -928,6 +938,8 @@ impl GridEngine {
             .is_some_and(|c| c.revisioned_write && c.atomic_batch_write);
         let current_token = self.current_token();
         let mut ctx = ReduceContext {
+            edit_origin: None,
+            drag_edge: None,
             tree_nav: None,
             wheel_line_subpx: self.default_row_height_subpx(),
             drag_scroll_config: self.interaction.interaction_config().drag_scroll,
@@ -969,6 +981,10 @@ impl GridEngine {
             hit,
         };
         self.interaction.translate_key_down(&mut input, &ctx);
+        let settling = matches!(input, Input::WriteReply { .. });
+        if settling || matches!(input, Input::Action(GridAction::CommitEdit { .. })) {
+            ctx.edit_origin = self.live_edit_origin();
+        }
         match &input {
             Input::Action(GridAction::SetFocusedExpanded(_)) => {
                 ctx.navigation_target = self.navigation_target();
@@ -1004,15 +1020,14 @@ impl GridEngine {
                 }
             }
             Input::WriteReply { .. } => {
-                if let Some((row, forward)) = self.interaction.pending_page_move() {
-                    ctx.page_target = self.page_row(
-                        ViewRank(row.min(ctx.row_count.saturating_sub(1))),
-                        self.view.vertical.body_height(),
-                        forward,
-                    );
+                if let Some(((rank, _), forward)) =
+                    ctx.edit_origin.zip(self.interaction.pending_page_move())
+                {
+                    ctx.page_target =
+                        self.page_row(rank, self.view.vertical.body_height(), forward);
                 }
             }
-            Input::PointerMove { .. } | Input::AnimationTick { .. }
+            Input::PointerMove { .. } | Input::PointerUp { .. } | Input::AnimationTick { .. }
                 if matches!(
                     self.interaction.gesture,
                     crate::GestureFsm::BoxSelecting { .. }
@@ -1028,6 +1043,9 @@ impl GridEngine {
                             vp.max_sticky_depth,
                         )
                         .sticky_inset_subpx as i64;
+                    if hit == HitHint::Empty {
+                        ctx.drag_edge = self.drag_edge(&input, ctx.sticky_inset_subpx);
+                    }
                 }
             }
             _ => {}
@@ -1041,10 +1059,20 @@ impl GridEngine {
             Ok(dirty) => dirty,
             Err(err) => {
                 effects.truncate(effect_checkpoint);
-                return Err(err);
+                return Err(CapacityError {
+                    kind: err.kind,
+                    required: err.required.saturating_add(flushed_count),
+                    available: entry_available,
+                });
             }
         };
         self.cancelled_gestures.clear();
+        if settling
+            && dirty.contains(DirtyFlags::FOCUS)
+            && let Some((focus, _)) = self.advance_focus(None)
+        {
+            self.set_focus(focus);
+        }
         let valid_hit = match hit {
             HitHint::Cell {
                 token,
@@ -1121,9 +1149,15 @@ impl GridEngine {
             }
             Effect::SetExpanded {
                 source,
+                view_epoch,
                 occurrence,
                 expanded,
-            } if Some(source) == self.dataset.source_id() => {
+            } if Some(source) == self.dataset.source_id()
+                && view_epoch == self.current_token().view_epoch
+                && self.prepared().is_some_and(|v| {
+                    v.query().local_filter_id() == self.query.local_filter_id()
+                }) =>
+            {
                 self.set_expanded(occurrence, expanded);
                 Ok(true)
             }
@@ -1132,17 +1166,13 @@ impl GridEngine {
                 group_id,
                 expanded,
             } if Some(source) == self.dataset.source_id() => {
-                self.set_group_expanded(group_id, expanded);
-                Ok(true)
+                Ok(self.set_group_expanded(group_id, expanded))
             }
             Effect::ColumnResizePreview {
                 gesture_id,
                 col,
                 width_subpx,
-            } => {
-                self.preview_width(col, width_subpx, Some(gesture_id))?;
-                Ok(true)
-            }
+            } => self.preview_width(col, width_subpx, Some(gesture_id)),
             Effect::ColumnResizeCommit {
                 gesture_id,
                 col,
@@ -1171,15 +1201,14 @@ impl GridEngine {
                         self.view = next;
                     }
                     self.interaction.advance_resize_id_past(gesture_id);
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
-                Ok(true)
             }
             Effect::ColumnResizeCancel {
                 gesture_id, col, ..
-            } => {
-                self.cancel_preview(Some(col), Some(gesture_id))?;
-                Ok(true)
-            }
+            } => self.cancel_preview(Some(col), Some(gesture_id)),
             _ => Ok(false),
         }
     }
@@ -1228,7 +1257,7 @@ mod tests {
             current_width_subpx: 80,
         };
         let err = g.reduce(input, hit, &mut q).unwrap_err();
-        assert_eq!((err.required, err.available), (2, 0));
+        assert_eq!((err.required, err.available), (19, 17));
         assert_eq!(q.as_slice(), []);
         g.flush_layout_effects(&mut q).unwrap();
         let mut expected = alloc::vec![Effect::NeedsRedraw];

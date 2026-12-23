@@ -711,14 +711,19 @@ impl<B: ReplayBackend> SimHost<B> {
                     .engine
                     .focus_hit_hint(&self.backend)
                     .expect("focus_hit_hint valid");
-                self.dispatch_input(
+                let changed = self.dispatch_input(
                     Input::KeyDown {
                         key: *key,
                         modifiers: *modifiers,
                         ime_composing: *ime_composing,
                     },
                     hit,
-                )
+                );
+                let resolved = self
+                    .engine
+                    .resolve_pending_focus(&self.backend)
+                    .expect("keyboard lease");
+                changed || resolved
             }
             TraceStep::TextInput {
                 text,

@@ -637,14 +637,18 @@ impl ColumnLayoutState {
     pub(crate) fn set_header_groups(
         &mut self,
         groups: Vec<ColumnGroup>,
-    ) -> Result<Option<SubPx>, GridError> {
+    ) -> Result<LayoutMutation, GridError> {
         let committed_headers =
             compile_solved_headers(&self.columns, &self.committed_solved, &groups)?;
         let restored_scroll_x = self.preview.take().map(|p| p.saved_scroll_x);
         self.committed_headers = committed_headers;
         self.header_groups = groups;
         self.layout_epoch = self.layout_epoch.saturating_add(1);
-        Ok(restored_scroll_x)
+        Ok(LayoutMutation {
+            restored_scroll_x,
+            layout_changed: true,
+            ..LayoutMutation::default()
+        })
     }
 
     pub(crate) fn set_columns(

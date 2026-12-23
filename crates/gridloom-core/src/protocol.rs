@@ -345,6 +345,10 @@ pub struct TreeNavContext {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReduceContext {
+    /// Clamped body endpoint for a captured drag with no hit.
+    pub drag_edge: Option<(ViewRank, u32)>,
+    /// Live location of the active edit origin. Engine callers resolve it by identity.
+    pub edit_origin: Option<(ViewRank, u32)>,
     pub tree_nav: Option<TreeNavContext>,
     /// Logical distance of a wheel line. The engine supplies the default row height.
     pub wheel_line_subpx: u32,
@@ -374,6 +378,8 @@ impl Default for ReduceContext {
     fn default() -> Self {
         Self {
             token: FrameToken::default(),
+            drag_edge: None,
+            edit_origin: None,
             tree_nav: None,
             wheel_line_subpx: 16 * crate::SUBPX_PER_PX,
             drag_scroll_config: DragScrollConfig::default(),
@@ -401,6 +407,15 @@ impl ReduceContext {
         (self.token.view_epoch, self.col_order_epoch, self.direction)
     }
 
+    pub(crate) fn drag_position(&self) -> Option<(u64, u32)> {
+        if self.hit == HitHint::Empty {
+            self.drag_edge
+                .filter(|(r, c)| r.0 < self.row_count && *c < self.col_count)
+                .map(|(r, c)| (r.0, c))
+        } else {
+            self.cell_position()
+        }
+    }
     pub(crate) fn cell_position(&self) -> Option<(u64, u32)> {
         match self.hit {
             HitHint::Cell {
@@ -615,6 +630,7 @@ pub enum Effect {
     },
     SetExpanded {
         source: SourceId,
+        view_epoch: u64,
         occurrence: OccurrenceId,
         expanded: bool,
     },

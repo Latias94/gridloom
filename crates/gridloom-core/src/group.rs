@@ -38,6 +38,35 @@ pub(crate) struct GroupState {
     pub pending_dirty: bool,
 }
 impl GroupState {
+    pub(crate) fn path_capacity(&self) -> usize {
+        let budget = self.interner.max_nodes;
+        budget.saturating_add(budget.max(1))
+    }
+    pub(crate) fn restore_paths(
+        &self,
+        paths: impl IntoIterator<Item = GroupPath>,
+    ) -> BTreeMap<GroupPath, bool> {
+        paths
+            .into_iter()
+            .take(self.path_capacity())
+            .filter(|p| !p.is_empty() && p.len() <= MAX_GROUP_DEPTH)
+            .map(|p| (p, false))
+            .collect()
+    }
+    pub(crate) fn can_collapse(
+        &self,
+        id: GroupId,
+        staged: Option<&BTreeMap<GroupPath, bool>>,
+    ) -> bool {
+        // A bound restore replaces pending intent on the next successful prepare.
+        let pending = staged.unwrap_or(&self.pending);
+        !self.expansion.is_expanded(id)
+            || pending.len().saturating_add(self.expansion.collapsed.len()) < self.path_capacity()
+            || self
+                .interner
+                .path(id)
+                .is_some_and(|path| pending.contains_key(&path))
+    }
     pub(crate) fn collect_paths(
         &self,
         entries: impl IntoIterator<Item = (GroupPath, bool)>,

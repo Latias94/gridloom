@@ -1041,3 +1041,17 @@ fn late_failure_preserves_live_resize_and_its_gesture_id() {
     assert_eq!(g.clear_column_width(ColId(0)), Err(OVERFLOW));
     assert_eq!(format!("{g:?}"), before);
 }
+
+#[test]
+fn rejected_resize_effects_report_false_after_commit_or_cancel() {
+    for end in [1, 2] {
+        let mut g = grid(&Rows::default());
+        assert_eq!(g.apply_grid_effect(resize(0)), Ok(true));
+        assert_eq!(g.apply_grid_effect(resize(end)), Ok(true));
+        let before = format!("{g:?}");
+        for phase in 0..3 {
+            assert_eq!(g.apply_grid_effect(resize(phase)), Ok(false));
+            assert_eq!(format!("{g:?}"), before);
+        }
+    }
+}

@@ -60,6 +60,24 @@ impl UnboundDatasetState {
             cleared: BTreeSet::new(),
         }
     }
+    // A rejected reply must neither create a slot nor promote an existing one.
+    fn stage_measurement<T>(
+        &self,
+        staging: &mut SourceStagingTable,
+        id: SourceId,
+        apply: impl FnOnce(&mut RowMeasurementStore) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(pending) = staging.get_mut(id).and_then(|s| s.heights.as_mut()) {
+            let result = apply(&mut pending.store)?;
+            staging.touch(id)?;
+            Some(result)
+        } else {
+            let mut pending = self.empty_heights();
+            let result = apply(&mut pending.store)?;
+            staging.touch(id)?.heights = Some(pending);
+            Some(result)
+        }
+    }
     fn pending<'a>(
         &self,
         staging: &'a mut SourceStagingTable,
@@ -646,6 +664,20 @@ impl BoundDataset {
                 })
             })
     }
+    pub(crate) fn edit_rank(
+        &self,
+        session_id: EditSessionId,
+        occurrence: OccurrenceId,
+    ) -> Option<ViewRank> {
+        let Self::Bound(b) = self else { return None };
+        b.prepared
+            .locate_display_key(DisplayKey::Data(occurrence))
+            .or_else(|| {
+                b.cached_edit_rank.and_then(|(sid, rank)| {
+                    (sid == session_id && rank.0 < b.prepared.row_count()).then_some(rank)
+                })
+            })
+    }
     /// Collects up to 2 pinned resident ranks (focused row + active edit row) on the stack
     /// with zero heap allocation (works on both materialized views and `IdentityFlat`).
     pub(crate) fn collect_pinned_residents(
@@ -664,14 +696,7 @@ impl BoundDataset {
             len += 1;
         }
         if let Some((session_id, occurrence)) = edit {
-            let edit_rank = b
-                .prepared
-                .locate_display_key(DisplayKey::Data(occurrence))
-                .or_else(|| {
-                    b.cached_edit_rank.and_then(|(sid, rank)| {
-                        (sid == session_id && rank.0 < b.prepared.row_count()).then_some(rank)
-                    })
-                });
+            let edit_rank = self.edit_rank(session_id, occurrence);
             if let Some(rank) = edit_rank.and_then(|rank| b.prepared.visual_to_body(rank))
                 && (len == 0 || buf[0] != rank)
             {

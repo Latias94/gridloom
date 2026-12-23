@@ -106,6 +106,7 @@ pub enum GestureFsm {
         previewed: bool,
     },
     BoxSelecting {
+        press_cell: (u64, u32),
         source: SourceId,
         pointer: PointerId,
         view_epoch: u64,
@@ -256,6 +257,7 @@ impl GestureFsm {
                 Ok(dirty)
             }
             Self::BoxSelecting {
+                press_cell,
                 source,
                 view_epoch,
                 col_order_epoch,
@@ -280,11 +282,11 @@ impl GestureFsm {
                 {
                     return self.cancel_gesture(selection, step);
                 }
-                let position = ctx.cell_position();
+                let position = ctx.drag_position();
                 if !dragging
                     && start_x_subpx.abs_diff(x_subpx) <= 4 * u64::from(SUBPX_PER_PX)
                     && start_y_subpx.abs_diff(y_subpx) <= 4 * u64::from(SUBPX_PER_PX)
-                    && (position.is_none() || position == selection.ranges.anchor)
+                    && (position.is_none() || position == Some(press_cell))
                 {
                     return Ok(DirtyFlags::NONE);
                 }
@@ -426,7 +428,7 @@ impl GestureFsm {
                 {
                     return self.cancel_gesture(selection, step);
                 }
-                endpoint = ctx.cell_position();
+                endpoint = ctx.drag_position();
                 DirtyFlags::SELECTION
             }
         };
@@ -505,7 +507,13 @@ impl GestureFsm {
                 });
                 dirty |= DirtyFlags::GEOMETRY;
             }
-            step.ctx.cell_position()
+            step.ctx.drag_position().filter(|&(row, col)| {
+                step.ctx.hit != HitHint::Empty
+                    || selection.ranges.anchor.is_some_and(|(r, c)| {
+                        selection.ranges.current
+                            != Some(crate::CellRange::from_corners(r, c, row, col))
+                    })
+            })
         };
         if position.is_some() {
             dirty |= DirtyFlags::SELECTION;

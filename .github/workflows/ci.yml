@@ -235,5 +235,6 @@ jobs:
           set -euo pipefail
           cargo run --locked -p gridloom --example flat_table
           cargo run --locked -p gridloom --example tree_grid
+          cargo run --locked -p gridloom --example grouped_rtl_pinned
           cargo run --locked -p gridloom --example edit_undo_clipboard
           cargo run --locked -p gridloom --features serde --example layout_snapshot

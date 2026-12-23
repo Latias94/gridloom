@@ -86,8 +86,8 @@ impl TableView {
 
     /// Replaces multi-level header groups transactionally.
     pub fn set_header_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), GridError> {
-        self.view.columns.set_header_groups(groups)?;
-        self.finish_layout_mutation(LayoutMutation::default());
+        let mutation = self.view.columns.set_header_groups(groups)?;
+        self.finish_layout_mutation(mutation);
         Ok(())
     }
 
@@ -96,7 +96,12 @@ impl TableView {
     }
 
     fn finish_layout_mutation(&mut self, mutation: LayoutMutation) {
-        if let Some(x) = mutation.restored_scroll_x {
+        let saved = if mutation.order_changed {
+            self.view.columns.cancel_preview()
+        } else {
+            None
+        };
+        if let Some(x) = mutation.restored_scroll_x.or(saved) {
             self.view.viewport.scroll_x = x;
         }
         self.view.vertical = self
@@ -182,12 +187,11 @@ impl TableView {
         let Some((next, mutation)) = self.view.prepare_measurement(edit)? else {
             return Ok(false);
         };
-        let changed = next.columns.solved_columns() != self.solved_columns();
-        self.view = next;
+        let before = core::mem::replace(&mut self.view, next);
         if mutation.layout_changed {
             self.finish_layout_mutation(mutation);
         }
-        Ok(changed)
+        Ok(before.columns.solved_columns() != self.solved_columns())
     }
 
     /// Shows a transient drag width without changing manual or measured widths.
@@ -270,14 +274,11 @@ impl TableView {
     }
 
     pub fn set_direction(&mut self, direction: LayoutDirection) {
-        if self.view.viewport.direction != direction {
-            self.view.viewport.direction = direction;
-            self.view.columns.bump_col_order_epoch();
-            self.finish_layout_mutation(LayoutMutation {
-                order_changed: true,
-                ..LayoutMutation::default()
-            });
-        }
+        // A direction-only update cannot fail the width solve.
+        let _ = self.set_viewport(Viewport {
+            direction,
+            ..self.view.viewport
+        });
     }
 
     pub fn horizontal_anchor_mode(&self) -> HorizontalAnchorMode {
@@ -554,6 +555,7 @@ impl TableView {
                 .is_none_or(|old| old.query() != &self.query);
         let next_view_epoch = prepared.reconcile_view_epoch(self.prepared.as_ref(), order_dirty);
         if source_changed {
+            self.view.columns.discard_preview_on_source_switch(0);
             self.view.viewport.scroll_x = SubPx::ZERO;
             self.view.viewport.scroll_y = SubPx::ZERO;
         }

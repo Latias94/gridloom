@@ -228,6 +228,7 @@ fn scoped_effects_reject_stale_sources_and_epochs() {
             occurrence,
         },
         Effect::SetExpanded {
+            view_epoch,
             source,
             occurrence,
             expanded: true,
@@ -263,6 +264,7 @@ fn scoped_effects_reject_stale_sources_and_epochs() {
     assert!(!g.apply_grid_effect(toggle).unwrap());
     assert!(
         g.apply_grid_effect(Effect::SetExpanded {
+            view_epoch: g.epochs().view_epoch,
             source: SOURCE,
             occurrence,
             expanded: false

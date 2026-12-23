@@ -88,30 +88,38 @@ struct HostGrid {
    - For pointer events on `TreeGrid`s: `engine.hit_hint_for_tree(source, &snapshot, phys_x, phys_y, disclosure_metrics)?`
    - For keyboard events (`F2`, `Space`, typing to edit): `engine.focus_hit_hint(source)?`
    - Feed into `engine.reduce(input, hit, &mut self.effects)?`.
-5. **Drain and route every `Effect` via `Effect::owner()`**:
-   ```rust
-   for effect in self.effects.drain() {
-       match effect.owner() {
-           EffectOwner::Engine => {
-               // Resize previews/commits/cancels, ToggleSort, ToggleExpand,
-               // SetExpanded, SetGroupExpanded, EnsureCellVisible.
-               // Stale/cross-source effects are safely ignored (Ok(false)).
-               self.engine.apply_grid_effect(effect)?;
-           }
-           EffectOwner::Host => {
-               self.handle_host_effect(source, effect)?;
-           }
-       }
-   }
-   ```
-6. **Commit pending keyboard focus** when convenient (while holding the read lease):
+5. **Drain and route every effect**. Borrow the queue and engine separately. Pass a callback that captures the host fields needed to handle overlays, clipboard requests and writes. Queue replies until the drain finishes.
+
+```rust
+impl HostGrid {
+    fn route_effects(
+        &mut self,
+        mut handle_host: impl FnMut(&mut GridEngine, Effect) -> Result<(), GridError>,
+    ) -> Result<(), GridError> {
+        let Self {
+            engine, effects, ..
+        } = self;
+        for effect in effects.drain() {
+            match effect.owner() {
+                EffectOwner::Engine => {
+                    engine.apply_grid_effect(effect)?;
+                }
+                EffectOwner::Host => handle_host(engine, effect)?,
+            }
+        }
+        Ok(())
+    }
+}
+```
+
+6. **Resolve pending keyboard focus** under a current lease before changing the view order.
    ```rust
    let _ = self.engine.resolve_pending_focus(source)?;
    ```
    After `resolve_pending_focus`, `engine.navigation_target()` gives the live visual `(ViewRank, visual_col)` for painting the focus ring.
 7. **Re-`prepare` if any `Engine` effect mutated sort/expansion** (or mark your widget dirty for the next frame).
 
-> **Tip (`CapacityError` atomicity):** If `reduce`, `flush_layout_effects`, or `prepare` returns `Err(GridError::Capacity(err))`, neither `engine` nor `effects` was mutated. Drain `effects` (or construct a larger `EffectQueue`) and retry safely.
+> **Capacity and retry.** `reduce` and `flush_layout_effects` return `Result<_, CapacityError>`. `prepare` and `apply_grid_effect` return `Result<_, GridError>`. A capacity failure from `prepare` is `GridError::Capacity(err)`. On a capacity failure the operation preserves the engine and queue. Drain prior effects, reserve at least `err.required` free slots and retry the same operation.
 
 ---
 
@@ -244,7 +252,7 @@ engine.set_projection_mode(ProjectionMode::RemotePassthrough);
        }
    }
    ```
-3. When a page response arrives, verify staleness with one call before applying it to your cache:
+3. Call `accept_page_reply` before changing the cache. It rejects old replies as soon as a pending query or policy change invalidates the prepared order, including the interval between `set_sort` and `prepare`. Register requests for the new query after preparation.
    ```rust
    if engine.accept_page_reply(reply_key) {
        cache.insert_page(reply_payload); // bump revision(), keep snapshot_revision() stable!
@@ -371,9 +379,9 @@ if let Some(action) = action {
 
 - Bind `h`, `k` and `l` to `Left`, `Up` and `Right` with `tree_aware: false` for plain cell movement. Bind `zo` and `zc` to `SetFocusedExpanded(true)` and `SetFocusedExpanded(false)`. Pass a fresh focus hint for group headers, editing and row activation. Desktop Enter on a group header uses `ActivateFocus`. A custom map can request that action explicitly.
 - Route `EnsureCellVisible` to the engine and call `resolve_pending_focus(source)` under a fresh lease before changing the view order. A pending rank belongs to the current view. Page moves use the body height and measured row positions.
-- `edit_commit_advance` defaults to `None`. With `Spreadsheet`, Enter moves down and Tab steps forward in visual order across rows. Shift reverses each step. A direct `GridAction::CommitEdit { advance: Some(GridMove::Right) }` chooses the move for this draft alone. Use `advance: None` to stay put. Movement waits for a verified commit. `tab_boundary` defaults to `Clamp`. With `ExitAtBoundary`, transfer focus on `FocusBoundaryExited { forward }`.
+- `edit_commit_advance` defaults to `None`. With `Spreadsheet`, Enter moves down and Tab steps forward in visual order across rows. Shift reverses each step. A direct `GridAction::CommitEdit { advance: Some(GridMove::Right) }` chooses the move for this draft alone. Use `advance: None` to stay put. Movement waits for a verified commit. The engine locates the edited occurrence and column again at settlement. Materialized destinations acquire stable identity immediately. For identity-flat rows, either `prepare` or `resolve_pending_focus` can run first after the write. Standalone reducers should supply `ReduceContext::edit_origin` at commit and settlement when the visual order changes. `tab_boundary` defaults to `Clamp`. With `ExitAtBoundary`, transfer focus on `FocusBoundaryExited { forward }`.
 - Escape unwinds capture, editing and multi-selection one layer at a time. `Input::KeyDown` ignores keys during composition. A host cancel button can dispatch `CancelEdit` or `CancelOrClearSelection` even then. `ClearSelection` also clears a single selected cell and preserves focus when the editor is closed.
-- `click_outside_edit` defaults to `Commit`. Finish IME composition before validating a changed draft. Clean or uninitialized drafts close on the same click. `Cancel` discards the draft and processes the click. Both policies wait for pending validation or writes.
+- `click_outside_edit` defaults to `Commit`. Finish IME composition before validating a changed draft. Clean or uninitialized drafts close on the same click. `Cancel` discards the draft and processes the click. Both policies wait for pending validation or writes. This applies to primary and secondary clicks. Right-clicking the edited cell opens the menu without moving focus or closing the editor. A dirty outside click under `Commit` requests validation only. Wait for settlement and a new click before opening the menu.
 - `drag_scroll` sets the edge zone and maximum speed. `GridEngine` supplies it to the reducer. When driving `InteractionState` directly, pass `state.interaction_config().drag_scroll` in `ReduceContext::drag_scroll_config`.
 
 ### Pointer and Rendering Behavior
@@ -383,7 +391,7 @@ if let Some(action) = action {
 | Hover and resize | Apply `CursorChanged` even when dirty flags are empty. Hovering a handle shows `ColResize`. Drag beyond 2 px for a preview. Double-click requests `AutoFitColumn` without capture. Measure in the host and apply the width using the policy in §5. |
 | Selection drag | Capture on press. Crossing a cell or moving more than 4 px starts dragging. Feed `AnimationTick` while requested. Each axis ramps independently near its edge and continues at full speed outside the center pane or unobscured body. |
 | Right-click | Open `RequestContextMenu` at the supplied local subpixel coordinates. Read the resulting selection, which retains selected targets and replaces the selection for a new cell. |
-| TreeGrid arrows | On `TREE_PRIMARY` (first display column by default), Right expands or descends and Left collapses or ascends. RTL reverses the keys. Route `SetExpanded` to the engine and prepare again. |
+| TreeGrid arrows | On `TREE_PRIMARY` (first display column by default), Right expands or descends and Left collapses or ascends. RTL reverses the keys. Forward `SetExpanded { source, view_epoch, occurrence, expanded }` unchanged and prepare again. A deferred effect from an earlier filter scope returns `Ok(false)`. |
 | Wheel | Forward unscaled deltas and units. Lines use default row height and pages use body height. Shift routes a purely vertical wheel to horizontal scroll. Apply `ScrollBy` once. |
 
 Keep frequent focus, selection and scroll updates at **0ms**. Use tabular figures (`tnum`) for changing numbers and concentric radii for nested surfaces (`outer = inner + padding + border`). For fractional-DPI parity, paint and hit-test the same snapped physical edges, deriving widths from adjacent edges. Keep the frame pump idle at rest. Stop drag ticks on `RequestTick(false)` and honor `reduced_motion` by removing decorative travel.

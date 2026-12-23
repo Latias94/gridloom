@@ -30,6 +30,7 @@ pub use crate::protocol::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingFocus {
+    post_commit: bool,
     order: (u64, u64, LayoutDirection),
     row: u64,
     col: u32,
@@ -44,6 +45,20 @@ enum SourceBinding {
     },
 }
 
+enum EditClick {
+    Proceed,
+    Inside,
+    Block,
+    Validate,
+    Close(EditSessionId),
+}
+fn draft_changed(original: &OwnedValue, draft: &OwnedValue) -> bool {
+    match (original, draft) {
+        (OwnedValue::Float(a), OwnedValue::Float(b)) => a.to_bits() != b.to_bits(),
+        _ => original != draft,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct InteractionState {
     pub selection: SelectionModel,
@@ -56,7 +71,6 @@ pub struct InteractionState {
     pending_nav_focus: Option<PendingFocus>,
     last_cursor: CursorHint,
     config: InteractionConfig,
-    edit_position: Option<(u64, u32)>,
     post_commit_move: Option<GridMove>,
     settlements: WriteSettlementLog,
     undo: Option<UndoStack>,
@@ -107,7 +121,6 @@ impl InteractionState {
             pending_nav_focus: None,
             last_cursor: CursorHint::Default,
             config: InteractionConfig::default(),
-            edit_position: None,
             post_commit_move: None,
             settlements: WriteSettlementLog::default(),
             undo: match history_owner {
@@ -143,18 +156,19 @@ impl InteractionState {
     }
 
     /// Page geometry is resolved against the current layout at write settlement.
-    pub(crate) fn pending_page_move(&self) -> Option<(u64, bool)> {
-        let (row, _) = self.edit_position?;
+    pub(crate) fn pending_page_move(&self) -> Option<bool> {
         match self.post_commit_move? {
-            GridMove::PageUp => Some((row, false)),
-            GridMove::PageDown => Some((row, true)),
+            GridMove::PageUp => Some(false),
+            GridMove::PageDown => Some(true),
             _ => None,
         }
+    }
+    pub(crate) fn pending_post_commit(&self) -> bool {
+        self.pending_nav_focus.is_some_and(|p| p.post_commit)
     }
 
     fn close_edit(&mut self) {
         self.edit = None;
-        self.edit_position = None;
         self.post_commit_move = None;
     }
 
@@ -344,7 +358,18 @@ impl InteractionState {
             return Ok(DirtyFlags::NONE);
         }
         self.translate_key_down(&mut input, ctx);
-        self.reduce_with_layout_guard(input, ctx, effects, false)
+        let mut ctx = *ctx;
+        // Standalone callers can use the original selection while its visual order is valid.
+        let r = &self.selection.ranges;
+        if ctx.edit_origin.is_none()
+            && (r.view_epoch, r.col_order_epoch, r.direction) == ctx.visual_order()
+        {
+            ctx.edit_origin = r.anchor.map(|(row, col)| (crate::ViewRank(row), col));
+        }
+        ctx.edit_origin = ctx
+            .edit_origin
+            .filter(|(rank, col)| rank.0 < ctx.row_count && *col < ctx.col_count);
+        self.reduce_with_layout_guard(input, &ctx, effects, false)
     }
 
     pub(crate) fn reduce_with_layout_guard(
@@ -506,6 +531,80 @@ impl InteractionState {
         Ok(result)
     }
 
+    fn edit_click(&self, ctx: &ReduceContext) -> EditClick {
+        let Some(edit) = &self.edit else {
+            return EditClick::Proceed;
+        };
+        if edit.target.source != ctx.token.source {
+            return EditClick::Block;
+        }
+        if let HitHint::Cell {
+            key: DisplayKey::Data(occ),
+            col_id,
+            ..
+        } = ctx.hit
+            && occ == edit.origin.occurrence
+            && col_id == edit.origin.col
+        {
+            return EditClick::Inside;
+        }
+        if matches!(
+            edit.phase,
+            EditPhase::Validating { .. } | EditPhase::Committing { .. }
+        ) {
+            return EditClick::Block;
+        }
+        if self.config.click_outside_edit == ClickOutsideEditPolicy::Commit {
+            if edit.is_composing() {
+                return EditClick::Block;
+            }
+            if edit
+                .original
+                .as_ref()
+                .is_some_and(|original| draft_changed(original, &edit.draft))
+            {
+                return EditClick::Validate;
+            }
+        }
+        EditClick::Close(edit.session_id)
+    }
+
+    fn menu_selection(&self, ctx: &ReduceContext) -> Option<(FocusTarget, u64, u32)> {
+        let HitHint::Cell {
+            key, row, col_id, ..
+        } = ctx.hit
+        else {
+            return None;
+        };
+        let (rank, col) = ctx.cell_position()?;
+        let selection = &self.selection;
+        let ranges = &selection.ranges;
+        let in_range = (ranges.view_epoch, ranges.col_order_epoch, ranges.direction)
+            == ctx.visual_order()
+            && ranges
+                .current
+                .iter()
+                .chain(&ranges.stack)
+                .any(|r| r.contains(rank, col));
+        if in_range
+            || (ranges.view_epoch == ctx.token.view_epoch && selection.visual_rows.contains(rank))
+            || ((ranges.col_order_epoch, ranges.direction) == (ctx.col_order_epoch, ctx.direction)
+                && selection.visual_cols.contains(u64::from(col)))
+            || row.is_some_and(|id| {
+                selection.is_row_selected(
+                    id,
+                    ctx.token.source,
+                    ctx.token.query_epoch,
+                    ctx.hit_direct_match,
+                )
+            })
+            || matches!(key, DisplayKey::Data(occ) if selection.selected_occurrences.contains(&occ))
+        {
+            return None;
+        }
+        Some((FocusTarget::Cell { key, col: col_id }, rank, col))
+    }
+
     fn context_menu(
         &mut self,
         x_subpx: i64,
@@ -518,46 +617,42 @@ impl InteractionState {
             return Ok(DirtyFlags::NONE);
         }
         let menu = Effect::RequestContextMenu { x_subpx, y_subpx };
-        let HitHint::Cell {
-            key, row, col_id, ..
-        } = ctx.hit
-        else {
-            return step.commit_hint(menu);
-        };
-        let Some((rank, col)) = ctx.cell_position().filter(|_| !diverged) else {
-            return Ok(DirtyFlags::NONE);
-        };
-        let selection = &self.selection;
-        let ranges = &selection.ranges;
-        let in_range = (ranges.view_epoch, ranges.col_order_epoch, ranges.direction)
-            == ctx.visual_order()
-            && ranges
-                .current
-                .iter()
-                .chain(&ranges.stack)
-                .any(|r| r.contains(rank, col));
-        if in_range
-            || row.is_some_and(|id| {
-                selection.is_row_selected(
-                    id,
-                    ctx.token.source,
-                    ctx.token.query_epoch,
-                    ctx.hit_direct_match,
-                )
-            })
-            || matches!(key, DisplayKey::Data(occ) if selection.selected_occurrences.contains(&occ))
-        {
+        let click = self.edit_click(ctx);
+        if matches!(click, EditClick::Inside) {
             return step.commit_hint(menu);
         }
-        let dirty = step.commit(
-            &mut self.selection,
-            DirtyFlags::SELECTION | DirtyFlags::FOCUS,
-            [menu].into(),
-        )?;
-        self.selection.clear_preserving_focus();
-        self.selection.focus = FocusTarget::Cell { key, col: col_id };
-        self.pending_nav_focus = None;
-        self.select_cell(rank, col, Modifiers::NONE, ctx);
+        if matches!(ctx.hit, HitHint::Cell { .. }) && (diverged || ctx.cell_position().is_none()) {
+            return Ok(DirtyFlags::NONE);
+        }
+        let mut dirty = DirtyFlags::NONE;
+        let mut staged = StagedEffects::from([]);
+        match click {
+            EditClick::Block => return Ok(DirtyFlags::NONE),
+            EditClick::Validate => return self.request_validation(None, step),
+            EditClick::Close(session_id) => {
+                dirty |= DirtyFlags::EDIT;
+                staged.push(Effect::CloseEditOverlay { session_id });
+            }
+            _ => {}
+        }
+        let target = self.menu_selection(ctx);
+        if target.is_some() {
+            dirty |= DirtyFlags::FOCUS | DirtyFlags::SELECTION;
+        }
+        if dirty.is_empty() {
+            return step.commit_hint(menu);
+        }
+        staged.push(menu);
+        let dirty = step.commit(&mut self.selection, dirty, staged)?;
+        if matches!(click, EditClick::Close(_)) {
+            self.close_edit();
+        }
+        if let Some((focus, rank, col)) = target {
+            self.selection.clear_preserving_focus();
+            self.selection.focus = focus;
+            self.pending_nav_focus = None;
+            self.select_cell(rank, col, Modifiers::NONE, ctx);
+        }
         Ok(dirty)
     }
 
@@ -576,28 +671,11 @@ impl InteractionState {
         {
             return Ok(DirtyFlags::NONE);
         }
-        let closing = if let Some(edit) = &self.edit
-            && !matches!(ctx.hit, HitHint::Cell { key: DisplayKey::Data(occ), col_id, .. } if occ == edit.origin.occurrence && col_id == edit.origin.col)
-        {
-            if edit.target.source != ctx.token.source
-                || matches!(
-                    edit.phase,
-                    EditPhase::Validating { .. } | EditPhase::Committing { .. }
-                )
-            {
-                return Ok(DirtyFlags::NONE);
-            }
-            if self.config.click_outside_edit == ClickOutsideEditPolicy::Commit {
-                if edit.is_composing() {
-                    return Ok(DirtyFlags::NONE);
-                }
-                if edit.is_initialized() && edit.original.as_ref() != Some(&edit.draft) {
-                    return self.request_validation(None, step);
-                }
-            }
-            Some(edit.session_id)
-        } else {
-            None
+        let closing = match self.edit_click(ctx) {
+            EditClick::Block => return Ok(DirtyFlags::NONE),
+            EditClick::Validate => return self.request_validation(None, step),
+            EditClick::Close(id) => Some(id),
+            EditClick::Proceed | EditClick::Inside => None,
         };
         if click_count >= 2
             && let HitHint::Cell {
@@ -734,6 +812,7 @@ impl InteractionState {
                 self.pending_nav_focus = None;
                 self.select_cell(row, col, modifiers, ctx);
                 self.gesture = GestureFsm::BoxSelecting {
+                    press_cell: (row, col),
                     source: ctx.token.source,
                     pointer,
                     view_epoch: ctx.token.view_epoch,

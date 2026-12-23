@@ -90,12 +90,20 @@ pub fn capture_view_state(engine: &GridEngine) -> Option<ViewStateSnapshot> {
 
 /// Restores source-scoped state. Prepare once to resolve group paths and clamp the
 /// saved offsets against the new body extent. Unbound engines stage by source ID.
+/// Disabled staging on an unbound engine, invalid path depths and snapshots exceeding
+/// [`GridEngine::max_collapsed_group_paths`] return [`GridError::InvalidInput`] before mutation.
 pub fn apply_view_state(
     engine: &mut GridEngine,
     state: &ViewStateSnapshot,
 ) -> Result<(), GridError> {
     let mut seen = BTreeSet::new();
     if state.version != VIEW_STATE_SNAPSHOT_VERSION
+        || (engine.prepared().is_none() && engine.max_staged_sources() == 0)
+        || state.collapsed_group_paths.len() > engine.max_collapsed_group_paths()
+        || state
+            .collapsed_group_paths
+            .iter()
+            .any(|p| p.is_empty() || p.len() > gridloom_core::MAX_GROUP_DEPTH)
         || state
             .tree_expansion_overrides
             .iter()

@@ -224,7 +224,6 @@ impl InteractionState {
             staged,
         )?;
         self.last_cursor = crate::CursorHint::Default;
-        self.edit_position = Some((rank, col));
         self.post_commit_move = None;
         self.next_session_id = next_id;
         self.selection.focus = FocusTarget::Cell {
@@ -311,7 +310,7 @@ impl InteractionState {
             .into(),
         )?;
         self.next_req_id = next_id;
-        self.post_commit_move = advance;
+        self.post_commit_move = advance.filter(|_| step.ctx.edit_origin.is_some());
         let transitioned = edit.begin_validation(req_id);
         debug_assert!(transitioned);
         Ok(dirty)
@@ -544,8 +543,10 @@ impl InteractionState {
         }
         // Only the still-open editor can move focus. Late writes after Escape
         // still settle normally but must not move a newer session.
-        let advance = self
-            .edit_position
+        let advance = step
+            .ctx
+            .edit_origin
+            .map(|(rank, col)| (rank.0, col))
             .zip(self.post_commit_move)
             .filter(|_| {
                 session.is_some() && committed && write.origin_kind == WriteOriginKind::Edit
@@ -639,6 +640,9 @@ impl InteractionState {
         }
         if let Some((start, target)) = advance {
             self.apply_destination(target, start, false, false, step.ctx);
+            if let Some(pending) = &mut self.pending_nav_focus {
+                pending.post_commit = true;
+            }
         }
         self.settlements.push(WriteSettlement {
             tx_id,

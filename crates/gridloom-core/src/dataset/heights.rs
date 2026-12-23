@@ -301,8 +301,11 @@ impl BoundDataset {
                 if u.max_measured_entries == Some(0) {
                     return Ok(Rejected);
                 }
-                Ok(u.pending(ctx.staging, key.source)
-                    .map_or(Rejected, |p| p.store.register(key)))
+                Ok(u.stage_measurement(ctx.staging, key.source, |store| {
+                    let status = store.register(key);
+                    (status != Rejected).then_some(status)
+                })
+                .unwrap_or(Rejected))
             }
             Self::Bound(b) => {
                 b.check_height_lease(source)?;
@@ -355,37 +358,29 @@ impl BoundDataset {
                 result.rejected += 1;
                 continue;
             }
-            let store = match self {
-                Self::Bound(b) => &mut b.measurements,
-                Self::Unbound(u) => {
-                    if u.max_measured_entries == Some(0)
-                        || (!register_if_needed
-                            && ctx
-                                .staging
-                                .get(key.source)
-                                .is_none_or(|s| s.heights.is_none()))
-                    {
-                        result.rejected += 1;
-                        continue;
-                    }
-                    let Some(pending) = u.pending(ctx.staging, key.source) else {
-                        result.rejected += 1;
-                        continue;
-                    };
-                    &mut pending.store
-                }
+            let record = |store: &mut RowMeasurementStore| {
+                ((!register_if_needed || store.set_current_key(key))
+                    && store.insert_measurement(key, height_subpx, reported))
+                .then_some(())
             };
-            let prior = store.snapshot(key.target);
-            if (register_if_needed && !store.set_current_key(key))
-                || !store.insert_measurement(key, height_subpx, reported)
-            {
-                result.rejected += 1;
-                continue;
-            }
-            if matches!(self, Self::Unbound(_)) {
-                result.pending_unlocated += 1;
-            } else {
-                journal.entry(key.target).or_insert((prior, 0)).1 += 1;
+            match self {
+                Self::Unbound(u) => {
+                    if u.stage_measurement(ctx.staging, key.source, record)
+                        .is_some()
+                    {
+                        result.pending_unlocated += 1;
+                    } else {
+                        result.rejected += 1;
+                    }
+                }
+                Self::Bound(b) => {
+                    let prior = b.measurements.snapshot(key.target);
+                    if record(&mut b.measurements).is_some() {
+                        journal.entry(key.target).or_insert((prior, 0)).1 += 1;
+                    } else {
+                        result.rejected += 1;
+                    }
+                }
             }
         }
         if let Self::Bound(b) = self {
@@ -402,7 +397,7 @@ impl BoundDataset {
         source: Option<&dyn DataSource>,
         mut retention: Retention<'_>,
         ctx: HeightContext<'_>,
-    ) -> Result<usize, GridError> {
+    ) -> Result<(bool, usize), GridError> {
         match self {
             Self::Unbound(u) => {
                 let id = source.map(DataSource::source_id);
@@ -456,25 +451,22 @@ impl BoundDataset {
                         }
                     }
                 }
-                Ok(n)
+                Ok((n != 0, n))
             }
             Self::Bound(b) => {
                 b.check_height_lease(source)?;
                 let Some(journal) = retention.removals(&b.measurements) else {
                     if b.measurements.measurement_count() == 0 && !b.height_reconcile_pending {
-                        return Ok(0);
+                        return Ok((false, 0));
                     }
-                    return b.reconcile_axes_from_store(
-                        source,
-                        b.default_row_height_subpx,
-                        true,
-                        ctx,
-                    );
+                    let removed =
+                        b.reconcile_axes_from_store(source, b.default_row_height_subpx, true, ctx)?;
+                    return Ok((true, removed));
                 };
                 retention.remove(&mut b.measurements, &journal);
                 let n = journal.len();
                 b.apply_axis_height_deltas(source, journal, ctx)?;
-                Ok(n)
+                Ok((n != 0, n))
             }
         }
     }

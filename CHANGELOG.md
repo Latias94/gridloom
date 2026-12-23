@@ -21,9 +21,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Transactional column layouts, `TableView` parity & facade v6**: `ColumnLayoutPatch` + `apply_column_layout(_with_default_height)` + `try_set_direction`, unified `ViewportLayoutKernel` powering full `TableView` parity & scroll clamping, unified bounded `SourceStagingTable` (`clear_staged_source`, `clear_all_staged_sources`, `staged_source_count`, `set_max_staged_sources`), persistent nested/filtered group path intents, `SliceSource::try_with_row_id_indexed` + `DuplicateRowIdError`, `LayoutSnapshot` v6 (`PresentationSnapshot`, `TreeLayoutSnapshot`, `capture/apply_table_layout`), source-scoped `ViewStateSnapshot` v1 (`capture/apply_view_state`), `docs/HOST_INTEGRATION_GUIDE.md`, and `docs/adr/0005-v03-host-ergonomics-and-transactions.md`.
 
 ### Breaking Changes
-- `ReduceContext` gained `tree_nav` and `wheel_line_subpx`. `GestureFsm::BoxSelecting` tracks its press position and drag state. Exhaustive effect handlers must route `AutoFitColumn`, `RequestContextMenu`, and `FocusBoundaryExited` to the host.
+- `ReduceContext` gained `drag_edge`, `edit_origin`, `tree_nav`, and `wheel_line_subpx`. `GestureFsm::BoxSelecting` tracks its press position, press cell, and drag state. Exhaustive effect handlers must route `AutoFitColumn`, `RequestContextMenu`, and `FocusBoundaryExited` to the host.
 - `Input::TextInput` and `Input::ImeComposition` now carry `session_id: EditSessionId`.
-- `Effect::ToggleSort`, `Effect::ToggleExpand`, `Effect::SetExpanded`, `Effect::SetGroupExpanded`, and `Effect::EnsureCellVisible` carry source/epoch stamps.
+- `Effect::ToggleSort`, `Effect::ToggleExpand`, `Effect::SetExpanded`, `Effect::SetGroupExpanded`, and `Effect::EnsureCellVisible` carry source/epoch stamps. `SetExpanded` now requires `view_epoch` to reject deferred disclosure changes across filter scopes.
 - `GridEngine::clear_override` / `clear_overrides` renamed to `clear_group_expansion_override` / `clear_group_expansion_overrides`.
 - `LAYOUT_SNAPSHOT_VERSION` bumped from `5` to `6`.
 - `HeaderFragment`, `SelectionFragment`, and `GridViewSnapshot` gained new public fields (`col_start`/`col_end`, `range_index`/`active`, `pane_clips_subpx`).

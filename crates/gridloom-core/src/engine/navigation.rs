@@ -5,6 +5,57 @@ use crate::{
 };
 
 impl GridEngine {
+    pub(super) fn drag_edge(
+        &self,
+        input: &crate::Input<'_>,
+        inset: i64,
+    ) -> Option<(ViewRank, u32)> {
+        let (x, y) = match *input {
+            crate::Input::PointerMove {
+                x_subpx, y_subpx, ..
+            }
+            | crate::Input::PointerUp {
+                x_subpx, y_subpx, ..
+            } => (x_subpx, y_subpx),
+            crate::Input::AnimationTick { .. } => {
+                let crate::GestureFsm::BoxSelecting {
+                    last_x_subpx,
+                    last_y_subpx,
+                    ..
+                } = self.interaction.gesture
+                else {
+                    return None;
+                };
+                (last_x_subpx, last_y_subpx)
+            }
+            _ => return None,
+        };
+        let (top, bottom) = self.view.vertical.clip(VerticalBand::Body);
+        let start = i64::from(top).saturating_add(inset);
+        // Empty hits inside the unobscured viewport are authoritative.
+        if (0..i64::from(self.viewport().width_subpx)).contains(&x)
+            && (start..i64::from(bottom)).contains(&y)
+        {
+            return None;
+        }
+        if start >= i64::from(bottom) {
+            return None;
+        }
+        let y = y.clamp(start, i64::from(bottom) - 1) - i64::from(top);
+        let vp = self.viewport();
+        let axis = self.row_axis();
+        let offset = vp
+            .scroll_y
+            .0
+            .saturating_add(y as u64)
+            .min(axis.total_extent().0.checked_sub(1)?);
+        let (body, _) = axis.locate(SubPx(offset))?;
+        Some((
+            self.prepared()?.body_to_visual(ViewRank(body))?,
+            self.solved_columns().drag_column(vp, x)?,
+        ))
+    }
+
     /// Updates viewport parameters, re-solving column widths if the width changed.
     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), GridError> {
         self.update_viewport(viewport, None)

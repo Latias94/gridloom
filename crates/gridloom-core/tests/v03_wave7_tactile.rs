@@ -761,6 +761,7 @@ fn tree_arrows_follow_visible_occurrences_in_both_directions() {
             let visual = if rtl { 2 - tree_col } else { tree_col };
             g.set_focus(focus(1, tree_col));
             let expand = Effect::SetExpanded {
+                view_epoch: g.epochs().view_epoch,
                 source: SOURCE,
                 occurrence: OccurrenceId(1),
                 expanded: true,
@@ -779,6 +780,7 @@ fn tree_arrows_follow_visible_occurrences_in_both_directions() {
                 assert_eq!(g.navigation_target(), Some((ViewRank(row), visual)));
             }
             let collapse = Effect::SetExpanded {
+                view_epoch: g.epochs().view_epoch,
                 source: SOURCE,
                 occurrence: OccurrenceId(1),
                 expanded: false,
@@ -944,6 +946,7 @@ fn advance_uses_current_bounds_and_ignores_invalid_receipts() {
     smaller.row_count = 2;
     smaller.col_count = 1;
     smaller.token.view_epoch += 1;
+    smaller.edit_origin = Some((ViewRank(1), 0));
     let events = send(&mut s, reply, &smaller).1;
     assert!(events.iter().any(|e| matches!(
         e,
@@ -988,6 +991,7 @@ fn vim_navigation_keeps_tree_disclosure_explicit_and_enter_unbound() {
     assert!(g.active_edit().is_none());
     for (name, expanded) in [("zo", true), ("zc", false)] {
         let expansion = Effect::SetExpanded {
+            view_epoch: g.epochs().view_epoch,
             source: SOURCE,
             occurrence: OccurrenceId(1),
             expanded,
@@ -1332,3 +1336,6 @@ fn desktop_and_direct_dispatch_match_flags_effects_and_state() {
         }
     }
 }
+
+#[path = "v03_wave9/interaction.rs"]
+mod wave9;

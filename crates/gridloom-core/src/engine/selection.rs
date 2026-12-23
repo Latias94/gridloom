@@ -714,9 +714,14 @@ impl GridEngine {
         let parent_rank = view
             .tree_parent(occurrence)
             .and_then(|id| view.locate_display_key(DisplayKey::Data(id)));
-        let first_child_rank = rank.0.checked_add(1).map(ViewRank).filter(|&next| {
-            info.expanded && matches!(view.display_key_at(next), Some(DisplayKey::Data(child)) if view.tree_parent(child) == Some(occurrence))
-        });
+        let first_child_rank = if info.expanded {
+            view.tree_nodes()
+                .iter()
+                .filter(|n| n.parent == Some(occurrence))
+                .find_map(|n| view.locate_display_key(DisplayKey::Data(n.occurrence)))
+        } else {
+            None
+        };
         Some(crate::TreeNavContext {
             occurrence,
             expanded: info.expanded,
@@ -725,6 +730,56 @@ impl GridEngine {
             first_child_rank,
             on_tree_column,
         })
+    }
+
+    pub(super) fn live_edit_origin(&self) -> Option<(ViewRank, u32)> {
+        let edit = self.active_edit()?;
+        if self.view.columns.preview_order_diverged() {
+            return None;
+        }
+        let rank = self
+            .dataset
+            .edit_rank(edit.session_id, edit.origin.occurrence)?;
+        let cols = self.solved_columns();
+        let col = cols.display_to_visual(
+            cols.col_index_by_id(edit.origin.col)?,
+            self.viewport().direction,
+        )?;
+        Some((rank, col as u32))
+    }
+
+    // A verified write can change the revision before the host has a chance to
+    // resolve the destination. Only identity-flat body slots need a fresh read.
+    pub(super) fn advance_focus(
+        &self,
+        source: Option<&dyn DataSource>,
+    ) -> Option<(FocusTarget, ViewRank)> {
+        if !self.interaction.pending_post_commit() {
+            return None;
+        }
+        let view = self.prepared()?;
+        let (rank, visual) = self.navigation_target()?;
+        let key = match view.materialized_display_key_at(rank) {
+            Some(DisplayKey::Gap { .. }) => return None,
+            Some(key) => key,
+            None => {
+                let source = source.filter(|s| {
+                    s.source_id() == view.token().source
+                        && s.order_revision() == view.token().order_rev
+                })?;
+                let row = source.row_at(view.source_ordinal_at(rank)?).value()?;
+                DisplayKey::Data(OccurrenceId::from_flat_row(row))
+            }
+        };
+        let cols = self.solved_columns();
+        let display = cols.visual_to_display(visual as usize, self.viewport().direction)?;
+        Some((
+            FocusTarget::Cell {
+                key,
+                col: cols.cols[display].col_id,
+            },
+            rank,
+        ))
     }
 
     /// The keyboard destination in current visual order, including pending rank-only focus.
@@ -773,10 +828,14 @@ impl GridEngine {
         let Some(view) = self.prepared() else {
             return Ok(false);
         };
-        view.validate_lease(source)?;
         if !self.interaction.has_pending_nav_focus() {
             return Ok(false);
         }
+        if let Some((focus, rank)) = self.advance_focus(Some(source)) {
+            self.install_resolved_focus(focus, rank);
+            return Ok(true);
+        }
+        view.validate_lease(source)?;
         let Some((rank, visual)) = self.navigation_target() else {
             return Ok(false);
         };
@@ -795,6 +854,10 @@ impl GridEngine {
                 col: cols.cols[index].col_id,
             },
         };
+        self.install_resolved_focus(focus, rank);
+        Ok(true)
+    }
+    pub(super) fn install_resolved_focus(&mut self, focus: FocusTarget, rank: ViewRank) {
         self.set_focus(focus);
         self.dataset.update_resident_caches_after_reduce(
             focus,
@@ -804,6 +867,5 @@ impl GridEngine {
             false,
             None,
         );
-        Ok(true)
     }
 }

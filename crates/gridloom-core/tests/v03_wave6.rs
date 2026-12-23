@@ -514,6 +514,7 @@ fn every_effect_routes_to_the_declared_owner() {
             occurrence,
         },
         Effect::SetExpanded {
+            view_epoch,
             source,
             occurrence,
             expanded: true,
@@ -563,21 +564,24 @@ fn cancelled_pointers_survive_both_capacity_failures_and_release_once() {
     assert_eq!(small.as_slice(), [Effect::HostUndoRequest]);
     assert_eq!(format!("{g:?}"), before);
     small.clear();
-    assert!(
-        g.reduce(down(PointerId(8)), resize_hit(&g), &mut small)
-            .is_err()
-    );
+    let err = g
+        .reduce(down(PointerId(8)), resize_hit(&g), &mut small)
+        .unwrap_err();
+    assert_eq!((err.required, err.available), (5, 3));
     assert_eq!(small.as_slice(), []);
     assert_eq!(format!("{g:?}"), before);
-    q.clear();
+    let mut q = EffectQueue::new(err.required);
     g.reduce(down(PointerId(8)), resize_hit(&g), &mut q)
         .unwrap();
     g.set_columns(g.columns().to_vec()).unwrap();
-    g.flush_layout_effects(&mut q).unwrap();
+    assert_eq!(q.as_slice().len(), err.required);
+    let mut batch = EffectQueue::new(3);
+    g.flush_layout_effects(&mut batch).unwrap();
     g.flush_layout_effects(&mut q).unwrap();
     let released: Vec<_> = q
         .as_slice()
         .iter()
+        .chain(batch.as_slice())
         .filter_map(|e| {
             if let Effect::ReleasePointer(p) = e {
                 Some(*p)
@@ -787,4 +791,176 @@ fn partial_retention_visits_each_key_once_and_preserves_the_first_survivor() {
     assert_eq!(calls, 4);
     assert_eq!(g.row_axis().height_at(2), Some(31));
     assert_eq!(g.row_axis().total_extent(), SubPx(23 * 20 * 64 + 31));
+}
+
+#[test]
+fn eviction_then_retain_invalidates_the_measured_frame() {
+    let data = Rows::default();
+    let mut g = grid(&data);
+    measure(&mut g, &data, 1, 50 * PX);
+    g.set_max_measured_entries(Some(0));
+    let mut buffers = FrameBuffers::with_requirements(g.frame_requirements().unwrap());
+    let frame = g.project_into(&mut buffers).unwrap();
+    assert!(matches!(
+        g.hit_hint_for(&data, &frame, 10, 50),
+        Ok(HitHint::Cell {
+            rank: ViewRank(0),
+            ..
+        })
+    ));
+    assert_eq!(g.retain_row_measurements(|_, _| false), Ok(0));
+    assert_eq!(g.row_height_at(ViewRank(0)), Some(20 * PX));
+    assert_eq!(
+        g.hit_hint_for(&data, &frame, 10, 50),
+        Err(PlanError::StaleFrameToken)
+    );
+}
+#[test]
+fn rejected_measurements_do_not_promote_or_allocate_staged_sources() {
+    for case in 0..4 {
+        let mut g = engine(vec![column(0)], 20 * PX);
+        g.set_max_staged_sources(2);
+        g.set_max_measured_entries(Some(1));
+        let a = measurement(1);
+        let b = MeasurementKey {
+            source: SourceId(2),
+            ..a
+        };
+        let c = MeasurementKey {
+            source: SourceId(3),
+            ..a
+        };
+        assert!(g.register_measurement_key(a));
+        assert!(g.register_measurement_key(b));
+        let stale = MeasurementKey {
+            request_gen: 0,
+            ..a
+        };
+        match case {
+            0 => assert!(!g.register_measurement_key(stale)),
+            1 => assert!(!g.register_measurement_key(measurement(2))),
+            _ => {
+                for key in [c, stale] {
+                    let update = RowMeasurementUpdate {
+                        key,
+                        reported: true,
+                        height_subpx: 50,
+                        register_if_needed: case == 3 && key == stale,
+                    };
+                    assert_eq!(g.record_row_measurements(&[update]).unwrap().rejected, 1);
+                    assert!(!g.clear_staged_source(c.source));
+                }
+            }
+        }
+        assert!(g.register_measurement_key(c));
+        assert!(!g.clear_staged_source(a.source));
+        assert!(g.clear_staged_source(b.source));
+        assert!(g.clear_staged_source(c.source));
+    }
+}
+#[test]
+fn pin_demotion_reports_the_final_displayed_width() {
+    let cols = vec![
+        column(0),
+        ColumnDef {
+            pin: PinZone::Left,
+            ..column(1)
+        },
+        column(2),
+    ];
+    let mut g = engine(cols.clone(), 20 * PX);
+    let mut table = TableView::new(cols, 20 * PX).unwrap();
+    table.set_viewport(g.viewport()).unwrap();
+    macro_rules! check {
+        ($host:expr) => {{
+            $host
+                .set_pin_demotion_policy(PinDemotionPolicy::PreserveCenter(60 * u64::from(PX)))
+                .unwrap();
+            $host.preview_column_width(ColId(1), 90 * PX).unwrap();
+            let before = $host.solved_columns().clone();
+            assert_eq!(before.cols[0].effective_pin, PinZone::Left);
+            assert_eq!(
+                $host.set_measured_column_width(ColId(1), 130 * PX),
+                Ok(true)
+            );
+            assert_ne!($host.solved_columns(), &before);
+            assert_eq!($host.solved_columns().cols[1].width_subpx, 130 * PX);
+            assert_eq!(
+                $host.solved_columns().cols[1].effective_pin,
+                PinZone::Center
+            );
+        }};
+    }
+    check!(g);
+    check!(table);
+    assert_eq!(g.solved_columns(), table.solved_columns());
+}
+#[test]
+fn unrelated_measurement_cannot_revive_a_stale_resize() {
+    let mut g = grid(&Rows::default());
+    let mut q = EffectQueue::new(16);
+    g.reduce(down(PointerId(2)), resize_hit(&g), &mut q)
+        .unwrap();
+    g.set_column_width(ColId(0), 104 * PX).unwrap();
+    assert!(g.set_measured_column_width(ColId(1), 120 * PX).unwrap());
+    q.clear();
+    g.reduce(
+        Input::PointerMove {
+            pointer: PointerId(2),
+            x_subpx: 3000,
+            y_subpx: 10,
+            modifiers: Modifiers::NONE,
+        },
+        HitHint::Empty,
+        &mut q,
+    )
+    .unwrap();
+    assert_eq!(g.interaction().gesture, GestureFsm::Idle);
+    assert!(q.as_slice().contains(&Effect::ReleasePointer(PointerId(2))));
+    for effect in q.drain() {
+        g.apply_grid_effect(effect).unwrap();
+    }
+    assert_eq!(g.manual_width(ColId(0)), Some(104 * PX));
+}
+#[test]
+fn preview_scroll_parity_across_headers_direction_and_source_switch() {
+    let a = Rows::default();
+    let b = Rows {
+        id: SourceId(9),
+        ..Rows::default()
+    };
+    let mut g = grid(&a);
+    let mut table = TableView::new(g.columns().to_vec(), 20 * PX).unwrap();
+    table.set_viewport(g.viewport()).unwrap();
+    table.prepare(&a).unwrap();
+    for phase in 0..3 {
+        let x = SubPx(u64::from(120 * PX));
+        g.scroll_to(x, SubPx::ZERO, AnchorMode::Anchor);
+        table.scroll_to(x, SubPx::ZERO);
+        g.preview_column_width(ColId(0), 10 * PX).unwrap();
+        table.preview_column_width(ColId(0), 10 * PX).unwrap();
+        assert!(g.viewport().scroll_x < x);
+        match phase {
+            0 => {
+                g.set_header_groups(vec![]).unwrap();
+                table.set_header_groups(vec![]).unwrap();
+            }
+            1 => {
+                g.set_direction(LayoutDirection::Rtl);
+                table.set_direction(LayoutDirection::Rtl);
+            }
+            _ => {
+                prepare(&mut g, &b);
+                table.prepare(&b).unwrap();
+            }
+        }
+        assert_eq!(g.solved_columns(), table.solved_columns());
+        assert_eq!(g.viewport(), table.viewport());
+        assert_eq!(table.solved_columns().cols[0].width_subpx, 80 * PX);
+        table.cancel_column_width_preview().unwrap();
+        assert_eq!(
+            table.viewport().scroll_x,
+            if phase == 2 { SubPx::ZERO } else { x }
+        );
+    }
 }

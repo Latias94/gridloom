@@ -6,7 +6,8 @@ Enforced invariants:
 2. gridloom-core and gridloom declare #![no_std] and #![forbid(unsafe_code)] as real
    crate attributes and contain no production `unsafe` or `std::` references.
 3. Each source file contains fewer than 1,500 lines of production Rust code.
-4. No private host paths, LAN/Tailscale IPs, or personal scratch paths leak into git-tracked files.
+4. CI runs every gridloom example.
+5. No private host paths, LAN/Tailscale IPs, or personal scratch paths leak into git-tracked files.
 """
 
 from __future__ import annotations
@@ -273,10 +274,19 @@ def check_privacy() -> list[str]:
     return errors
 
 
+def check_ci_examples() -> list[str]:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    step = workflow.partition("- name: Run examples")[2].partition("\n      - ")[0]
+    scheduled = set(re.findall(r"^ +cargo run --locked -p gridloom .*--example (\w+)\b", step, re.M))
+    examples = {path.stem for path in (ROOT / "crates/gridloom/examples").glob("*.rs")}
+    return [f"CI Run examples is missing {name}" for name in sorted(examples - scheduled)]
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_cargo())
     errors.extend(check_sources())
+    errors.extend(check_ci_examples())
     errors.extend(check_privacy())
     if errors:
         for err in errors:

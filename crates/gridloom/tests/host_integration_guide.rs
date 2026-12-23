@@ -425,6 +425,12 @@ fn remote_passthrough_paging_snapshot_revision_and_slice_try_index() {
     remote.rev = 2;
     engine.prepare(&remote, &mut effects).unwrap();
     assert!(engine.accept_page_reply(key_b));
+    let old = engine
+        .make_page_key(PageRoute::Flat, 15, 5, 0, RequestId(3))
+        .unwrap();
+    engine.page_tracker_mut().register(old).unwrap();
+    engine.set_sort(SortSpec::default());
+    assert!(!engine.accept_page_reply(old));
 
     // Verify SliceSource::try_with_row_id_indexed catches duplicate IDs cleanly.
     let dup = [
@@ -605,4 +611,351 @@ fn custom_keymap_uses_the_desktop_fallback_outside_normal_mode() {
         }
     }
     assert!(engine.active_edit().is_none());
+}
+
+struct HostGrid {
+    engine: GridEngine,
+    buffers: FrameBuffers,
+    effects: EffectQueue,
+    logical_headers: Vec<LogicalHeaderCell>,
+}
+
+impl HostGrid {
+    fn route_effects(
+        &mut self,
+        mut handle_host: impl FnMut(&mut GridEngine, Effect) -> Result<(), GridError>,
+    ) -> Result<(), GridError> {
+        let Self {
+            engine, effects, ..
+        } = self;
+        for effect in effects.drain() {
+            match effect.owner() {
+                EffectOwner::Engine => {
+                    engine.apply_grid_effect(effect)?;
+                }
+                EffectOwner::Host => handle_host(engine, effect)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn host_method_drains_disjoint_fields_and_checks_guide_text() {
+    let mut host = HostGrid {
+        engine: GridEngine::new(demo_columns(), 20 * SUBPX_PER_PX).unwrap(),
+        buffers: FrameBuffers::default(),
+        effects: EffectQueue::new(8),
+        logical_headers: vec![],
+    };
+    let store = OwnedTableSource::new(SourceId(90), 3);
+    let flush: Result<(), CapacityError> = host.engine.flush_layout_effects(&mut host.effects);
+    flush.unwrap();
+    let prepared: Result<&PreparedView, GridError> = host.engine.prepare(&store, &mut host.effects);
+    prepared.unwrap();
+    host.buffers
+        .ensure_capacity(host.engine.frame_requirements().unwrap());
+    host.engine.project_into(&mut host.buffers).unwrap();
+    host.engine
+        .project_logical_headers_into(false, &mut host.logical_headers);
+    let reduced: Result<DirtyFlags, CapacityError> = host.engine.reduce(
+        Input::Action(GridAction::Undo),
+        HitHint::Empty,
+        &mut host.effects,
+    );
+    reduced.unwrap();
+    host.effects
+        .try_push_slice(&[Effect::ToggleSort {
+            source: store.source_id(),
+            col: ColId(2),
+            additive: false,
+        }])
+        .unwrap();
+    let mut seen = vec![];
+    host.route_effects(|engine, e| {
+        assert_eq!(engine.prepared().unwrap().token().source, store.source_id());
+        seen.push(e);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, [Effect::HostUndoRequest, Effect::NeedsRedraw]);
+    assert!(host.effects.is_empty());
+    assert_eq!(host.engine.query().sort.keys.len(), 1);
+    let guide = include_str!("../../../docs/HOST_INTEGRATION_GUIDE.md").replace("\r\n", "\n");
+    let compiled = include_str!("host_integration_guide.rs").replace("\r\n", "\n");
+    for block in ["struct HostGrid {", "impl HostGrid {"] {
+        let start = compiled.find(block).unwrap();
+        let snippet = compiled[start..].split_once("\n}").unwrap().0;
+        assert!(
+            guide.contains(&format!("{snippet}\n}}")),
+            "guide drift for {block}"
+        );
+    }
+}
+
+fn commit_spreadsheet<S: DataSource>(
+    g: &mut GridEngine,
+    source: &mut S,
+    origin: OccurrenceId,
+    apply: fn(&mut S, &[CellPatch], bool) -> WriteOutcome,
+    resolve_first: bool,
+    commit_key: KeyCode,
+) {
+    let mut q = EffectQueue::new(16);
+    g.set_interaction_config(InteractionConfig {
+        edit_commit_advance: EditCommitAdvance::Spreadsheet,
+        ..Default::default()
+    });
+    g.prepare(source, &mut q).unwrap();
+    g.set_focus_with_source(
+        source,
+        FocusTarget::Cell {
+            key: DisplayKey::Data(origin),
+            col: ColId(3),
+        },
+    )
+    .unwrap();
+    let key = |key| Input::KeyDown {
+        key,
+        modifiers: Modifiers::NONE,
+        ime_composing: false,
+    };
+    let hit = g.focus_hit_hint(source).unwrap();
+    g.reduce(key(KeyCode::F2), hit, &mut q).unwrap();
+    q.clear();
+    let edit = g.active_edit().unwrap();
+    let session_id = edit.session_id;
+    let target = edit.target;
+    let original = source
+        .cell(target.row, target.field)
+        .value()
+        .unwrap()
+        .to_owned_value();
+    assert!(g.initialize_edit(session_id, target, original));
+    g.reduce(
+        Input::SetDraftValue {
+            session_id,
+            value: OwnedValue::Int(99),
+            ime_composing: false,
+        },
+        HitHint::Empty,
+        &mut q,
+    )
+    .unwrap();
+    q.clear();
+    g.reduce(key(commit_key), HitHint::Empty, &mut q).unwrap();
+    let Effect::RequestValidation {
+        draft_rev, req_id, ..
+    } = q.as_slice()[0]
+    else {
+        panic!()
+    };
+    q.clear();
+    g.reduce(
+        Input::ValidationReply {
+            session_id,
+            draft_rev,
+            req_id,
+            valid: true,
+        },
+        HitHint::Empty,
+        &mut q,
+    )
+    .unwrap();
+    let Effect::ApplyWrite { tx_id, atomic } = q.as_slice()[0] else {
+        panic!()
+    };
+    q.clear();
+    let rev = source.revision();
+    let outcome = apply(source, &g.in_flight_write(tx_id).unwrap().patches, atomic);
+    assert!(source.revision() > rev);
+    g.reduce(Input::WriteReply { tx_id, outcome }, HitHint::Empty, &mut q)
+        .unwrap();
+    assert!(g.active_edit().is_none());
+    if resolve_first {
+        g.resolve_pending_focus(source).unwrap();
+        assert!(matches!(
+            g.interaction().selection.focus,
+            FocusTarget::Cell { .. }
+        ));
+    }
+    g.prepare(source, &mut q).unwrap();
+}
+#[test]
+fn real_table_write_preserves_advance_in_flat_sorted_filtered_and_grouped_views() {
+    for resolve_first in [false, true] {
+        for (case, commit_key) in (0..4).flat_map(|i| [(i, KeyCode::Enter), (i, KeyCode::Tab)]) {
+            let mut g = GridEngine::new(demo_columns(), 20 * SUBPX_PER_PX).unwrap();
+            let mut source = OwnedTableSource::new(SourceId(91), 3);
+            let rows = [1, 2, 3].map(|n| {
+                source.insert_row(vec![
+                    OwnedValue::Text("A".into()),
+                    OwnedValue::Int(n),
+                    OwnedValue::Int(n),
+                ])
+            });
+            match case {
+                1 => g.set_sort(SortSpec::single(SortKeySpec {
+                    field: FieldId(2),
+                    direction: SortDirection::Ascending,
+                    ..Default::default()
+                })),
+                2 => {
+                    g.set_filter_expr(Some(FilterExpr::Predicate {
+                        field: FieldId(2),
+                        op: FilterOp::NotEquals(TypedValueKey::Int(99)),
+                    }));
+                }
+                3 => g.set_group_by(vec![FieldId(0)]).unwrap(),
+                _ => {}
+            }
+            commit_spreadsheet(
+                &mut g,
+                &mut source,
+                OccurrenceId::from_flat_row(rows[0]),
+                OwnedTableSource::apply_patches,
+                resolve_first,
+                commit_key,
+            );
+            let visual = if commit_key == KeyCode::Tab { 0 } else { 2 };
+            assert_eq!(
+                g.navigation_target(),
+                Some((ViewRank([1, 0, 0, 2][case]), visual)),
+                "case {case}"
+            );
+            assert_eq!(
+                g.interaction().selection.focus,
+                FocusTarget::Cell {
+                    key: DisplayKey::Data(OccurrenceId::from_flat_row(rows[1])),
+                    col: ColId(visual + 1)
+                }
+            );
+        }
+    }
+}
+#[test]
+fn real_tree_write_preserves_the_child_occurrence_across_refresh() {
+    for resolve_first in [false, true] {
+        let mut g = GridEngine::new(demo_columns(), 20 * SUBPX_PER_PX)
+            .unwrap()
+            .with_tree_expand_depth(ExpandDepth::All);
+        let mut tree = OwnedTreeSource::new(SourceId(92), 3);
+        let child = tree.insert_entity(vec![OwnedValue::Int(2); 3]);
+        let root = tree.insert_entity(vec![OwnedValue::Int(1); 3]);
+        let parent = tree.attach_occurrence(root, None, 0);
+        let next = tree.attach_occurrence(child, Some(parent), 0);
+        commit_spreadsheet(
+            &mut g,
+            &mut tree,
+            parent,
+            OwnedTreeSource::apply_patches,
+            resolve_first,
+            KeyCode::Enter,
+        );
+        assert_eq!(g.navigation_target(), Some((ViewRank(1), 2)));
+        assert_eq!(
+            g.interaction().selection.focus,
+            FocusTarget::Cell {
+                key: DisplayKey::Data(next),
+                col: ColId(3)
+            }
+        );
+    }
+}
+#[cfg(feature = "serde")]
+#[test]
+fn collapsed_and_pending_paths_round_trip_at_the_same_budget() {
+    let mut source = OwnedTableSource::new(SourceId(93), 3);
+    for name in ["A", "B", "C"] {
+        source.insert_row(vec![OwnedValue::Text(name.into()); 3]);
+    }
+    let make = || {
+        let mut g = GridEngine::new(demo_columns(), 20 * SUBPX_PER_PX).unwrap();
+        g.set_group_budget(2);
+        g.set_group_by(vec![FieldId(0)]).unwrap();
+        g.set_filter_expr(Some(FilterExpr::Predicate {
+            field: FieldId(0),
+            op: FilterOp::Contains("A".into()),
+        }));
+        g
+    };
+    let mut q = EffectQueue::new(16);
+    let mut g = make();
+    g.prepare(&source, &mut q).unwrap();
+    let path = |name: &str| vec![(FieldId(0), GroupValue::Text(name.into()))];
+    assert!(g.set_group_expanded(g.find_group_by_path(&path("A")).unwrap(), false));
+    g.set_group_expansion_paths([(path("B"), false), (path("C"), false)]);
+    g.prepare(&source, &mut q).unwrap();
+    let mut snapshot = capture_view_state(&g).unwrap();
+    assert_eq!(snapshot.collapsed_group_paths.len(), 3);
+    let mut restored = make();
+    apply_view_state(&mut restored, &snapshot).unwrap();
+    restored.prepare(&source, &mut q).unwrap();
+    assert_eq!(capture_view_state(&restored).unwrap(), snapshot);
+    // A further collapse between restore and prepare must respect the staged paths.
+    let mut full = snapshot.clone();
+    full.collapsed_group_paths = ["B", "C", "D", "E"]
+        .map(|name| vec![(0, SerializedGroupValue::Text(name.into()))])
+        .to_vec();
+    let id = restored.find_group_by_path(&path("A")).unwrap();
+    apply_view_state(&mut restored, &full).unwrap();
+    assert!(!restored.set_group_expanded(id, false));
+    restored.prepare(&source, &mut q).unwrap();
+    assert_eq!(capture_view_state(&restored).unwrap(), full);
+    assert!(!restored.set_group_expanded(id, false));
+    for name in ["D", "E"] {
+        snapshot
+            .collapsed_group_paths
+            .push(vec![(0, SerializedGroupValue::Text(name.into()))]);
+    }
+    let before = format!("{restored:?}");
+    assert_eq!(
+        apply_view_state(&mut restored, &snapshot),
+        Err(GridError::InvalidInput)
+    );
+    assert_eq!(format!("{restored:?}"), before);
+}
+#[cfg(feature = "serde")]
+#[test]
+fn disabled_staging_rejects_unbound_restore_and_retries_bound_scroll_after_expansion() {
+    let mut source = OwnedTableSource::new(SourceId(94), 3);
+    for _ in 0..12 {
+        source.insert_row(vec![OwnedValue::Int(1); 3]);
+    }
+    let make = || {
+        let mut g = GridEngine::new(demo_columns(), 20 * SUBPX_PER_PX).unwrap();
+        g.set_group_by(vec![FieldId(0)]).unwrap();
+        g.set_max_staged_sources(0);
+        g.set_viewport(Viewport {
+            height_subpx: 100 * SUBPX_PER_PX,
+            ..g.viewport()
+        })
+        .unwrap();
+        g
+    };
+    let mut q = EffectQueue::new(16);
+    let mut g = make();
+    g.prepare(&source, &mut q).unwrap();
+    g.scroll_to(SubPx::ZERO, SubPx::from_px(120), AnchorMode::Anchor);
+    let snapshot = capture_view_state(&g).unwrap();
+    let mut unbound = make();
+    let before = format!("{unbound:?}");
+    assert_eq!(
+        apply_view_state(&mut unbound, &snapshot),
+        Err(GridError::InvalidInput)
+    );
+    assert_eq!(format!("{unbound:?}"), before);
+    let id = g
+        .find_group_by_path(&[(FieldId(0), GroupValue::Int(1))])
+        .unwrap();
+    assert!(g.set_group_expanded(id, false));
+    g.prepare(&source, &mut q).unwrap();
+    assert_eq!(g.viewport().scroll_y, SubPx::ZERO);
+    apply_view_state(&mut g, &snapshot).unwrap();
+    g.prepare(&source, &mut q).unwrap();
+    assert_eq!(g.viewport().scroll_y, SubPx::from_px(120));
+    assert_eq!(g.staged_source_count(), 0);
+    g.scroll_by(0, 10);
+    g.prepare(&source, &mut q).unwrap();
+    assert_eq!(g.viewport().scroll_y.0, snapshot.scroll_y_subpx + 10);
 }

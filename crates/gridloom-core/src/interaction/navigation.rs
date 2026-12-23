@@ -169,6 +169,7 @@ impl InteractionState {
             &mut self.selection,
             DirtyFlags::VIEW,
             [Effect::SetExpanded {
+                view_epoch: step.ctx.token.view_epoch,
                 source: step.ctx.token.source,
                 occurrence,
                 expanded,
@@ -238,7 +239,12 @@ impl InteractionState {
             return false;
         }
         if self.pending_nav_focus.is_some() {
-            self.pending_nav_focus = Some(PendingFocus { order, row, col });
+            self.pending_nav_focus = Some(PendingFocus {
+                order,
+                row,
+                col,
+                post_commit: false,
+            });
         }
         true
     }
@@ -464,6 +470,7 @@ impl InteractionState {
         };
         self.selection.focus = focus;
         self.pending_nav_focus = (focus == FocusTarget::None).then_some(PendingFocus {
+            post_commit: false,
             order: ctx.visual_order(),
             row,
             col,

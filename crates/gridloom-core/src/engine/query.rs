@@ -59,15 +59,15 @@ impl GridEngine {
             self.clear_group_expansion_overrides();
             self.scroll_to(x, y, crate::AnchorMode::Anchor);
             if self.max_staged_sources() == 0 {
-                self.set_group_expansion_paths(paths.into_iter().map(|p| (p, false)));
+                self.bound_scroll = Some((x, y));
+                self.groups.pending = self.groups.restore_paths(paths);
+                self.groups.pending_dirty = !self.groups.pending.is_empty();
+                self.dirty |= PrepareDirty::ORDER;
                 return;
             }
         }
         if let Some(saved) = self.staging.touch(source) {
-            saved.group_paths = Some(
-                self.groups
-                    .collect_paths(paths.into_iter().map(|p| (p, false))),
-            );
+            saved.group_paths = Some(self.groups.restore_paths(paths));
             saved.scroll = Some((x, y));
         }
     }
@@ -94,6 +94,7 @@ impl GridEngine {
     }
 
     pub(super) fn cancel_saved_scroll(&mut self) {
+        self.bound_scroll = None;
         if let Some(prepared) = self.dataset.prepared()
             && let Some(saved) = self.staging.get_mut(prepared.token().source)
         {
@@ -165,6 +166,11 @@ impl GridEngine {
     pub fn find_group_by_path(&self, path: &[(FieldId, GroupValue)]) -> Option<GroupId> {
         self.groups.interner.find(path)
     }
+    /// A snapshot can include both the interned nodes and a full batch of unresolved paths.
+    pub fn max_collapsed_group_paths(&self) -> usize {
+        self.groups.path_capacity()
+    }
+
     /// Includes collapsed paths waiting for a filter or ancestor to reveal them.
     pub fn collapsed_group_paths(&self) -> Vec<Vec<(FieldId, GroupValue)>> {
         self.groups
@@ -343,8 +349,15 @@ impl GridEngine {
         changed
     }
     /// Records explicit expansion intent for a group in the current source's trie.
+    /// Returns false for unknown groups or a new collapse beyond the snapshot path budget.
     pub fn set_group_expanded(&mut self, id: GroupId, expanded: bool) -> bool {
-        if self.groups.interner.node(id).is_none() {
+        let staged = self
+            .dataset
+            .source_id()
+            .and_then(|source| self.staging.get(source)?.group_paths.as_ref());
+        if self.groups.interner.node(id).is_none()
+            || (!expanded && !self.groups.can_collapse(id, staged))
+        {
             return false;
         }
         self.update_group(id, expanded);
@@ -619,7 +632,10 @@ impl GridEngine {
             self.staging.finish_binding();
         }
         let heights = staged.heights.take();
-        let restored = staged.scroll;
+        let bound_scroll = self.bound_scroll.take();
+        let restored = staged
+            .scroll
+            .or(if source_changed { None } else { bound_scroll });
         self.pins.commit(staged, source_changed);
         self.interaction
             .bind_source(source.source_id(), source.version_scope());
@@ -631,6 +647,9 @@ impl GridEngine {
         self.view.vertical = candidate.vertical_layout(self.view.vertical);
 
         let viewport = self.anchor_viewport();
+        if let Some((focus, rank)) = self.advance_focus(Some(source)) {
+            self.install_resolved_focus(focus, rank);
+        }
         let focus = self.interaction.selection.focus;
         let edit_info = self
             .interaction

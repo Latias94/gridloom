@@ -526,3 +526,57 @@ fn dual_host_replay_exercises_keyboard_f2_edit_and_space_selection() {
     );
     assert_eq!(imm.engine.interaction().undo().unwrap().undo_len(), 1);
 }
+
+#[test]
+fn arrow_sort_f2_keeps_the_same_edit_identity() {
+    let key = |key| TraceStep::KeyDown {
+        key,
+        modifiers: Modifiers::NONE,
+        ime_composing: false,
+    };
+    let steps = [
+        TraceStep::PointerDown {
+            pointer: PointerId(1),
+            phys_x: 120,
+            phys_y: 40,
+            button: PointerButton::Primary,
+            click_count: 1,
+            modifiers: Modifiers::NONE,
+        },
+        TraceStep::PointerUp {
+            pointer: PointerId(1),
+            phys_x: 120,
+            phys_y: 40,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        },
+        key(KeyCode::ArrowDown),
+        TraceStep::SetSort(SortSpec::single(SortKeySpec {
+            field: FieldId(0),
+            direction: SortDirection::Descending,
+            ..Default::default()
+        })),
+        key(KeyCode::F2),
+    ];
+    let (a, b, _) = run_dual_host_replay(
+        &standard_pinned_columns(3),
+        24 * SUBPX_PER_PX,
+        HistoryOwner::Host,
+        || {
+            let mut table = OwnedTableSource::new(SourceId(81), 5);
+            for i in 0..6 {
+                table.insert_row(vec![OwnedValue::Int(i); 5]);
+            }
+            table
+        },
+        &steps,
+    );
+    for host in [a, b] {
+        let edit = host.engine.active_edit().unwrap();
+        assert_eq!(
+            (edit.target.row, edit.origin.occurrence, edit.origin.col),
+            (RowId(2), OccurrenceId(2), ColId(2))
+        );
+        assert_eq!(host.engine.navigation_target(), Some((ViewRank(4), 1)));
+    }
+}
