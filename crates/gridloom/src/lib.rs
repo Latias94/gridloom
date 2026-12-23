@@ -120,17 +120,19 @@ pub mod prelude {
     pub use crate::sources::{OwnedTableSource, OwnedTreeSource, SliceSource};
     pub use gridloom_core::{
         Aggregation, AnchorMode, CellPatch, CellRange, CellValue, ChildPresence, ColId, ColumnDef,
-        ColumnFacets, ColumnFlags, ColumnGroup, ColumnGroupChild, CustomFilterId, DataSource,
-        DisplayKey, DuplicateTargetPolicy, Effect, EffectQueue, ExpandDepth, FacetOrder, FieldId,
-        FilterExpandPolicy, FilterExpr, FilterId, FilterOp, FrameBuffers, GridEngine, GridError,
-        GridViewSnapshot, GroupId, GroupSortPolicy, GroupValue, HeaderId, HeightMutationStatus,
-        HistoryBudget, HistoryOwner, HitHint, HitTarget, Input, KeyCode, LayoutDirection,
-        Modifiers, NumericBound, OccurrenceId, OwnedValue, ParentMatchPolicy, PinDemotionPolicy,
-        PinZone, PinnedRowSpec, PointerButton, PointerId, QuerySpec, Read, RecordVersion,
-        ResizeEdge, RowId, SUBPX_PER_PX, ScaleQ16, SortDirection, SortKeySpec, SortSpec, SourceId,
-        SubPx, SummaryId, SyntheticRowPastePolicy, TableView, TreeTopologySource, TsvDialect, TxId,
-        TypedValueKey, VersionScope, VerticalBand, VerticalLayout, ViewRank, Viewport, WidthPolicy,
-        WriteOutcome, compute_column_facets,
+        ColumnFacets, ColumnFlags, ColumnGroup, ColumnGroupChild, CommittedPatch, CustomFilterId,
+        DataSource, DisplayKey, DragScrollConfig, DuplicateTargetPolicy, EditSessionId, Effect,
+        EffectQueue, ExpandDepth, FacetOrder, FieldId, FilterExpandPolicy, FilterExpr, FilterId,
+        FilterOp, FrameBuffers, GridEngine, GridError, GridViewSnapshot, GroupId, GroupSortPolicy,
+        GroupValue, HeaderId, HeightMutationStatus, HistoryBudget, HistoryOwner,
+        HistoryRecordOutcome, HitHint, HitTarget, Input, KeyCode, LayoutDirection, Modifiers,
+        NumericBound, OccurrenceId, OwnedValue, ParentMatchPolicy, PinDemotionPolicy, PinZone,
+        PinnedRowSpec, PointerButton, PointerId, QuerySpec, Read, RecordVersion, ResizeEdge, RowId,
+        SUBPX_PER_PX, ScaleQ16, SettlementOutcome, SortDirection, SortKeySpec, SortSpec, SourceId,
+        SubPx, SubtreeSelectionScope, SummaryId, SyntheticRowPastePolicy, TableView,
+        TreeDisclosureMetrics, TreeTopologySource, TsvDialect, TxId, TypedValueKey, VersionScope,
+        VerticalBand, VerticalLayout, ViewRank, Viewport, WidthPolicy, WriteOriginKind,
+        WriteOutcome, WriteSettlement, compute_column_facets, tree_disclosure_rect,
     };
 }
 

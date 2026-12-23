@@ -373,7 +373,11 @@ fn group_hit_hints_toggle_and_all_non_writable_hits_validate_token_first() {
             let focus = engine.focus_hit_hint(&source).unwrap();
             engine.reduce(key(action), focus, &mut effects).unwrap();
         }
-        let effect = Effect::SetGroupExpanded { group_id, expanded };
+        let effect = Effect::SetGroupExpanded {
+            source: source.source_id(),
+            group_id,
+            expanded,
+        };
         assert!(effects.as_slice().contains(&effect));
         assert!(engine.apply_grid_effect(effect).unwrap());
         effects.clear();
@@ -419,6 +423,7 @@ fn group_hit_hints_toggle_and_all_non_writable_hits_validate_token_first() {
     );
     engine.reduce(down(10), sticky, &mut effects).unwrap();
     let collapse = Effect::SetGroupExpanded {
+        source: source.source_id(),
         group_id,
         expanded: false,
     };
@@ -431,6 +436,7 @@ fn group_hit_hints_toggle_and_all_non_writable_hits_validate_token_first() {
         .reduce(key(KeyCode::Space), focus, &mut effects)
         .unwrap();
     assert!(effects.as_slice().contains(&Effect::SetGroupExpanded {
+        source: source.source_id(),
         group_id,
         expanded: true
     }));

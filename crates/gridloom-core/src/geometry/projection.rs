@@ -874,6 +874,7 @@ pub fn project_into_with_view_and_selections<'b>(
     let body = projection.strips[1].clip;
     let body_clip_y = body.snapped(scale);
     Ok(GridViewSnapshot {
+        scale,
         rows: &buffers.rows,
         pinned_top_rows: &buffers.pinned_top_rows,
         pinned_bottom_rows: &buffers.pinned_bottom_rows,

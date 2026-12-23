@@ -3,6 +3,7 @@
 //! Kept strictly free of reducer state so both `gesture` and `interaction` depend
 //! downward on a single acyclic value-type layer.
 
+use crate::{OwnedValue, SourceId};
 use alloc::vec::Vec;
 use core::ops::{BitOr, BitOrAssign};
 
@@ -149,7 +150,28 @@ impl HitHint {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragScrollConfig {
+    /// Maximum hot zone on each edge, capped at one quarter of the available span.
+    pub edge_zone_subpx: i64,
+    pub max_speed_subpx_per_sec: i64,
+}
+
+impl Default for DragScrollConfig {
+    fn default() -> Self {
+        Self {
+            edge_zone_subpx: 32 * i64::from(crate::SUBPX_PER_PX),
+            max_speed_subpx_per_sec: 256 * i64::from(crate::SUBPX_PER_PX),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReduceContext {
+    pub drag_scroll_config: DragScrollConfig,
+    pub sticky_inset_subpx: i64,
+    /// Exact destination supplied by the engine for a page key.
+    pub page_target: Option<ViewRank>,
+    pub navigation_target: Option<(ViewRank, u32)>,
     pub token: FrameToken,
     pub col_order_epoch: u64,
     pub direction: LayoutDirection,
@@ -171,6 +193,10 @@ impl Default for ReduceContext {
     fn default() -> Self {
         Self {
             token: FrameToken::default(),
+            drag_scroll_config: DragScrollConfig::default(),
+            sticky_inset_subpx: 0,
+            page_target: None,
+            navigation_target: None,
             col_order_epoch: 0,
             direction: LayoutDirection::Ltr,
             vertical_layout: VerticalLayout::default(),
@@ -211,7 +237,7 @@ impl ReduceContext {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Input<'a> {
     PointerDown {
         pointer: PointerId,
@@ -250,10 +276,17 @@ pub enum Input<'a> {
     },
     /// The overlay's current draft, including any in-progress composition.
     TextInput {
+        session_id: EditSessionId,
         text: &'a str,
         ime_composing: bool,
     },
+    SetDraftValue {
+        session_id: EditSessionId,
+        value: OwnedValue,
+        ime_composing: bool,
+    },
     ImeComposition {
+        session_id: EditSessionId,
         active: bool,
     },
     AnimationTick {
@@ -367,14 +400,35 @@ pub enum Effect {
         col: ColId,
         original_width_subpx: u32,
     },
+    RequestClipboardCut,
+    RequestClipboardPaste,
+    WriteSettled {
+        tx_id: TxId,
+    },
+    HistoryBarrier {
+        tx_id: TxId,
+    },
+    EnsureCellVisible {
+        rank: ViewRank,
+        visual_col: u32,
+    },
+    SetExpanded {
+        source: SourceId,
+        occurrence: OccurrenceId,
+        expanded: bool,
+    },
     ToggleSort {
+        source: SourceId,
         col: ColId,
         additive: bool,
     },
     ToggleExpand {
+        source: SourceId,
+        view_epoch: u64,
         occurrence: OccurrenceId,
     },
     SetGroupExpanded {
+        source: SourceId,
         group_id: GroupId,
         expanded: bool,
     },

@@ -25,7 +25,7 @@ pub(crate) struct AnchorViewport {
 }
 
 impl AnchorViewport {
-    fn sticky(
+    pub(crate) fn sticky(
         self,
         view: &PreparedView,
         axis: &RowAxis,

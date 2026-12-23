@@ -124,6 +124,7 @@ fn main() -> Result<(), GridError> {
 
     engine.reduce(
         Input::TextInput {
+            session_id,
             text: "175",
             ime_composing: false,
         },

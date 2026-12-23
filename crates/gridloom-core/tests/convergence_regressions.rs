@@ -549,14 +549,17 @@ fn convergence_occ_version_scope_source_ownership_and_linear_rebase() {
         max_bytes: 64 * 1024,
         version_scope: VersionScope::Row,
     });
-    assert!(!row_stack.record_committed(
-        TxId(1),
-        vec![patch(1, 0, 1, 2, 3), patch(1, 1, 1, 2, 2)],
-        &[
-            (RowId(1), FieldId(0), RecordVersion(4)),
-            (RowId(1), FieldId(1), RecordVersion(4)),
-        ],
-    ));
+    assert_eq!(
+        row_stack.record_committed(
+            TxId(1),
+            vec![patch(1, 0, 1, 2, 3), patch(1, 1, 1, 2, 2)],
+            &[
+                (RowId(1), FieldId(0), RecordVersion(4)),
+                (RowId(1), FieldId(1), RecordVersion(4)),
+            ],
+        ),
+        gridloom_core::HistoryRecordOutcome::InvalidReceipt
+    );
 
     // P2-8: Atomic paste receiving PartialCommit emits AtomicWriteViolated (NOT HistoryConflict(Undo)).
     let mut state = InteractionState::new(
@@ -641,8 +644,14 @@ fn convergence_occ_version_scope_source_ownership_and_linear_rebase() {
     let undo_rec2: Vec<_> = (1..=256)
         .map(|r| (RowId(r), FieldId(0), RecordVersion(4)))
         .collect();
-    assert!(big_stack.record_committed(TxId(1), batch1, &rec1));
-    assert!(big_stack.record_committed(TxId(2), batch2, &rec2));
+    assert_eq!(
+        big_stack.record_committed(TxId(1), batch1, &rec1),
+        gridloom_core::HistoryRecordOutcome::Recorded
+    );
+    assert_eq!(
+        big_stack.record_committed(TxId(2), batch2, &rec2),
+        gridloom_core::HistoryRecordOutcome::Recorded
+    );
     assert!(big_stack.confirm_undo(&undo_rec2));
     let rebased = big_stack.peek_undo_patches().unwrap();
     assert_eq!(rebased.len(), 256);
@@ -860,7 +869,7 @@ fn convergence_dataset_anchoring_tree_expand_and_gesture_focus() {
             Input::PointerDown {
                 pointer: PointerId(3),
                 x_subpx: px(120),
-                y_subpx: 0,
+                y_subpx: px(100),
                 button: PointerButton::Primary,
                 click_count: 1,
                 modifiers: Modifiers::NONE,
@@ -875,7 +884,7 @@ fn convergence_dataset_anchoring_tree_expand_and_gesture_focus() {
             Input::PointerMove {
                 pointer: PointerId(3),
                 x_subpx: px(790),
-                y_subpx: 0,
+                y_subpx: px(100),
                 modifiers: Modifiers::NONE,
             },
             HitHint::Empty,

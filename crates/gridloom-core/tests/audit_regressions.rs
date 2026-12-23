@@ -75,19 +75,25 @@ fn row_scope_multi_field_undo_and_redo_rebase_all_fields_in_entry_together() {
         max_bytes: 8192,
         version_scope: VersionScope::Row,
     });
-    assert!(stack.record_committed(
-        TxId(1),
-        vec![patch(1, 0, 10, 11, 1), patch(1, 1, 20, 21, 1)],
-        &[
-            (RowId(1), FieldId(0), RecordVersion(2)),
-            (RowId(1), FieldId(1), RecordVersion(2)),
-        ],
-    ));
-    assert!(stack.record_committed(
-        TxId(2),
-        vec![patch(1, 0, 11, 12, 2)],
-        &[(RowId(1), FieldId(0), RecordVersion(3))],
-    ));
+    assert_eq!(
+        stack.record_committed(
+            TxId(1),
+            vec![patch(1, 0, 10, 11, 1), patch(1, 1, 20, 21, 1)],
+            &[
+                (RowId(1), FieldId(0), RecordVersion(2)),
+                (RowId(1), FieldId(1), RecordVersion(2)),
+            ],
+        ),
+        gridloom_core::HistoryRecordOutcome::Recorded
+    );
+    assert_eq!(
+        stack.record_committed(
+            TxId(2),
+            vec![patch(1, 0, 11, 12, 2)],
+            &[(RowId(1), FieldId(0), RecordVersion(3))],
+        ),
+        gridloom_core::HistoryRecordOutcome::Recorded
+    );
     assert!(stack.confirm_undo(&[(RowId(1), FieldId(0), RecordVersion(4))]));
     let t1_undo = stack.peek_undo_patches().unwrap();
     assert_eq!(t1_undo.len(), 2);
@@ -110,14 +116,17 @@ fn row_scope_multi_field_undo_and_redo_rebase_all_fields_in_entry_together() {
 fn receipt_rejects_duplicate_patch_targets_nan_dedup_is_consistent_and_validation_guards_original()
 {
     let mut stack = UndoStack::new(HistoryBudget::default());
-    assert!(!stack.record_committed(
-        TxId(1),
-        vec![patch(1, 0, 1, 2, 1), patch(1, 0, 1, 3, 1)],
-        &[
-            (RowId(1), FieldId(0), RecordVersion(2)),
-            (RowId(2), FieldId(0), RecordVersion(2)),
-        ],
-    ));
+    assert_eq!(
+        stack.record_committed(
+            TxId(1),
+            vec![patch(1, 0, 1, 2, 1), patch(1, 0, 1, 3, 1)],
+            &[
+                (RowId(1), FieldId(0), RecordVersion(2)),
+                (RowId(2), FieldId(0), RecordVersion(2)),
+            ],
+        ),
+        gridloom_core::HistoryRecordOutcome::InvalidReceipt
+    );
 
     let nan_a = CellPatch {
         target: target(1, 0, 1),
@@ -215,7 +224,14 @@ fn partial_commit_records_prefix_clears_stale_redo_serializes_writes_and_rejects
     let edit_target = state.edit.as_ref().unwrap().target;
     effects.clear();
     state
-        .reduce(Input::ImeComposition { active: true }, &ctx, &mut effects)
+        .reduce(
+            Input::ImeComposition {
+                session_id: sid,
+                active: true,
+            },
+            &ctx,
+            &mut effects,
+        )
         .unwrap();
     assert!(state.initialize_edit(sid, edit_target, OwnedValue::Text(Box::from("old"))));
     assert_eq!(
@@ -237,11 +253,19 @@ fn partial_commit_records_prefix_clears_stale_redo_serializes_writes_and_rejects
     assert_eq!(effects.as_slice(), []);
 
     state
-        .reduce(Input::ImeComposition { active: false }, &ctx, &mut effects)
+        .reduce(
+            Input::ImeComposition {
+                session_id: sid,
+                active: false,
+            },
+            &ctx,
+            &mut effects,
+        )
         .unwrap();
     state
         .reduce(
             Input::TextInput {
+                session_id: sid,
                 text: "new",
                 ime_composing: false,
             },

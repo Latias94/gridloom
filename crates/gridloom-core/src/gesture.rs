@@ -6,7 +6,7 @@ use crate::protocol::{CursorHint, DirtyFlags, Effect, EffectQueue, HitHint, Redu
 use crate::selection::SelectionModel;
 use crate::units::{LayoutDirection, ResizeEdge, SUBPX_PER_PX};
 
-const MAX_STAGED_EFFECTS: usize = 8;
+const MAX_STAGED_EFFECTS: usize = 12;
 
 /// Fixed-capacity stack staging buffer ensuring atomic effect commits without heap allocation.
 pub(crate) struct StagedEffects {
@@ -105,6 +105,8 @@ pub enum GestureFsm {
         col_order_epoch: u64,
         direction: LayoutDirection,
         last_x_subpx: i64,
+        last_y_subpx: i64,
+        auto_scroll_y_per_sec: i64,
         auto_scroll_x_per_sec: i64,
     },
 }
@@ -121,7 +123,7 @@ impl GestureFsm {
 
     pub(crate) fn stage_release(self, staged: &mut StagedEffects) {
         if let Some(pointer) = self.pointer() {
-            if matches!(self, Self::BoxSelecting { auto_scroll_x_per_sec, .. } if auto_scroll_x_per_sec != 0)
+            if matches!(self, Self::BoxSelecting { auto_scroll_x_per_sec,auto_scroll_y_per_sec, .. } if auto_scroll_x_per_sec != 0 || auto_scroll_y_per_sec!=0)
             {
                 staged.push(Effect::RequestTick(false));
             }
@@ -191,6 +193,7 @@ impl GestureFsm {
     pub(crate) fn handle_pointer_move(
         &mut self,
         x_subpx: i64,
+        y_subpx: i64,
         preview_order_diverged: bool,
         source_allowed: bool,
         selection: &mut SelectionModel,
@@ -242,6 +245,7 @@ impl GestureFsm {
                 col_order_epoch,
                 direction,
                 auto_scroll_x_per_sec,
+                auto_scroll_y_per_sec,
                 ..
             } => {
                 if !source_allowed || source != ctx.token.source {
@@ -257,10 +261,10 @@ impl GestureFsm {
                 {
                     return self.cancel_gesture(selection, step);
                 }
-                let speed = auto_scroll_speed(x_subpx, ctx);
+                let speed = auto_scroll_speed(x_subpx, y_subpx, ctx);
                 let mut staged = StagedEffects::from([]);
-                if (speed == 0) != (auto_scroll_x_per_sec == 0) {
-                    staged.push(Effect::RequestTick(speed != 0));
+                if (speed == (0, 0)) != ((auto_scroll_x_per_sec, auto_scroll_y_per_sec) == (0, 0)) {
+                    staged.push(Effect::RequestTick(speed != (0, 0)));
                 }
                 let position = ctx.cell_position();
                 let dirty = step.commit(
@@ -274,12 +278,16 @@ impl GestureFsm {
                 )?;
                 if let Self::BoxSelecting {
                     last_x_subpx,
+                    last_y_subpx,
                     auto_scroll_x_per_sec,
+                    auto_scroll_y_per_sec,
                     ..
                 } = self
                 {
                     *last_x_subpx = x_subpx;
-                    *auto_scroll_x_per_sec = speed;
+                    *last_y_subpx = y_subpx;
+                    *auto_scroll_x_per_sec = speed.0;
+                    *auto_scroll_y_per_sec = speed.1;
                 }
                 if let Some((row, col)) = position {
                     selection.ranges.extend(ctx.visual_order(), row, col);
@@ -347,7 +355,11 @@ impl GestureFsm {
                 if start_x_subpx.abs_diff(x_subpx) <= 4 * u64::from(SUBPX_PER_PX)
                     && matches!(ctx.hit, HitHint::Header { col_id, display_col: hit_col, .. } if col_id == col && hit_col == display_col)
                 {
-                    staged.push(Effect::ToggleSort { col, additive });
+                    staged.push(Effect::ToggleSort {
+                        source: ctx.token.source,
+                        col,
+                        additive,
+                    });
                     DirtyFlags::VIEW
                 } else {
                     DirtyFlags::NONE
@@ -386,7 +398,7 @@ impl GestureFsm {
         Ok(dirty)
     }
 
-    /// Drives horizontal drag auto-scrolling on `AnimationTick`, revalidating the current hot zone
+    /// Drives two-axis drag auto-scrolling on `AnimationTick`, revalidating the current hot zone
     /// only when auto-scrolling has already been activated by pointer movement.
     pub(crate) fn handle_animation_tick(
         &mut self,
@@ -402,7 +414,9 @@ impl GestureFsm {
             col_order_epoch,
             direction,
             last_x_subpx,
+            last_y_subpx,
             auto_scroll_x_per_sec,
+            auto_scroll_y_per_sec,
             ..
         } = *self
         else {
@@ -421,49 +435,39 @@ impl GestureFsm {
         {
             return self.cancel_gesture(selection, step);
         }
-        if auto_scroll_x_per_sec == 0 {
+        if (auto_scroll_x_per_sec, auto_scroll_y_per_sec) == (0, 0) {
             return Ok(DirtyFlags::NONE);
         }
-        let speed = auto_scroll_speed(last_x_subpx, step.ctx);
-        if speed == 0 {
-            let dirty = step.commit(
-                selection,
-                DirtyFlags::NONE,
-                [Effect::RequestTick(false)].into(),
-            )?;
-            if let Self::BoxSelecting {
-                auto_scroll_x_per_sec,
-                ..
-            } = self
-            {
-                *auto_scroll_x_per_sec = 0;
-            }
-            return Ok(dirty);
-        }
-        let dx = speed.saturating_mul(i64::from(dt_ms)) / 1_000;
-        let position = step.ctx.cell_position();
+        let (vx, vy) = auto_scroll_speed(last_x_subpx, last_y_subpx, step.ctx);
         let mut staged = StagedEffects::from([]);
         let mut dirty = DirtyFlags::NONE;
-        if dx != 0 {
+        let position = if (vx, vy) == (0, 0) {
+            staged.push(Effect::RequestTick(false));
+            None
+        } else {
+            let delta = |v: i64| {
+                (i128::from(v) * i128::from(dt_ms) / 1000)
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            };
             staged.push(Effect::ScrollBy {
-                dx_subpx: dx,
-                dy_subpx: 0,
+                dx_subpx: delta(vx),
+                dy_subpx: delta(vy),
             });
             dirty |= DirtyFlags::GEOMETRY;
-        }
+            step.ctx.cell_position()
+        };
         if position.is_some() {
             dirty |= DirtyFlags::SELECTION;
-        }
-        if dirty.is_empty() && speed == auto_scroll_x_per_sec {
-            return Ok(DirtyFlags::NONE);
         }
         let dirty = step.commit(selection, dirty, staged)?;
         if let Self::BoxSelecting {
             auto_scroll_x_per_sec,
+            auto_scroll_y_per_sec,
             ..
         } = self
         {
-            *auto_scroll_x_per_sec = speed;
+            *auto_scroll_x_per_sec = vx;
+            *auto_scroll_y_per_sec = vy;
         }
         if let Some((row, col)) = position {
             selection.ranges.extend(step.ctx.visual_order(), row, col);
@@ -487,27 +491,34 @@ fn resized_width_subpx(
     (i128::from(initial_width_subpx) + delta).clamp(1, i128::from(u32::MAX)) as u32
 }
 
-pub(crate) fn hot_zone_width(ctx: &ReduceContext) -> i64 {
-    (ctx.center_x1_subpx.saturating_sub(ctx.center_x0_subpx) / 4)
-        .clamp(0, 32 * i64::from(SUBPX_PER_PX))
-}
-
-pub(crate) fn auto_scroll_speed(x_subpx: i64, ctx: &ReduceContext) -> i64 {
-    let width = hot_zone_width(ctx);
-    let left = ctx.center_x0_subpx;
-    let right = ctx.center_x1_subpx;
-    let speed = 256
-        * i64::from(SUBPX_PER_PX)
-        * if ctx.direction == LayoutDirection::Rtl {
-            -1
+fn auto_scroll_speed(x: i64, y: i64, ctx: &ReduceContext) -> (i64, i64) {
+    let config = ctx.drag_scroll_config;
+    let speed = config.max_speed_subpx_per_sec.max(0);
+    let edge_speed = |pos: i64, start: i64, end: i64| {
+        let zone = (end.saturating_sub(start) / 4).clamp(0, config.edge_zone_subpx.max(0));
+        if (start..start.saturating_add(zone)).contains(&pos) {
+            -speed
+        } else if (end.saturating_sub(zone)..end).contains(&pos) {
+            speed
         } else {
-            1
-        };
-    if (left..left.saturating_add(width)).contains(&x_subpx) {
-        -speed
-    } else if (right.saturating_sub(width)..right).contains(&x_subpx) {
-        speed
+            0
+        }
+    };
+    let x = edge_speed(x, ctx.center_x0_subpx, ctx.center_x1_subpx);
+    let (top, bottom) = ctx.vertical_layout.clip(crate::VerticalBand::Body);
+    let start = i64::from(top).saturating_add(ctx.sticky_inset_subpx.max(0));
+    // The sticky stack is itself part of the leading hot zone.
+    let y = if y >= i64::from(top) {
+        edge_speed(y.max(start), start, i64::from(bottom))
     } else {
         0
-    }
+    };
+    (
+        if ctx.direction == LayoutDirection::Rtl {
+            -x
+        } else {
+            x
+        },
+        y,
+    )
 }

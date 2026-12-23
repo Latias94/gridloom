@@ -265,6 +265,7 @@ pub enum RowIdentityMode {
 
 #[derive(Clone, Copy, Debug)]
 pub struct GridViewSnapshot<'b> {
+    pub scale: ScaleQ16,
     pub rows: &'b [RowBand],
     pub pinned_top_rows: &'b [RowBand],
     pub pinned_bottom_rows: &'b [RowBand],
@@ -318,7 +319,10 @@ mod snapshot;
 pub(crate) use projection::logical_headers;
 pub use snapshot::{DisplayRowsIter, LogicalHeaderCell, VisualColsIter};
 
-pub use hit::{HitTarget, ResolvedHit, hit_test, resolve_hit, resolve_hit_for_field};
+pub use hit::{
+    HitTarget, ResolvedHit, TreeDisclosureMetrics, hit_test, resolve_hit, resolve_hit_for_field,
+    tree_disclosure_rect,
+};
 pub use projection::{
     compute_frame_requirements, project_into, project_into_with_view_and_selections,
 };

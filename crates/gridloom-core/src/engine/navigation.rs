@@ -322,3 +322,41 @@ impl GridEngine {
         self.row_axis_for_band(band)?.height_at(rank.0 - start)
     }
 }
+
+impl GridEngine {
+    pub fn drag_scroll_config(&self) -> crate::DragScrollConfig {
+        self.drag_scroll_config
+    }
+
+    pub fn set_drag_scroll_config(&mut self, config: crate::DragScrollConfig) {
+        self.drag_scroll_config = config;
+    }
+
+    #[must_use]
+    pub fn with_drag_scroll_config(mut self, config: crate::DragScrollConfig) -> Self {
+        self.set_drag_scroll_config(config);
+        self
+    }
+
+    pub(super) fn ensure_cell_visible(&mut self, rank: ViewRank, visual_col: u32) -> bool {
+        let vp = self.viewport();
+        let cols = self.solved_columns();
+        if self.prepared().is_none_or(|v| rank.0 >= v.row_count()) {
+            return false;
+        }
+        let Some(index) = cols.visual_to_display(visual_col as usize, vp.direction) else {
+            return false;
+        };
+        let x = self
+            .reveal_column_scroll_offset(cols.cols[index].col_id, vp.scroll_x, vp.width_subpx)
+            .unwrap_or(vp.scroll_x);
+        let y = self
+            .reveal_row_scroll_offset(rank, vp.scroll_y, vp.height_subpx, vp.sticky_depth())
+            .unwrap_or(vp.scroll_y);
+        if (x, y) == (vp.scroll_x, vp.scroll_y) {
+            return false;
+        }
+        self.apply_scroll(x, y, None, None);
+        true
+    }
+}

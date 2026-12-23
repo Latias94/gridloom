@@ -260,6 +260,7 @@ pub enum GridError {
     IncompleteRead,
     IdExhausted,
     InvalidInput,
+    ActiveEditConflict,
 }
 
 impl From<CapacityError> for GridError {
@@ -322,6 +323,9 @@ impl fmt::Display for GridError {
                 f.write_str("target row, version, or cell is missing or failed to load")
             }
             Self::IdExhausted => f.write_str("monotonic identity or revision space exhausted"),
+            Self::ActiveEditConflict => {
+                f.write_str("column change would remove, hide, disable or rebind the active editor")
+            }
             Self::InvalidInput => f.write_str("invalid grid input parameter"),
         }
     }

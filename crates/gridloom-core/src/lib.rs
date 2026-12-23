@@ -133,19 +133,20 @@ pub use column::{
     solve_column_widths_with_policy,
 };
 pub use edit::{
-    CellPatch, DuplicateTargetPolicy, EditPhase, EditSession, HistoryBudget, HistoryConflict,
-    HistoryDirection, HistoryOwner, InFlightWrite, InFlightWriteTable, UndoEntry, UndoPatch,
-    UndoStack, ValidatedPatchBatch, VersionScope, WriteOriginKind, WriteOutcome,
-    dedup_batch_patches,
+    CellPatch, CommittedPatch, DuplicateTargetPolicy, EditPhase, EditSession, HistoryBudget,
+    HistoryConflict, HistoryDirection, HistoryOwner, HistoryRecordOutcome, InFlightWrite,
+    InFlightWriteTable, SettlementOutcome, UndoEntry, UndoPatch, UndoStack, ValidatedPatchBatch,
+    VersionScope, WriteOriginKind, WriteOutcome, WriteSettlement, dedup_batch_patches,
 };
 pub use engine::GridEngine;
 pub use error::{CapacityError, CapacityKind, GridError, OverflowError, PlanError, TopologyError};
 pub use geometry::{
     ColBand, DisplayRowsIter, FrameBuffers, FrameRequirements, GridViewSnapshot, HeaderFragment,
     HitTarget, LogicalHeaderCell, ProjectionInput, ResizeHandleRect, ResolvedHit, RowBand,
-    RowIdentityMode, SelectionFragment, StickyGroupFragment, VerticalLayout, Viewport,
-    VisualColsIter, compute_frame_requirements, hit_test, project_into,
+    RowIdentityMode, SelectionFragment, StickyGroupFragment, TreeDisclosureMetrics, VerticalLayout,
+    Viewport, VisualColsIter, compute_frame_requirements, hit_test, project_into,
     project_into_with_view_and_selections, resolve_hit, resolve_hit_for_field,
+    tree_disclosure_rect,
 };
 pub use group::{
     DEFAULT_GROUP_BUDGET, GroupCacheStats, GroupExpansionState, GroupInterner, GroupNode,
@@ -171,9 +172,10 @@ pub use plan::{
     PageKey, PageRequestTracker, ParentMatchPolicy, ProjectionMode, QuerySpec, SortKeySpec,
     SortSpec, StageExecutor, TextCollation, TriMatch, cmp_numeric, compare_read_cells, eval_filter,
 };
+pub use protocol::DragScrollConfig;
 pub use selection::{
     AllMatchingSelection, CellRange, CompactSelection, FocusTarget, MatchMembership,
-    SelectionModel, TreeSelectionScope, VisualRangeSelection,
+    SelectionModel, SubtreeSelectionScope, TreeSelectionScope, VisualRangeSelection,
 };
 pub use source::{
     BatchSink, BatchSource, CanonicalFloatBits, CellValue, ColumnSlice, Count, DataCoverage,
@@ -185,6 +187,7 @@ pub use tree::{
     ChildPresence, ExpandDepth, FilterExpandPolicy, Keep, TreeExpansionState, TreeIndex,
     VisibleTreeNode, flatten_tree,
 };
+pub use units::PhysicalRect as PhysRect;
 pub use units::{
     BorderEdges, LayoutDirection, LocalRect, PhysicalRect, PinZone, ResizeEdge, SUBPX_PER_PX,
     ScaleQ16, SortDirection, SubPx, VerticalBand,

@@ -833,6 +833,7 @@ impl ColumnLayoutState {
 
     pub(crate) fn set_visible(
         &mut self,
+        edit: Option<&crate::EditSession>,
         col_id: ColId,
         visible: bool,
         viewport_width_subpx: u32,
@@ -845,6 +846,7 @@ impl ColumnLayoutState {
         }
         let mut candidate = self.columns.clone();
         candidate[pos].visible = visible;
+        ensure_columns_edit_compatible(&candidate, edit)?;
         let overrides = Self::effective_overrides(&self.manual_widths, None);
         let (solved, compiled) = Self::solve_candidate(
             &candidate,
@@ -973,4 +975,22 @@ fn display_order_changed(old: &SolvedColumns, new: &SolvedColumns) -> bool {
             .iter()
             .zip(new.cols.iter())
             .any(|(a, b)| a.col_id != b.col_id || a.effective_pin != b.effective_pin)
+}
+
+/// Check the candidate schema before solving or publishing any layout changes.
+pub(crate) fn ensure_columns_edit_compatible(
+    columns: &[ColumnDef],
+    edit: Option<&crate::EditSession>,
+) -> Result<(), GridError> {
+    if let Some(edit) = edit
+        && !columns.iter().any(|col| {
+            col.id == edit.origin.col
+                && col.visible
+                && col.flags.contains(crate::ColumnFlags::EDITABLE)
+                && col.field == edit.target.field
+        })
+    {
+        return Err(GridError::ActiveEditConflict);
+    }
+    Ok(())
 }

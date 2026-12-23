@@ -254,6 +254,15 @@ pub enum TreeSelectionScope {
     VisibleDescendants,
 }
 
+/// Subtree selection includes the root occurrence in either scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtreeSelectionScope {
+    /// Only nodes present in the prepared projection, including offscreen rows.
+    VisibleOnly,
+    /// Includes filtered and folded descendants. Requires complete child reads.
+    AllInTopology,
+}
+
 /// Knowledge of a row's membership in the committed direct-match selection domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchMembership {

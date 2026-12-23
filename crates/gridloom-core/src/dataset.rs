@@ -666,6 +666,19 @@ impl BoundDataset {
         bound.refresh_resident_caches(source, ctx, ordinals)
     }
 
+    pub(crate) fn focus_rank(&self, focus: FocusTarget) -> Option<ViewRank> {
+        let Self::Bound(b) = self else {
+            return None;
+        };
+        focus
+            .display_key()
+            .and_then(|key| b.prepared.locate_display_key(key))
+            .or_else(|| {
+                b.cached_focus_rank.and_then(|(cached_target, rank)| {
+                    (cached_target == focus && rank.0 < b.prepared.row_count()).then_some(rank)
+                })
+            })
+    }
     /// Collects up to 2 pinned resident ranks (focused row + active edit row) on the stack
     /// with zero heap allocation (works on both materialized views and `IdentityFlat`).
     pub(crate) fn collect_pinned_residents(
@@ -678,14 +691,7 @@ impl BoundDataset {
         let Self::Bound(b) = self else {
             return (buf, 0);
         };
-        let focus_rank = focus
-            .display_key()
-            .and_then(|key| b.prepared.locate_display_key(key))
-            .or_else(|| {
-                b.cached_focus_rank.and_then(|(cached_target, rank)| {
-                    (cached_target == focus && rank.0 < b.prepared.row_count()).then_some(rank)
-                })
-            });
+        let focus_rank = self.focus_rank(focus);
         if let Some(rank) = focus_rank.and_then(|rank| b.prepared.visual_to_body(rank)) {
             buf[len] = rank;
             len += 1;

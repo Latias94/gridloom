@@ -224,6 +224,7 @@ fn cross_source_edit_draft_box_select_and_host_history_are_isolated() {
         cloned_awaiting
             .reduce(
                 Input::TextInput {
+                    session_id,
                     text: "evil",
                     ime_composing: false,
                 },
@@ -235,7 +236,14 @@ fn cross_source_edit_draft_box_select_and_host_history_are_isolated() {
     );
     assert_eq!(
         cloned_awaiting
-            .reduce(Input::ImeComposition { active: true }, &ctx_b, &mut effects)
+            .reduce(
+                Input::ImeComposition {
+                    session_id,
+                    active: true
+                },
+                &ctx_b,
+                &mut effects
+            )
             .unwrap(),
         DirtyFlags::NONE
     );
@@ -250,6 +258,7 @@ fn cross_source_edit_draft_box_select_and_host_history_are_isolated() {
         cloned_draft
             .reduce(
                 Input::TextInput {
+                    session_id,
                     text: "spoof",
                     ime_composing: false,
                 },
@@ -261,7 +270,14 @@ fn cross_source_edit_draft_box_select_and_host_history_are_isolated() {
     );
     assert_eq!(
         cloned_draft
-            .reduce(Input::ImeComposition { active: true }, &ctx_b, &mut effects)
+            .reduce(
+                Input::ImeComposition {
+                    session_id,
+                    active: true
+                },
+                &ctx_b,
+                &mut effects
+            )
             .unwrap(),
         DirtyFlags::NONE
     );
@@ -287,6 +303,7 @@ fn cross_source_edit_draft_box_select_and_host_history_are_isolated() {
     eng_a
         .reduce(
             Input::TextInput {
+                session_id,
                 text: "42",
                 ime_composing: false,
             },
@@ -315,6 +332,7 @@ fn cross_source_edit_draft_box_select_and_host_history_are_isolated() {
         cloned_val
             .reduce(
                 Input::TextInput {
+                    session_id,
                     text: "overwrite",
                     ime_composing: false,
                 },

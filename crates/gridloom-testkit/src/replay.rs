@@ -152,6 +152,7 @@ pub fn digest_frame(engine: &GridEngine, snapshot: &GridViewSnapshot<'_>) -> Fra
     hasher.write_u64(snapshot.scroll.1.0);
     hasher.write_u64(snapshot.content_size.0.0);
     hasher.write_u64(snapshot.content_size.1.0);
+    hasher.write_u64(u64::from(snapshot.scale.0));
     hasher.write_u64(snapshot.direction as u64);
     hasher.write_u64(snapshot.identity_mode as u64);
     for (start, end) in snapshot
@@ -529,6 +530,7 @@ impl<B: ReplayBackend> SimHost<B> {
                 effect,
                 Effect::ToggleSort { .. }
                     | Effect::ToggleExpand { .. }
+                    | Effect::SetExpanded { .. }
                     | Effect::SetGroupExpanded { .. }
             ) {
                 needs_prepare = true;
@@ -716,22 +718,35 @@ impl<B: ReplayBackend> SimHost<B> {
             TraceStep::TextInput {
                 text,
                 ime_composing,
-            } => {
-                let hit = self
-                    .engine
-                    .focus_hit_hint(&self.backend)
-                    .expect("focus_hit_hint valid");
-                self.dispatch_input(
-                    Input::TextInput {
-                        text,
-                        ime_composing: *ime_composing,
-                    },
-                    hit,
-                )
-            }
-            TraceStep::ImeComposition { active } => {
-                self.dispatch_input(Input::ImeComposition { active: *active }, HitHint::Empty)
-            }
+            } => self
+                .engine
+                .interaction()
+                .active_edit()
+                .map(|edit| edit.session_id)
+                .is_some_and(|session_id| {
+                    self.dispatch_input(
+                        Input::TextInput {
+                            session_id,
+                            text,
+                            ime_composing: *ime_composing,
+                        },
+                        HitHint::Empty,
+                    )
+                }),
+            TraceStep::ImeComposition { active } => self
+                .engine
+                .interaction()
+                .active_edit()
+                .map(|edit| edit.session_id)
+                .is_some_and(|session_id| {
+                    self.dispatch_input(
+                        Input::ImeComposition {
+                            session_id,
+                            active: *active,
+                        },
+                        HitHint::Empty,
+                    )
+                }),
             TraceStep::SetSort(sort) => {
                 self.engine.set_sort(sort.clone());
                 self.engine

@@ -11,7 +11,7 @@ use core::fmt::Write as _;
 use crate::column::{ColumnDef, ColumnFlags, SolvedColumns};
 use crate::edit::{CellPatch, DuplicateTargetPolicy, dedup_batch_patches};
 use crate::error::{CapacityError, CapacityKind, GridError, PlanError};
-use crate::id::{DisplayKey, FrameToken, ViewRank, WriteTarget};
+use crate::id::{DisplayKey, ViewRank, WriteTarget};
 use crate::pipeline::PreparedView;
 use crate::selection::CellRange;
 use crate::source::{CellValue, DataSource, OwnedValue, Read};
@@ -545,21 +545,17 @@ pub(crate) struct PasteView<'a> {
     pub(crate) solved: &'a SolvedColumns,
     pub(crate) columns: &'a [ColumnDef],
     pub(crate) direction: crate::units::LayoutDirection,
-    pub(crate) token: FrameToken,
 }
 
 pub(crate) fn plan_view_paste_patches(
     view: PasteView<'_>,
-    origin: FrameToken,
     source: &dyn DataSource,
     anchor: (ViewRank, u32),
     grid_cells: &[Vec<Box<str>>],
     policy: DuplicateTargetPolicy,
     synthetic: SyntheticRowPastePolicy,
+    mut convert: impl FnMut(crate::ColId, crate::FieldId, &str) -> Option<OwnedValue>,
 ) -> Result<Vec<CellPatch>, GridError> {
-    if origin != view.token {
-        return Err(PlanError::StaleFrameToken.into());
-    }
     view.prepared.validate_lease(source)?;
     let (anchor_rank, anchor_visual_col) = anchor;
     let caps = source.capabilities();
@@ -607,6 +603,9 @@ pub(crate) fn plan_view_paste_patches(
             if !editable {
                 continue;
             }
+            let Some(after) = convert(solved_col.col_id, solved_col.field, text) else {
+                continue;
+            };
             let Read::Value(version) = source.field_version(row_id, solved_col.field) else {
                 return Err(GridError::IncompleteRead);
             };
@@ -621,7 +620,7 @@ pub(crate) fn plan_view_paste_patches(
                     expected_version: version,
                 },
                 before: before_cell.to_owned_value(),
-                after: OwnedValue::Text(text.clone()),
+                after,
             });
         }
     }

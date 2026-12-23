@@ -365,12 +365,31 @@ pub struct InFlightWrite {
     pub patches: Vec<CellPatch>,
 }
 
-/// Verified backend settlement ready for atomic state transition in `InteractionState`.
+/// A verified patch with its original OCC target and authoritative post-write version.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommittedPatch {
+    pub patch: CellPatch,
+    pub new_version: RecordVersion,
+}
+
+/// Verified backend result, in submission order even if the receipt was reordered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WriteSettlement {
+    pub tx_id: TxId,
+    pub source: SourceId,
+    pub origin_kind: WriteOriginKind,
+    pub session_id: Option<EditSessionId>,
+    pub atomic: bool,
+    pub version_scope: VersionScope,
+    pub committed: Vec<CommittedPatch>,
+    pub outcome: SettlementOutcome,
+}
+
+/// Outcome of a verified transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VerifiedSettlement {
+pub enum SettlementOutcome {
     Committed,
     PartialCommit {
-        committed_len: usize,
         failed_target: WriteTarget,
         actual_version: Option<RecordVersion>,
         atomic_violation: bool,
@@ -387,34 +406,52 @@ impl InFlightWrite {
     ///
     /// Returns `None` for spoofed, misrouted, or structurally invalid receipts so the pending
     /// transaction remains intact awaiting the genuine reply.
-    pub(crate) fn verify_outcome(&self, outcome: &WriteOutcome) -> Option<VerifiedSettlement> {
+    pub(crate) fn verify_outcome(
+        &self,
+        outcome: &WriteOutcome,
+    ) -> Option<(SettlementOutcome, Vec<RecordVersion>)> {
         let scope = self.version_scope;
         match outcome {
             WriteOutcome::Committed { new_versions } => {
-                validate_receipt(&self.patches, new_versions, scope)
-                    .map(|_| VerifiedSettlement::Committed)
+                validate_receipt(&self.patches, new_versions, scope).map(|receipt| {
+                    (
+                        SettlementOutcome::Committed,
+                        self.patches
+                            .iter()
+                            .map(|p| receipt[&(p.target.row, p.target.field)])
+                            .collect(),
+                    )
+                })
             }
             WriteOutcome::Conflict {
                 target,
                 actual_version,
-            } => self.patches.iter().any(|p| p.target == *target).then_some(
-                VerifiedSettlement::Conflict {
+            } => self.patches.iter().any(|p| p.target == *target).then_some((
+                SettlementOutcome::Conflict {
                     target: *target,
                     actual_version: *actual_version,
                 },
-            ),
+                Vec::new(),
+            )),
             WriteOutcome::PartialCommit {
                 committed,
                 failed_target,
                 actual_version,
-            } => validate_partial_commit(&self.patches, committed, *failed_target, scope)
-                .then_some(VerifiedSettlement::PartialCommit {
-                    committed_len: committed.len(),
-                    failed_target: *failed_target,
-                    actual_version: *actual_version,
-                    atomic_violation: self.atomic,
-                }),
-            WriteOutcome::CancelledByBackend => Some(VerifiedSettlement::CancelledByBackend),
+            } => validate_partial_commit(&self.patches, committed, *failed_target, scope).then(
+                || {
+                    (
+                        SettlementOutcome::PartialCommit {
+                            failed_target: *failed_target,
+                            actual_version: *actual_version,
+                            atomic_violation: self.atomic,
+                        },
+                        committed.iter().map(|v| v.2).collect(),
+                    )
+                },
+            ),
+            WriteOutcome::CancelledByBackend => {
+                Some((SettlementOutcome::CancelledByBackend, Vec::new()))
+            }
         }
     }
 }
@@ -484,8 +521,8 @@ pub struct UndoPatch {
 }
 
 impl UndoPatch {
-    fn estimated_bytes(&self) -> usize {
-        self.patch
+    fn estimated_bytes(patch: &CellPatch) -> usize {
+        patch
             .estimated_bytes()
             .saturating_add(2 * size_of::<RecordVersion>())
     }
@@ -646,7 +683,29 @@ pub struct UndoStack {
     bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryRecordOutcome {
+    Recorded,
+    SkippedOverBudget,
+    Disabled,
+    InvalidReceipt,
+}
+
 impl UndoStack {
+    pub(crate) fn classify_commit(&self, patches: &[CellPatch]) -> (HistoryRecordOutcome, usize) {
+        if self.budget.max_entries == 0 || self.budget.max_bytes == 0 {
+            return (HistoryRecordOutcome::Disabled, 0);
+        }
+        let bytes = patches.iter().fold(0usize, |total, p| {
+            total.saturating_add(UndoPatch::estimated_bytes(p))
+        });
+        if bytes > self.budget.max_bytes {
+            (HistoryRecordOutcome::SkippedOverBudget, bytes)
+        } else {
+            (HistoryRecordOutcome::Recorded, bytes)
+        }
+    }
+
     pub fn new(budget: HistoryBudget) -> Self {
         Self {
             budget,
@@ -660,26 +719,45 @@ impl UndoStack {
     ///
     /// Each `patch.target.expected_version` MUST carry the pre-commit version sent to the backend;
     /// `new_versions` supplies the exact post-commit version for every patch.
-    /// Returns `false` (leaving the stack cleared) if the receipt does not match 1-to-1.
+    /// Invalid receipts leave history untouched. An oversized entry clears both stacks.
     pub fn record_committed(
         &mut self,
         tx_id: TxId,
         patches: Vec<CellPatch>,
         new_versions: &[(RowId, FieldId, RecordVersion)],
-    ) -> bool {
+    ) -> HistoryRecordOutcome {
         let Some(receipt) = validate_receipt(&patches, new_versions, self.budget.version_scope)
         else {
-            self.clear();
-            return false;
+            return HistoryRecordOutcome::InvalidReceipt;
         };
+        let decision = self.classify_commit(&patches);
+        let verified = patches.into_iter().map(|patch| {
+            let post = receipt[&(patch.target.row, patch.target.field)];
+            (patch, post)
+        });
+        self.record_verified(tx_id, verified, decision)
+    }
+
+    /// Consume only recordable patches. The reducer can preflight its barrier effect
+    /// before touching either stack and avoid copying oversized values entirely.
+    pub(crate) fn record_verified(
+        &mut self,
+        tx_id: TxId,
+        verified: impl Iterator<Item = (CellPatch, RecordVersion)>,
+        (result, approx_bytes): (HistoryRecordOutcome, usize),
+    ) -> HistoryRecordOutcome {
+        if result == HistoryRecordOutcome::SkippedOverBudget {
+            self.clear();
+        }
+        if result != HistoryRecordOutcome::Recorded {
+            return result;
+        }
         for entry in self.redo.drain(..) {
             self.bytes = self.bytes.saturating_sub(entry.approx_bytes);
         }
-        let undo_patches: Vec<UndoPatch> = patches
-            .into_iter()
-            .map(|mut patch| {
+        let undo_patches: Vec<UndoPatch> = verified
+            .map(|(mut patch, post)| {
                 let pre = patch.target.expected_version;
-                let post = receipt[&(patch.target.row, patch.target.field)];
                 patch.target.expected_version = post;
                 UndoPatch {
                     patch,
@@ -688,15 +766,6 @@ impl UndoStack {
                 }
             })
             .collect();
-        let approx_bytes = undo_patches.iter().fold(0_usize, |total, item| {
-            total.saturating_add(item.estimated_bytes())
-        });
-        if undo_patches.is_empty()
-            || self.budget.max_entries == 0
-            || approx_bytes > self.budget.max_bytes
-        {
-            return true;
-        }
         while self.undo.len() >= self.budget.max_entries
             || self.bytes > self.budget.max_bytes.saturating_sub(approx_bytes)
         {
@@ -712,7 +781,7 @@ impl UndoStack {
             approx_bytes,
         });
         self.bytes = self.bytes.saturating_add(approx_bytes);
-        true
+        HistoryRecordOutcome::Recorded
     }
 
     pub fn peek_undo_patches(&self) -> Option<Vec<CellPatch>> {
@@ -952,16 +1021,22 @@ mod tests {
         // P0-01 regression: A(v1) -> B(v2), EXTERNAL B->X(v3), X->C(v4).
         // Undo 1 restores X(v5). Undo 2 MUST still expect v2 (NOT v5!) so OCC rejects it.
         let mut history = UndoStack::new(HistoryBudget::default());
-        assert!(history.record_committed(
-            TxId(1),
-            vec![patch(1, 1, 10, 20, 1)],
-            &[(RowId(1), FieldId(1), RecordVersion(2))],
-        ));
-        assert!(history.record_committed(
-            TxId(2),
-            vec![patch(1, 1, 99, 30, 3)], // pre=v3 != prev post=v2 -> external write happened!
-            &[(RowId(1), FieldId(1), RecordVersion(4))],
-        ));
+        assert_eq!(
+            history.record_committed(
+                TxId(1),
+                vec![patch(1, 1, 10, 20, 1)],
+                &[(RowId(1), FieldId(1), RecordVersion(2))],
+            ),
+            HistoryRecordOutcome::Recorded
+        );
+        assert_eq!(
+            history.record_committed(
+                TxId(2),
+                vec![patch(1, 1, 99, 30, 3)], // pre=v3 != prev post=v2 -> external write happened!
+                &[(RowId(1), FieldId(1), RecordVersion(4))],
+            ),
+            HistoryRecordOutcome::Recorded
+        );
         assert!(history.confirm_undo(&[(RowId(1), FieldId(1), RecordVersion(5))]));
         let next_undo = history.peek_undo_patches().unwrap();
         assert_eq!(
@@ -972,16 +1047,22 @@ mod tests {
 
         // P1-01 regression: continuous cross-field edits on the same row (Row VersionScope).
         let mut row_hist = UndoStack::new(HistoryBudget::default());
-        assert!(row_hist.record_committed(
-            TxId(1),
-            vec![patch(1, 1, 1, 2, 1)],
-            &[(RowId(1), FieldId(1), RecordVersion(2))],
-        ));
-        assert!(row_hist.record_committed(
-            TxId(2),
-            vec![patch(1, 2, 10, 20, 2)],
-            &[(RowId(1), FieldId(2), RecordVersion(3))],
-        ));
+        assert_eq!(
+            row_hist.record_committed(
+                TxId(1),
+                vec![patch(1, 1, 1, 2, 1)],
+                &[(RowId(1), FieldId(1), RecordVersion(2))],
+            ),
+            HistoryRecordOutcome::Recorded
+        );
+        assert_eq!(
+            row_hist.record_committed(
+                TxId(2),
+                vec![patch(1, 2, 10, 20, 2)],
+                &[(RowId(1), FieldId(2), RecordVersion(3))],
+            ),
+            HistoryRecordOutcome::Recorded
+        );
         // Undo F2 (v3 -> v4) -> must rebase F1 from v2 to v4!
         assert!(row_hist.confirm_undo(&[(RowId(1), FieldId(2), RecordVersion(4))]));
         assert_eq!(
@@ -1009,45 +1090,52 @@ mod tests {
 
     #[test]
     fn history_round_trip_validates_receipts_and_evicts_by_both_caps() {
-        let sample_bytes = UndoPatch {
-            patch: patch(0, 0, 0, 0, 0),
-            pre_commit_version: RecordVersion(0),
-            post_commit_version: RecordVersion(1),
-        }
-        .estimated_bytes();
+        let sample_bytes = UndoPatch::estimated_bytes(&patch(0, 0, 0, 0, 0));
         let mut history = UndoStack::new(HistoryBudget {
             max_entries: 2,
             max_bytes: sample_bytes * 2,
             version_scope: VersionScope::Row,
         });
-        assert!(history.record_committed(
-            TxId(1),
-            vec![patch(1, 1, 0, 1, 0)],
-            &[(RowId(1), FieldId(1), RecordVersion(1))],
-        ));
-        assert!(history.record_committed(
-            TxId(2),
-            vec![patch(2, 1, 0, 1, 0)],
-            &[(RowId(2), FieldId(1), RecordVersion(1))],
-        ));
-        assert!(history.record_committed(
-            TxId(3),
-            vec![patch(3, 1, 0, 1, 0)],
-            &[(RowId(3), FieldId(1), RecordVersion(1))],
-        ));
+        assert_eq!(
+            history.record_committed(
+                TxId(1),
+                vec![patch(1, 1, 0, 1, 0)],
+                &[(RowId(1), FieldId(1), RecordVersion(1))],
+            ),
+            HistoryRecordOutcome::Recorded
+        );
+        assert_eq!(
+            history.record_committed(
+                TxId(2),
+                vec![patch(2, 1, 0, 1, 0)],
+                &[(RowId(2), FieldId(1), RecordVersion(1))],
+            ),
+            HistoryRecordOutcome::Recorded
+        );
+        assert_eq!(
+            history.record_committed(
+                TxId(3),
+                vec![patch(3, 1, 0, 1, 0)],
+                &[(RowId(3), FieldId(1), RecordVersion(1))],
+            ),
+            HistoryRecordOutcome::Recorded
+        );
         assert_eq!(history.peek_undo_patches().unwrap()[0].target.row, RowId(3));
         assert!(history.peek_redo_patches().is_none());
 
         // P1-06 regression: extra/duplicate receipt entries must be rejected!
         let mut strict = UndoStack::new(HistoryBudget::default());
-        assert!(!strict.record_committed(
-            TxId(1),
-            vec![patch(1, 1, 0, 1, 0)],
-            &[
-                (RowId(1), FieldId(1), RecordVersion(1)),
-                (RowId(2), FieldId(1), RecordVersion(1)),
-            ],
-        ));
+        assert_eq!(
+            strict.record_committed(
+                TxId(1),
+                vec![patch(1, 1, 0, 1, 0)],
+                &[
+                    (RowId(1), FieldId(1), RecordVersion(1)),
+                    (RowId(2), FieldId(1), RecordVersion(1)),
+                ],
+            ),
+            HistoryRecordOutcome::InvalidReceipt
+        );
         assert_eq!(strict.undo_len(), 0);
 
         let oversized = CellPatch {
@@ -1060,11 +1148,14 @@ mod tests {
             max_bytes: 8,
             version_scope: VersionScope::Row,
         });
-        assert!(bounded.record_committed(
-            TxId(9),
-            vec![oversized],
-            &[(RowId(9), FieldId(9), RecordVersion(1))],
-        ));
+        assert_eq!(
+            bounded.record_committed(
+                TxId(9),
+                vec![oversized],
+                &[(RowId(9), FieldId(9), RecordVersion(1))],
+            ),
+            HistoryRecordOutcome::SkippedOverBudget
+        );
         assert!(bounded.peek_undo_patches().is_none());
     }
 

@@ -91,6 +91,32 @@ impl GridEngine {
         policy: DuplicateTargetPolicy,
         synthetic: SyntheticRowPastePolicy,
     ) -> Result<Vec<CellPatch>, GridError> {
+        self.plan_paste_patches_with(
+            source,
+            origin,
+            anchor,
+            grid_cells,
+            policy,
+            synthetic,
+            |_, _, raw| Some(crate::OwnedValue::Text(raw.into())),
+        )
+    }
+
+    /// Converts each editable destination under the original lease. Returning None skips that cell.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_paste_patches_with<F>(
+        &self,
+        source: &dyn DataSource,
+        origin: FrameToken,
+        anchor: (ViewRank, u32),
+        grid_cells: &[Vec<Box<str>>],
+        policy: DuplicateTargetPolicy,
+        synthetic: SyntheticRowPastePolicy,
+        convert: F,
+    ) -> Result<Vec<CellPatch>, GridError>
+    where
+        F: FnMut(crate::ColId, crate::FieldId, &str) -> Option<crate::OwnedValue>,
+    {
         let token = self.current_token();
         if origin != token || self.dirty.affects_order() {
             return Err(PlanError::StaleFrameToken.into());
@@ -107,14 +133,13 @@ impl GridEngine {
                 solved: self.view.columns.solved_columns(),
                 columns: self.view.columns.columns(),
                 direction: self.view.viewport.direction,
-                token,
             },
-            origin,
             source,
             anchor,
             grid_cells,
             policy,
             synthetic,
+            convert,
         )
     }
 

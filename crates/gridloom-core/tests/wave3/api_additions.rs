@@ -775,7 +775,7 @@ fn audit_regressions_edit_fence_deferred_identity_reconcile_and_policy_builder()
     // Rebinding ColId(1) from FieldId(0) to FieldId(1) during active edit fails atomically!
     assert_eq!(
         engine.set_columns(vec![fixed_col(1, 1, 80, PinZone::Center)]),
-        Err(GridError::InvalidInput)
+        Err(GridError::ActiveEditConflict)
     );
     assert_eq!(engine.columns().len(), 2);
     // Keeping ColId(1) visible, editable, and bound to FieldId(0) succeeds cleanly!

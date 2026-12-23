@@ -60,6 +60,52 @@ impl HitTarget {
     }
 }
 
+/// Logical dimensions of a tree disclosure control, measured from the leading edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeDisclosureMetrics {
+    pub indent_subpx: u32,
+    pub chevron_width_subpx: u32,
+    pub leading_padding_subpx: u32,
+}
+
+/// Snaps both edges in viewport coordinates, then clips to the visible part of the cell.
+pub fn tree_disclosure_rect(
+    snapshot: &GridViewSnapshot<'_>,
+    row: &super::RowBand,
+    col: &super::ColBand,
+    depth: u16,
+    metrics: TreeDisclosureMetrics,
+) -> Option<crate::PhysRect> {
+    if !row.visible || !col.visible {
+        return None;
+    }
+    let inset = i64::from(metrics.leading_padding_subpx)
+        + i64::from(depth) * i64::from(metrics.indent_subpx);
+    let width = i64::from(metrics.chevron_width_subpx);
+    let left = match snapshot.direction {
+        LayoutDirection::Ltr => col.local_x0.saturating_add(inset),
+        LayoutDirection::Rtl => col.local_x1.saturating_sub(inset + width),
+    };
+    let y0 = if row.phys_y0 >= snapshot.body_clip_y.0 && row.phys_y0 < snapshot.body_clip_y.1 {
+        row.phys_y0.max(snapshot.unoccluded_body_clip_y().0)
+    } else {
+        row.phys_y0
+    };
+    let rect = crate::PhysicalRect {
+        x0: snapshot
+            .scale
+            .snap_subpx_to_device_px(left)
+            .max(col.phys_x0),
+        x1: snapshot
+            .scale
+            .snap_subpx_to_device_px(left.saturating_add(width))
+            .min(col.phys_x1),
+        y0,
+        y1: row.phys_y1,
+    };
+    (!rect.is_empty()).then_some(rect)
+}
+
 /// Hit-tests the same half-open device-pixel rectangles published for painting.
 pub fn hit_test(snapshot: &GridViewSnapshot<'_>, phys_x: i32, phys_y: i32) -> HitTarget {
     let token = snapshot.token;

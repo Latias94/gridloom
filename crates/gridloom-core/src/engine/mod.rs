@@ -9,6 +9,7 @@ mod measurements;
 mod navigation;
 mod pins;
 mod query;
+mod selection;
 use crate::SourceId;
 use alloc::collections::BTreeMap;
 use pins::PinnedAndResidentState;
@@ -73,6 +74,7 @@ pub struct GridEngine {
     pins: PinnedAndResidentState,
     cancelled_gesture: crate::gesture::GestureFsm,
     resize_handle_half_width_subpx: u32,
+    drag_scroll_config: crate::DragScrollConfig,
     interaction: InteractionState,
     dirty: PrepareDirty,
     driving_signature: Option<u64>,
@@ -80,6 +82,16 @@ pub struct GridEngine {
 }
 
 impl GridEngine {
+    /// Takes a verified reply by transaction ID. Only the last 256 undrained replies are kept.
+    pub fn take_write_settlement(&mut self, tx_id: crate::TxId) -> Option<crate::WriteSettlement> {
+        self.interaction.take_write_settlement(tx_id)
+    }
+
+    /// Removes all retained settlements in reply order, oldest first.
+    pub fn drain_write_settlements(&mut self) -> Vec<crate::WriteSettlement> {
+        self.interaction.drain_write_settlements()
+    }
+
     /// Creates a new [`GridEngine`] with default [`HistoryOwner::Host`] (ADR-0004).
     pub fn new(columns: Vec<ColumnDef>, default_row_height_subpx: u32) -> Result<Self, GridError> {
         let viewport = Viewport {
@@ -92,6 +104,7 @@ impl GridEngine {
         let dataset = BoundDataset::new(default_row_height_subpx)?;
         Ok(Self {
             instance_id: next_view_instance_id(),
+            drag_scroll_config: crate::DragScrollConfig::default(),
             view,
             query: QuerySpec::default(),
             configured_expand_depth: ExpandDepth::None,
@@ -161,20 +174,13 @@ impl GridEngine {
     /// Replaces the column schema transactionally, pruning removed leaves from active
     /// header groups, clearing manual width overrides, and cancelling active layout gestures.
     ///
-    /// Returns [`GridError::InvalidInput`] without mutating state if an active edit session
+    /// Returns [`GridError::ActiveEditConflict`] without mutating state if an active edit session
     /// targets a column that is removed, hidden, non-editable, or rebound to a different field.
     pub fn set_columns(&mut self, columns: Vec<ColumnDef>) -> Result<(), GridError> {
-        if let Some(edit) = &self.interaction.edit {
-            let compatible = columns.iter().any(|col| {
-                col.id == edit.origin.col
-                    && col.visible
-                    && col.flags.contains(ColumnFlags::EDITABLE)
-                    && col.field == edit.target.field
-            });
-            if !compatible {
-                return Err(GridError::InvalidInput);
-            }
-        }
+        crate::layout_state::ensure_columns_edit_compatible(
+            &columns,
+            self.interaction.active_edit(),
+        )?;
         let mutation = self
             .view
             .columns
@@ -334,255 +340,6 @@ impl GridEngine {
     ) -> bool {
         self.interaction
             .initialize_edit(session_id, target, original)
-    }
-
-    /// Sets logical focus directly without bypassing engine interaction invariants.
-    ///
-    /// For materialized/tree views, synchronously refreshes the offscreen resident pin cache.
-    /// On an already-prepared `IdentityFlat` view where the target row is offscreen, call
-    /// [`Self::set_focus_with_source`] (or call [`Self::prepare`] afterward) so the offscreen
-    /// resident rank is resolved against `DataSource::locate_row`.
-    pub fn set_focus(&mut self, focus: FocusTarget) {
-        self.interaction.selection.focus = focus;
-        self.interaction.clear_pending_nav_focus();
-        let _ = self.dataset.sync_focus_resident(None, focus);
-    }
-
-    /// Sets logical focus under a validated read lease so offscreen `IdentityFlat` targets are
-    /// pinned immediately in [`Self::frame_requirements`] and [`Self::project_into`] without
-    /// requiring a redundant [`Self::prepare`].
-    pub fn set_focus_with_source(
-        &mut self,
-        source: &dyn DataSource,
-        focus: FocusTarget,
-    ) -> Result<(), PlanError> {
-        self.dataset.sync_focus_resident(Some(source), focus)?;
-        self.interaction.selection.focus = focus;
-        self.interaction.clear_pending_nav_focus();
-        Ok(())
-    }
-
-    /// Reports explicit row selection or confirmed membership in the committed select-all.
-    /// Unmaterialized identities require a source lease to establish membership.
-    pub fn is_row_selected(&self, row: RowId) -> bool {
-        self.prepared().is_some_and(|view| {
-            self.interaction.selection.is_row_selected(
-                row,
-                view.token().source,
-                view.query_epoch(),
-                view.is_direct_match_row(row),
-            )
-        })
-    }
-
-    /// Resolves selection for a display rank under the committed lease. This also works
-    /// for identity-flat sources that do not provide a reverse lookup for business IDs.
-    pub fn is_row_selected_at(
-        &self,
-        source: &dyn DataSource,
-        rank: ViewRank,
-    ) -> Result<bool, PlanError> {
-        let Some(view) = self.prepared() else {
-            return Ok(false);
-        };
-        view.validate_lease(source)?;
-        Ok(view.row_info(rank, Some(source)).is_some_and(|info| {
-            info.row.is_some_and(|row| {
-                self.interaction.selection.is_row_selected(
-                    row,
-                    view.token().source,
-                    view.query_epoch(),
-                    info.direct_match || view.is_direct_match_row(row),
-                )
-            })
-        }))
-    }
-
-    /// Toggles row-identity selection for `row` against the currently bound source.
-    ///
-    /// Returns `false` without changing selection if no source has been prepared or
-    /// select-all is active and the row's membership is unknown. Use
-    /// [`Self::toggle_row_selection_at`] to resolve an unmaterialized row with a lease.
-    pub fn toggle_row_selection(&mut self, row: RowId) -> bool {
-        let Some(view) = self.dataset.prepared() else {
-            return false;
-        };
-        self.interaction.selection.toggle_row_membership(
-            row,
-            view.token().source,
-            view.query_epoch(),
-            view.row_membership(row),
-        )
-    }
-
-    /// Toggles the row identity at `rank` under the committed read lease.
-    /// With select-all active, a matching row is toggled in the exclusions instead.
-    /// Returns `Ok(false)` if unbound or the rank has no loaded data row.
-    pub fn toggle_row_selection_at(
-        &mut self,
-        source: &dyn DataSource,
-        rank: ViewRank,
-    ) -> Result<bool, GridError> {
-        let Some(view) = self.dataset.prepared() else {
-            return Ok(false);
-        };
-        view.validate_lease(source)?;
-        let Some(info) = view.row_info(rank, Some(source)) else {
-            return Ok(false);
-        };
-        let Some(row) = info.row else {
-            return Ok(false);
-        };
-        let membership = if info.direct_match {
-            MatchMembership::Matched
-        } else {
-            view.row_membership(row)
-        };
-        Ok(self.interaction.selection.toggle_row_membership(
-            row,
-            view.token().source,
-            view.query_epoch(),
-            membership,
-        ))
-    }
-
-    /// Toggles selection by row identity under the committed read lease.
-    /// For an unmaterialized identity-flat row, returns `Ok(false)` unless the lease can
-    /// locate and read that identity. For a non-resident remote-tree row while select-all is
-    /// active, returns `Ok(false)` without mutating selection. Use [`Self::toggle_row_selection_at`]
-    /// if the rank is known.
-    pub fn toggle_row_selection_with_source(
-        &mut self,
-        source: &dyn DataSource,
-        row: RowId,
-    ) -> Result<bool, GridError> {
-        let Some(view) = self.dataset.prepared() else {
-            return Ok(false);
-        };
-        view.validate_lease(source)?;
-        let mut membership = view.row_membership(row);
-        if membership == MatchMembership::Unknown {
-            if view.is_identity_flat() {
-                let key = DisplayKey::Data(OccurrenceId::from_flat_row(row));
-                let info = view
-                    .locate_key_with_source(key, Some(source))
-                    .and_then(|rank| view.row_info(rank, Some(source)));
-                if !info.is_some_and(|info| info.row == Some(row) && info.direct_match) {
-                    return Ok(false);
-                }
-                membership = MatchMembership::Matched;
-            } else if self
-                .interaction
-                .selection
-                .has_active_all_matching(view.token().source, view.query_epoch())
-            {
-                return Ok(false);
-            }
-        }
-        Ok(self.interaction.selection.toggle_row_membership(
-            row,
-            view.token().source,
-            view.query_epoch(),
-            membership,
-        ))
-    }
-
-    /// Starts a visual cell range selection synchronously against the engine's **current**
-    /// committed layout and authoritative view & column-order epochs.
-    ///
-    /// For UI-sourced or deferred visual coordinates, use [`Self::begin_selection_range_with_token`]
-    /// or [`Self::reduce`] with a token-stamped [`HitHint`] so stale preview/sort coordinates are
-    /// rejected per ADR-0001.
-    ///
-    /// Returns `false` if unbound, out of bounds, or while a live resize preview temporarily
-    /// diverges from committed column display order.
-    pub fn begin_selection_range(&mut self, row: u64, col: u32, additive: bool) -> bool {
-        let Some(prepared) = self.dataset.prepared() else {
-            return false;
-        };
-        if self.view.columns.preview_order_diverged()
-            || row >= prepared.row_count()
-            || col >= self.view.columns.solved_columns().cols.len() as u32
-        {
-            return false;
-        }
-        self.interaction.selection.ranges.begin(
-            (
-                self.dataset.view_epoch(),
-                self.view.columns.col_order_epoch(),
-                self.view.viewport.direction,
-            ),
-            row,
-            col,
-            additive,
-        );
-        self.interaction.clear_pending_nav_focus();
-        true
-    }
-
-    /// Starts a visual cell range selection verified against its originating [`FrameToken`].
-    ///
-    /// Rejects stale tokens (such as coordinates captured during a now-cancelled resize preview,
-    /// before a sort/filter update, or from another engine/source), out-of-bounds coordinates, or
-    /// calls made while preview column order diverges.
-    pub fn begin_selection_range_with_token(
-        &mut self,
-        token: FrameToken,
-        row: u64,
-        col: u32,
-        additive: bool,
-    ) -> bool {
-        if token != self.current_token() {
-            return false;
-        }
-        self.begin_selection_range(row, col, additive)
-    }
-
-    /// Extends the active visual cell range selection synchronously against the current committed layout.
-    ///
-    /// For UI-sourced or deferred coordinates, use [`Self::extend_selection_range_with_token`].
-    ///
-    /// Returns `false` if unbound, out of bounds, or while preview display order diverges.
-    pub fn extend_selection_range(&mut self, row: u64, col: u32) -> bool {
-        let Some(prepared) = self.dataset.prepared() else {
-            return false;
-        };
-        if self.view.columns.preview_order_diverged()
-            || row >= prepared.row_count()
-            || col >= self.view.columns.solved_columns().cols.len() as u32
-        {
-            return false;
-        }
-        self.interaction.selection.ranges.extend(
-            (
-                self.dataset.view_epoch(),
-                self.view.columns.col_order_epoch(),
-                self.view.viewport.direction,
-            ),
-            row,
-            col,
-        )
-    }
-
-    /// Extends the active visual cell range selection verified against its originating [`FrameToken`].
-    ///
-    /// Rejects stale tokens, out-of-bounds coordinates, or diverged preview column order.
-    pub fn extend_selection_range_with_token(
-        &mut self,
-        token: FrameToken,
-        row: u64,
-        col: u32,
-    ) -> bool {
-        if token != self.current_token() {
-            return false;
-        }
-        self.extend_selection_range(row, col)
-    }
-
-    /// Clears all visual ranges and identity row selections cleanly.
-    pub fn clear_selection(&mut self) {
-        self.interaction.selection.on_source_changed();
-        self.interaction.clear_pending_nav_focus();
     }
 
     /// Lowering the budget leaves existing requests live and limits new registrations.
@@ -750,6 +507,10 @@ impl GridEngine {
         apply: impl FnOnce(&mut ColumnLayoutState, u32) -> Result<LayoutMutation, GridError>,
     ) -> Result<(), GridError> {
         let mutation = self.view.mutate_columns(apply)?;
+        self.finish_column_change(mutation)
+    }
+
+    fn finish_column_change(&mut self, mutation: LayoutMutation) -> Result<(), GridError> {
         if mutation.layout_changed {
             self.finish_layout_mutation(mutation);
             self.invalidate_driving_widths()?;
@@ -769,7 +530,11 @@ impl GridEngine {
 
     /// Shows or hides a column transactionally and invalidates column-order-scoped visual ranges.
     pub fn set_column_visible(&mut self, col_id: ColId, visible: bool) -> Result<(), GridError> {
-        self.mutate_columns(|layout, width| layout.set_visible(col_id, visible, width))
+        let edit = self.interaction.active_edit();
+        let mutation = self
+            .view
+            .mutate_columns(|layout, width| layout.set_visible(edit, col_id, visible, width))?;
+        self.finish_column_change(mutation)
     }
 
     /// Changes a column's desired [`PinZone`] transactionally and invalidates visual ranges if order changes.
@@ -928,182 +693,6 @@ impl GridEngine {
         }
     }
 
-    /// Translates a device-pixel coordinate into a token-stamped reducer [`HitHint`] under a short read lease.
-    pub fn hit_hint_for(
-        &self,
-        source: &dyn DataSource,
-        snapshot: &GridViewSnapshot<'_>,
-        phys_x: i32,
-        phys_y: i32,
-    ) -> Result<HitHint, PlanError> {
-        let current = self.current_token();
-        if snapshot.token != current {
-            return Err(PlanError::StaleFrameToken);
-        }
-        if let Some(prepared) = self.dataset.prepared() {
-            prepared.validate_lease(source)?;
-        }
-        let target = raw_hit_test(snapshot, phys_x, phys_y);
-        match target {
-            HitTarget::Empty => Ok(HitHint::Empty),
-            HitTarget::StickyGroup {
-                token,
-                group_id,
-                rank,
-                depth,
-            }
-            | HitTarget::InlineGroup {
-                token,
-                group_id,
-                rank,
-                depth,
-            } => Ok(HitHint::GroupHeader {
-                token,
-                group_id,
-                rank,
-                depth,
-                sticky: matches!(target, HitTarget::StickyGroup { .. }),
-            }),
-            HitTarget::ResizeHandle {
-                token,
-                col_id,
-                pin,
-                edge,
-            } => {
-                let solved = self.view.columns.solved_columns();
-                let Some(idx) = solved.col_index_by_id(col_id) else {
-                    return Ok(HitHint::Empty);
-                };
-                let solved_col = solved.cols[idx];
-                if !solved_col.resizable {
-                    return Ok(HitHint::Empty);
-                }
-                Ok(HitHint::ResizeHandle {
-                    token,
-                    col_id,
-                    pin,
-                    edge,
-                    current_width_subpx: solved_col.width_subpx,
-                })
-            }
-            HitTarget::Header {
-                token, kind, pin, ..
-            } => match kind {
-                HeaderKind::Leaf(col_id) => {
-                    let solved = self.view.columns.solved_columns();
-                    let display_col = solved
-                        .col_index_by_id(col_id)
-                        .map_or(0, |idx| solved.cols[idx].display_index);
-                    Ok(HitHint::Header {
-                        token,
-                        col_id,
-                        pin,
-                        display_col,
-                    })
-                }
-                HeaderKind::Group(_) | HeaderKind::Placeholder(_) => Ok(HitHint::Empty),
-            },
-            HitTarget::BodyCell {
-                rank, display_col, ..
-            } => {
-                validate_hit_against_prepared(
-                    self.prepared(),
-                    self.solved_columns(),
-                    target,
-                    current,
-                    source,
-                )?;
-                Ok(self.row_hit_hint(source, rank, display_col as usize))
-            }
-        }
-    }
-
-    fn row_hit_hint(&self, source: &dyn DataSource, rank: ViewRank, display_col: usize) -> HitHint {
-        let Some(view) = self.prepared() else {
-            return HitHint::Empty;
-        };
-        let Some(info) = view.row_info(rank, Some(source)) else {
-            return HitHint::Empty;
-        };
-        let token = self.current_token();
-        if let DisplayKey::Group(group_id) = info.key {
-            return HitHint::GroupHeader {
-                token,
-                group_id,
-                rank,
-                depth: info.group_depth,
-                sticky: false,
-            };
-        }
-        let solved = self.solved_columns();
-        let Some(visual_col) = solved.display_to_visual(display_col, self.view.viewport.direction)
-        else {
-            return HitHint::Empty;
-        };
-        let col = solved.cols[display_col];
-        let col_def = &self.columns()[col.schema_index];
-        let version = info
-            .row
-            .and_then(|row| source.field_version(row, col.field).value());
-        HitHint::Cell {
-            token,
-            band: view.row_band(rank).expect("rank in view"),
-            rank,
-            key: info.key,
-            row: info.row,
-            version,
-            visual_col: visual_col as u32,
-            col_id: col.col_id,
-            field: col.field,
-            editable: version.is_some()
-                && col_def.flags.contains(ColumnFlags::EDITABLE)
-                && source.capabilities().revisioned_write,
-        }
-    }
-
-    /// Resolves the currently focused row/cell (or the active visual lead cell after keyboard
-    /// navigation) into a token-stamped [`HitHint`] under a validated read lease so
-    /// keyboard inputs (`F2`, type-to-edit, `Space` select) preserve full anti-ABA guarantees.
-    pub fn focus_hit_hint(&self, source: &dyn DataSource) -> Result<HitHint, PlanError> {
-        let Some(prepared) = self.dataset.prepared() else {
-            return Ok(HitHint::Empty);
-        };
-        prepared.validate_lease(source)?;
-        let solved = self.view.columns.solved_columns();
-        let direction = self.view.viewport.direction;
-        let focus = self.interaction.selection.focus;
-        let locate = |key| self.dataset.focus_rank_with_source(focus, key, source);
-        let position = match focus {
-            FocusTarget::Cell { key, col } => locate(key).zip(solved.col_index_by_id(col)),
-            FocusTarget::Row(key) => {
-                locate(key).map(|rank| (rank, solved.visual_to_display(0, direction).unwrap_or(0)))
-            }
-            FocusTarget::None
-                if self.interaction.has_pending_nav_focus()
-                    && !self.view.columns.preview_order_diverged() =>
-            {
-                let Some((lead_row, lead_col)) = self.interaction.visual_lead_cell(
-                    (
-                        self.dataset.view_epoch(),
-                        self.view.columns.col_order_epoch(),
-                        direction,
-                    ),
-                    prepared.row_count(),
-                    solved.cols.len() as u32,
-                ) else {
-                    return Ok(HitHint::Empty);
-                };
-                solved
-                    .visual_to_display(lead_col as usize, direction)
-                    .map(|display| (ViewRank(lead_row), display))
-            }
-            _ => None,
-        };
-        Ok(position.map_or(HitHint::Empty, |(rank, display)| {
-            self.row_hit_hint(source, rank, display)
-        }))
-    }
-
     /// Reduces one normalized input atomically into bounded `effects`.
     ///
     /// On [`CapacityError`], neither engine interaction state nor `effects` is mutated.
@@ -1113,6 +702,9 @@ impl GridEngine {
         hit: HitHint,
         effects: &mut EffectQueue,
     ) -> Result<DirtyFlags, CapacityError> {
+        if self.interaction.ignores_editor_input(&input) {
+            return Ok(DirtyFlags::NONE);
+        }
         let effect_checkpoint = effects.as_slice().len();
         let cancelled = self.cancelled_gesture;
         self.flush_layout_effects(effects)?;
@@ -1126,7 +718,11 @@ impl GridEngine {
             .capabilities()
             .is_some_and(|c| c.revisioned_write && c.atomic_batch_write);
         let current_token = self.current_token();
-        let ctx = ReduceContext {
+        let mut ctx = ReduceContext {
+            drag_scroll_config: self.drag_scroll_config,
+            sticky_inset_subpx: 0,
+            page_target: None,
+            navigation_target: None,
             token: current_token,
             col_order_epoch: self.view.columns.col_order_epoch(),
             direction: self.view.viewport.direction,
@@ -1161,6 +757,43 @@ impl GridEngine {
             },
             hit,
         };
+        match &input {
+            Input::KeyDown { key, modifiers, .. } => {
+                ctx.navigation_target = self.navigation_target();
+                if matches!(key, crate::KeyCode::PageDown | crate::KeyCode::PageUp) {
+                    let mut nav = ctx;
+                    if hit.token().is_some_and(|token| token != current_token) {
+                        nav.hit = HitHint::Empty;
+                    }
+                    if let Some((row, _)) = self.interaction.navigation_start(&nav, *modifiers) {
+                        ctx.page_target = self.page_row(
+                            ViewRank(row),
+                            self.view.vertical.body_height(),
+                            *key == crate::KeyCode::PageDown,
+                        );
+                    }
+                }
+            }
+            Input::PointerMove { .. } | Input::AnimationTick { .. }
+                if matches!(
+                    self.interaction.gesture,
+                    crate::GestureFsm::BoxSelecting { .. }
+                ) =>
+            {
+                if let Some(view) = self.prepared() {
+                    let vp = self.anchor_viewport();
+                    ctx.sticky_inset_subpx = vp
+                        .sticky(
+                            view,
+                            self.row_axis(),
+                            self.view.viewport.scroll_y.0,
+                            vp.max_sticky_depth,
+                        )
+                        .sticky_inset_subpx as i64;
+                }
+            }
+            _ => {}
+        }
         let dirty = match self.interaction.reduce_with_layout_guard(
             input,
             &ctx,
@@ -1214,22 +847,47 @@ impl GridEngine {
 
     /// Applies grid-owned layout/navigation/query effects emitted by [`Self::reduce`].
     ///
-    /// Returns `Ok(true)` if handled internally by the engine, or `Ok(false)` for host-owned effects.
+    /// Returns false for stale or host-owned effects and for cells already in view.
     pub fn apply_grid_effect(&mut self, effect: Effect) -> Result<bool, GridError> {
         match effect {
             Effect::ScrollBy { dx_subpx, dy_subpx } => {
                 self.scroll_by(dx_subpx, dy_subpx);
                 Ok(true)
             }
-            Effect::ToggleSort { col, additive } => {
+            Effect::ToggleSort {
+                source,
+                col,
+                additive,
+            } if Some(source) == self.dataset.source_id() => {
                 self.toggle_sort(col, additive);
                 Ok(true)
             }
-            Effect::ToggleExpand { occurrence } => {
+            Effect::ToggleExpand {
+                source,
+                view_epoch,
+                occurrence,
+            } if Some(source) == self.dataset.source_id()
+                && view_epoch == self.current_token().view_epoch =>
+            {
                 self.toggle_expand(occurrence);
                 Ok(true)
             }
-            Effect::SetGroupExpanded { group_id, expanded } => {
+            Effect::EnsureCellVisible { rank, visual_col } => {
+                Ok(self.ensure_cell_visible(rank, visual_col))
+            }
+            Effect::SetExpanded {
+                source,
+                occurrence,
+                expanded,
+            } if Some(source) == self.dataset.source_id() => {
+                self.set_expanded(occurrence, expanded);
+                Ok(true)
+            }
+            Effect::SetGroupExpanded {
+                source,
+                group_id,
+                expanded,
+            } if Some(source) == self.dataset.source_id() => {
                 self.set_group_expanded(group_id, expanded);
                 Ok(true)
             }
