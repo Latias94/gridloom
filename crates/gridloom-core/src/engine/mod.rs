@@ -46,7 +46,7 @@ use crate::selection::{CellRange, FocusTarget, MatchMembership};
 use crate::source::{DataSource, OwnedValue};
 use crate::tree::{ExpandDepth, TreeExpansionState};
 use crate::units::{LayoutDirection, PinZone, SUBPX_PER_PX, VerticalBand};
-use crate::{ClickOutsideEditPolicy, EditCommitAdvance, TabNavigationPolicy};
+use crate::{GridAction, GridMove, InteractionConfig};
 
 const DEFAULT_HANDLE_HALF_WIDTH_SUBPX: u32 = 4 * SUBPX_PER_PX;
 const DEFAULT_CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -74,7 +74,6 @@ pub struct GridEngine {
     pins: PinnedAndResidentState,
     cancelled_gestures: Vec<crate::gesture::GestureFsm>,
     resize_handle_half_width_subpx: u32,
-    drag_scroll_config: crate::DragScrollConfig,
     interaction: InteractionState,
     dirty: PrepareDirty,
     driving_signature: Option<u64>,
@@ -122,7 +121,6 @@ impl GridEngine {
         let dataset = BoundDataset::new(default_row_height_subpx)?;
         Ok(Self {
             instance_id: next_view_instance_id(),
-            drag_scroll_config: crate::DragScrollConfig::default(),
             view,
             query: QuerySpec::default(),
             configured_expand_depth: ExpandDepth::None,
@@ -328,37 +326,17 @@ impl GridEngine {
         })
     }
 
-    pub fn click_outside_edit_policy(&self) -> ClickOutsideEditPolicy {
-        self.interaction.click_outside_edit_policy()
+    pub const fn interaction_config(&self) -> InteractionConfig {
+        self.interaction.interaction_config()
     }
-    pub fn set_click_outside_edit_policy(&mut self, policy: ClickOutsideEditPolicy) {
-        self.interaction.set_click_outside_edit_policy(policy);
+
+    pub fn set_interaction_config(&mut self, config: InteractionConfig) {
+        self.interaction.set_interaction_config(config);
     }
+
     #[must_use]
-    pub fn with_click_outside_edit_policy(mut self, policy: ClickOutsideEditPolicy) -> Self {
-        self.set_click_outside_edit_policy(policy);
-        self
-    }
-    pub fn tab_navigation_policy(&self) -> TabNavigationPolicy {
-        self.interaction.tab_navigation_policy()
-    }
-    pub fn set_tab_navigation_policy(&mut self, policy: TabNavigationPolicy) {
-        self.interaction.set_tab_navigation_policy(policy);
-    }
-    #[must_use]
-    pub fn with_tab_navigation_policy(mut self, policy: TabNavigationPolicy) -> Self {
-        self.set_tab_navigation_policy(policy);
-        self
-    }
-    pub fn edit_commit_advance(&self) -> EditCommitAdvance {
-        self.interaction.edit_commit_advance()
-    }
-    pub fn set_edit_commit_advance(&mut self, policy: EditCommitAdvance) {
-        self.interaction.set_edit_commit_advance(policy);
-    }
-    #[must_use]
-    pub fn with_edit_commit_advance(mut self, policy: EditCommitAdvance) -> Self {
-        self.set_edit_commit_advance(policy);
+    pub fn with_interaction_config(mut self, config: InteractionConfig) -> Self {
+        self.set_interaction_config(config);
         self
     }
 
@@ -930,7 +908,7 @@ impl GridEngine {
     /// On [`CapacityError`], neither engine interaction state nor `effects` is mutated.
     pub fn reduce(
         &mut self,
-        input: Input<'_>,
+        mut input: Input<'_>,
         hit: HitHint,
         effects: &mut EffectQueue,
     ) -> Result<DirtyFlags, CapacityError> {
@@ -952,7 +930,7 @@ impl GridEngine {
         let mut ctx = ReduceContext {
             tree_nav: None,
             wheel_line_subpx: self.default_row_height_subpx(),
-            drag_scroll_config: self.drag_scroll_config,
+            drag_scroll_config: self.interaction.interaction_config().drag_scroll,
             sticky_inset_subpx: 0,
             page_target: None,
             navigation_target: None,
@@ -990,31 +968,48 @@ impl GridEngine {
             },
             hit,
         };
+        self.interaction.translate_key_down(&mut input, &ctx);
         match &input {
-            Input::KeyDown { key, modifiers, .. } => {
+            Input::Action(GridAction::SetFocusedExpanded(_)) => {
                 ctx.navigation_target = self.navigation_target();
-                if matches!(
-                    key,
-                    crate::KeyCode::ArrowLeft
-                        | crate::KeyCode::ArrowRight
-                        | crate::KeyCode::PageDown
-                        | crate::KeyCode::PageUp
-                ) {
+                if let Some((rank, col)) = ctx.navigation_target {
+                    ctx.tree_nav = self.tree_nav_context(rank, col);
+                }
+            }
+            Input::Action(GridAction::Move {
+                direction,
+                extend,
+                tree_aware,
+                ..
+            }) => {
+                ctx.navigation_target = self.navigation_target();
+                let page = matches!(direction, GridMove::PageUp | GridMove::PageDown);
+                let tree = *tree_aware && matches!(direction, GridMove::Left | GridMove::Right);
+                if page || tree {
                     let mut nav = ctx;
                     if hit.token().is_some_and(|token| token != current_token) {
                         nav.hit = HitHint::Empty;
                     }
-                    if let Some((row, col)) = self.interaction.navigation_start(&nav, *modifiers) {
-                        if matches!(key, crate::KeyCode::ArrowLeft | crate::KeyCode::ArrowRight) {
+                    if let Some((row, col)) = self.interaction.navigation_start(&nav, *extend) {
+                        if tree {
                             ctx.tree_nav = self.tree_nav_context(ViewRank(row), col);
                         } else {
                             ctx.page_target = self.page_row(
                                 ViewRank(row),
                                 self.view.vertical.body_height(),
-                                *key == crate::KeyCode::PageDown,
+                                *direction == GridMove::PageDown,
                             );
                         }
                     }
+                }
+            }
+            Input::WriteReply { .. } => {
+                if let Some((row, forward)) = self.interaction.pending_page_move() {
+                    ctx.page_target = self.page_row(
+                        ViewRank(row.min(ctx.row_count.saturating_sub(1))),
+                        self.view.vertical.body_height(),
+                        forward,
+                    );
                 }
             }
             Input::PointerMove { .. } | Input::AnimationTick { .. }

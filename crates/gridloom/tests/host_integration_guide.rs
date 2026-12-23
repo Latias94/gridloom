@@ -551,3 +551,58 @@ fn portable_layout_snapshot_and_source_view_state_with_nested_groups() {
     assert!(!restored.clear_staged_source(SourceId(501)));
     assert_eq!(restored.staged_source_count(), 0);
 }
+
+#[test]
+fn custom_keymap_uses_the_desktop_fallback_outside_normal_mode() {
+    let mut store = OwnedTableSource::new(SourceId(42), 3);
+    let first = store.insert_row(vec![OwnedValue::Int(1); 3]);
+    let second = store.insert_row(vec![OwnedValue::Int(2); 3]);
+    let mut engine = GridEngine::new(demo_columns(), 24 * SUBPX_PER_PX)
+        .unwrap()
+        .with_interaction_config(InteractionConfig {
+            edit_commit_advance: EditCommitAdvance::Spreadsheet,
+            ..InteractionConfig::default()
+        });
+    let mut effects = EffectQueue::new(8);
+    engine.prepare(&store, &mut effects).unwrap();
+    let cell = |row| FocusTarget::Cell {
+        key: DisplayKey::Data(OccurrenceId::from_flat_row(row)),
+        col: ColId(2),
+    };
+    engine.set_focus_with_source(&store, cell(first)).unwrap();
+    for key in [
+        KeyCode::Enter,
+        KeyCode::Char('j'),
+        KeyCode::Char('e'),
+        KeyCode::Escape,
+    ] {
+        let editing = engine.active_edit().is_some();
+        let action = match key {
+            KeyCode::Char('j') if !editing => Some(GridAction::Move {
+                direction: GridMove::Down,
+                extend: false,
+                additive: false,
+                tree_aware: false,
+            }),
+            KeyCode::Char('e') if !editing => Some(GridAction::BeginEdit { seed_char: None }),
+            KeyCode::Enter if !editing => None,
+            _ => default_key_action(
+                key,
+                Modifiers::NONE,
+                editing,
+                engine.interaction_config().edit_commit_advance,
+            ),
+        };
+        if let Some(action) = action {
+            let hint = engine.focus_hit_hint(&store).unwrap();
+            engine
+                .reduce(Input::Action(action), hint, &mut effects)
+                .unwrap();
+            engine.resolve_pending_focus(&store).unwrap();
+        }
+        if key == KeyCode::Char('e') {
+            assert_eq!(engine.active_edit().unwrap().target.row, second);
+        }
+    }
+    assert!(engine.active_edit().is_none());
+}

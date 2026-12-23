@@ -315,20 +315,6 @@ impl GridEngine {
 }
 
 impl GridEngine {
-    pub fn drag_scroll_config(&self) -> crate::DragScrollConfig {
-        self.drag_scroll_config
-    }
-
-    pub fn set_drag_scroll_config(&mut self, config: crate::DragScrollConfig) {
-        self.drag_scroll_config = config;
-    }
-
-    #[must_use]
-    pub fn with_drag_scroll_config(mut self, config: crate::DragScrollConfig) -> Self {
-        self.set_drag_scroll_config(config);
-        self
-    }
-
     pub(super) fn ensure_cell_visible(&mut self, rank: ViewRank, visual_col: u32) -> bool {
         let vp = self.viewport();
         let cols = self.solved_columns();

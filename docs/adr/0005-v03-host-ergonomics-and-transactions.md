@@ -7,6 +7,7 @@
 - Restoring columns one setter at a time exposes intermediate pane orders. A late edit conflict can leave earlier widths and query settings applied.
 - Wrapped content changes height when solved widths change. Independent host scroll calculations drift when a sticky group covers part of the body.
 - Remote hosts need local header state even when the server owns sort, filter and grouping. Delayed input, writes and saved expansion paths can outlive an editor or a source binding.
+- Hosts may bind the same grid operation to a key chord, a menu item or a toolbar button. Synthesizing desktop keystrokes couples those bindings to editor and tree behavior.
 
 ## Decision Outcome
 - `ViewportLayoutKernel` owns columns, viewport, vertical bands and horizontal anchoring for `GridEngine` and `TableView`. A `ColumnLayoutPatch` validates IDs, widths and active edit compatibility against the complete candidate. A changed candidate requires one width solve and one header compilation. Publication preserves the leading center column when requested, clamps both axes and advances the frame once. Replaying the committed layout preserves epochs and gestures.
@@ -19,10 +20,12 @@
 - A live resize preview takes precedence over a manual width. For `WidthPolicy::Auto`, the next choice is the transient host measurement, then the clamped fallback. Schema changes discard measurements for removed or non-Auto columns. Layout v6 persists only manual widths. Measurement changes use the same anchor and height invalidation transaction as manual changes.
 - `SourceStagingTable` groups pins, residents, scroll, group paths, tree intent and pre-bind heights by source. It retains up to 64 sources by default and evicts the least recently staged first. Zero disables staging. The latest tree request selects either full state or base overrides with the current portable policy. Successful preparation consumes the matching intent. Pre-bind heights for other sources expire at the first successful binding. Unresolved paths survive filtering and collapsed ancestors without repeatedly advancing the view epoch.
 - `EffectOwner` routes layout, disclosure, sorting and reveal effects to the engine. The host handles UI and backend effects, including forwarding `ScrollBy` deltas to `GridEngine::scroll_by`. The settlement FIFO retains 256 undrained replies. `dropped_write_settlements` counts evictions until the host takes the count or switches sources.
+- `InteractionState` owns one `InteractionConfig` for drag scrolling, outside clicks, Tab boundaries and the desktop edit advance. `GridEngine` forwards configuration and supplies current geometry. Hosts can replace the configuration as a value.
+- `Input::KeyDown` translates through the pure `default_key_action` after IME handling, with group-header Enter mapped to `ActivateFocus`. `Input::Action` enters the same reducer directly. Both paths stage effects before changing state. `GridMove` describes both immediate movement and optional movement after a verified edit. Page advances use the current row axis at settlement.
 
 ## Consequences & Trade-offs
 - **Gains**: Hosts can restore preferences without partial column changes, share navigation across table and grid views, and reject stale work at the boundary that owns its identity.
-- **Costs**: Layout changes allocate temporary candidate storage. Restoring source state requires a matching prepare. Hosts must migrate older layout versions before applying them.
+- **Costs**: Layout changes allocate temporary candidate storage. Restoring source state requires a matching prepare. Hosts must migrate older layout versions before applying them. Custom keymaps own chord recognition and IME routing. Explicit cancel commands remain available during composition.
 
 ## Considered Options
 - **Shared kernel and separate portable and source-scoped snapshots (Chosen)**: One layout transaction keeps geometry consistent while source IDs protect occurrence and group intent.

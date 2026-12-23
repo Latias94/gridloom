@@ -282,7 +282,7 @@ impl InteractionState {
 
     pub(super) fn request_validation(
         &mut self,
-        advance: Option<super::navigation::Advance>,
+        advance: Option<crate::GridMove>,
         step: &mut ReduceStep<'_>,
     ) -> Result<DirtyFlags, CapacityError> {
         let allows_source = self.allows_source(step.ctx.token.source);
@@ -552,7 +552,7 @@ impl InteractionState {
             })
             .and_then(|(start, movement)| {
                 movement
-                    .destination(start, step.ctx, self.tab_navigation_policy)
+                    .destination(start, step.ctx, self.config.tab_boundary)
                     .map(|target| (start, target))
             });
         if let Some((_, target)) = advance {
@@ -638,7 +638,7 @@ impl InteractionState {
             }
         }
         if let Some((start, target)) = advance {
-            self.apply_destination(target, start, Modifiers::NONE, step.ctx);
+            self.apply_destination(target, start, false, false, step.ctx);
         }
         self.settlements.push(WriteSettlement {
             tx_id,

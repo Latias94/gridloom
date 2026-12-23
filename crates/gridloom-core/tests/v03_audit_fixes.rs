@@ -882,9 +882,12 @@ fn reducer_rejects_foreign_activation_and_header_release() {
 #[test]
 fn fractional_drag_remainders_are_per_axis_and_atomic_on_capacity_error() {
     let s = Rows::default();
-    let mut g = grid(&s).with_drag_scroll_config(DragScrollConfig {
-        edge_zone_subpx: 4 * 64,
-        max_speed_subpx_per_sec: 1,
+    let mut g = grid(&s).with_interaction_config(InteractionConfig {
+        drag_scroll: DragScrollConfig {
+            edge_zone_subpx: 4 * 64,
+            max_speed_subpx_per_sec: 1,
+        },
+        ..InteractionConfig::default()
     });
     let mut buf = FrameBuffers::with_requirements(g.frame_requirements().unwrap());
     let frame = g.project_into(&mut buf).unwrap();

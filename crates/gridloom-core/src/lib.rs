@@ -173,8 +173,8 @@ pub use plan::{
     SortSpec, StageExecutor, TextCollation, TriMatch, cmp_numeric, compare_read_cells, eval_filter,
 };
 pub use protocol::{
-    ClickOutsideEditPolicy, DragScrollConfig, EditCommitAdvance, EffectOwner, TabNavigationPolicy,
-    TreeNavContext,
+    ClickOutsideEditPolicy, DragScrollConfig, EditCommitAdvance, EffectOwner, GridAction, GridMove,
+    InteractionConfig, TabNavigationPolicy, TreeNavContext, default_key_action,
 };
 pub use selection::{
     AllMatchingSelection, CellRange, CompactSelection, FocusTarget, MatchMembership,

@@ -20,7 +20,7 @@ use crate::id::{
 use crate::selection::{FocusTarget, SelectionModel};
 use crate::source::OwnedValue;
 use crate::units::{LayoutDirection, SUBPX_PER_PX};
-use crate::{ClickOutsideEditPolicy, EditCommitAdvance, TabNavigationPolicy};
+use crate::{ClickOutsideEditPolicy, GridAction, GridMove, InteractionConfig, default_key_action};
 
 pub use crate::gesture::GestureFsm;
 pub use crate::protocol::{
@@ -55,11 +55,9 @@ pub struct InteractionState {
     explicit_version_scope: Option<VersionScope>,
     pending_nav_focus: Option<PendingFocus>,
     last_cursor: CursorHint,
-    click_outside_edit_policy: ClickOutsideEditPolicy,
-    tab_navigation_policy: TabNavigationPolicy,
-    edit_commit_advance: EditCommitAdvance,
+    config: InteractionConfig,
     edit_position: Option<(u64, u32)>,
-    post_commit_move: Option<navigation::Advance>,
+    post_commit_move: Option<GridMove>,
     settlements: WriteSettlementLog,
     undo: Option<UndoStack>,
     last_history_conflict: Option<HistoryConflict>,
@@ -108,9 +106,7 @@ impl InteractionState {
             explicit_version_scope: None,
             pending_nav_focus: None,
             last_cursor: CursorHint::Default,
-            click_outside_edit_policy: ClickOutsideEditPolicy::default(),
-            tab_navigation_policy: TabNavigationPolicy::default(),
-            edit_commit_advance: EditCommitAdvance::default(),
+            config: InteractionConfig::default(),
             edit_position: None,
             post_commit_move: None,
             settlements: WriteSettlementLog::default(),
@@ -127,43 +123,33 @@ impl InteractionState {
         }
     }
 
-    pub fn click_outside_edit_policy(&self) -> ClickOutsideEditPolicy {
-        self.click_outside_edit_policy
+    pub const fn interaction_config(&self) -> InteractionConfig {
+        self.config
     }
-    pub fn set_click_outside_edit_policy(&mut self, policy: ClickOutsideEditPolicy) {
-        self.click_outside_edit_policy = policy;
+
+    pub fn set_interaction_config(&mut self, config: InteractionConfig) {
+        self.config = config;
     }
+
     #[must_use]
-    pub fn with_click_outside_edit_policy(mut self, policy: ClickOutsideEditPolicy) -> Self {
-        self.set_click_outside_edit_policy(policy);
-        self
-    }
-    pub fn tab_navigation_policy(&self) -> TabNavigationPolicy {
-        self.tab_navigation_policy
-    }
-    pub fn set_tab_navigation_policy(&mut self, policy: TabNavigationPolicy) {
-        self.tab_navigation_policy = policy;
-    }
-    #[must_use]
-    pub fn with_tab_navigation_policy(mut self, policy: TabNavigationPolicy) -> Self {
-        self.set_tab_navigation_policy(policy);
-        self
-    }
-    pub fn edit_commit_advance(&self) -> EditCommitAdvance {
-        self.edit_commit_advance
-    }
-    pub fn set_edit_commit_advance(&mut self, policy: EditCommitAdvance) {
-        self.edit_commit_advance = policy;
-    }
-    #[must_use]
-    pub fn with_edit_commit_advance(mut self, policy: EditCommitAdvance) -> Self {
-        self.set_edit_commit_advance(policy);
+    pub fn with_interaction_config(mut self, config: InteractionConfig) -> Self {
+        self.set_interaction_config(config);
         self
     }
 
     pub(crate) fn take_gesture(&mut self) -> GestureFsm {
         self.last_cursor = CursorHint::Default;
         core::mem::take(&mut self.gesture)
+    }
+
+    /// Page geometry is resolved against the current layout at write settlement.
+    pub(crate) fn pending_page_move(&self) -> Option<(u64, bool)> {
+        let (row, _) = self.edit_position?;
+        match self.post_commit_move? {
+            GridMove::PageUp => Some((row, false)),
+            GridMove::PageDown => Some((row, true)),
+            _ => None,
+        }
     }
 
     fn close_edit(&mut self) {
@@ -320,17 +306,44 @@ impl InteractionState {
         Ok(dirty)
     }
 
+    /// Translate once, before the engine looks up geometry for the resulting action.
+    pub(crate) fn translate_key_down(&self, input: &mut Input<'_>, ctx: &ReduceContext) {
+        let Input::KeyDown {
+            key,
+            modifiers,
+            ime_composing: false,
+        } = *input
+        else {
+            return;
+        };
+        if self.edit.as_ref().is_some_and(EditSession::is_composing) {
+            return;
+        }
+        let editing = self.edit.is_some();
+        if !editing
+            && key == KeyCode::Enter
+            && matches!(ctx.hit, HitHint::GroupHeader { token, .. } if token == ctx.token)
+        {
+            *input = Input::Action(GridAction::ActivateFocus);
+        } else if let Some(action) =
+            default_key_action(key, modifiers, editing, self.config.edit_commit_advance)
+        {
+            *input = Input::Action(action);
+        }
+    }
+
     /// Stage the complete effect batch before committing any reducer state.
     /// Rejects any non-empty [`HitHint`] whose originating [`FrameToken`](crate::id::FrameToken) does not match `ctx.token`.
     pub fn reduce(
         &mut self,
-        input: Input<'_>,
+        mut input: Input<'_>,
         ctx: &ReduceContext,
         effects: &mut EffectQueue,
     ) -> Result<DirtyFlags, CapacityError> {
         if self.ignores_editor_input(&input) {
             return Ok(DirtyFlags::NONE);
         }
+        self.translate_key_down(&mut input, ctx);
         self.reduce_with_layout_guard(input, ctx, effects, false)
     }
 
@@ -449,17 +462,7 @@ impl InteractionState {
                     self.scroll_by(dx_subpx.saturating_mul(scale), dy, &mut step)
                 }
             }
-            Input::KeyDown {
-                key,
-                modifiers,
-                ime_composing,
-            } => {
-                if ime_composing || self.edit.as_ref().is_some_and(EditSession::is_composing) {
-                    Ok(DirtyFlags::NONE)
-                } else {
-                    self.key_down(key, modifiers, preview_order_diverged, &mut step)
-                }
-            }
+            Input::Action(action) => self.apply_action(action, preview_order_diverged, &mut step),
             Input::TextInput {
                 text,
                 ime_composing,
@@ -492,7 +495,10 @@ impl InteractionState {
                 valid,
             } => self.validation_reply(session_id, draft_rev, req_id, valid, &mut step),
             Input::WriteReply { tx_id, outcome } => self.settle_write(tx_id, outcome, &mut step),
-            Input::PointerDown { .. } | Input::PointerUp { .. } => Ok(DirtyFlags::NONE),
+            // Unbound or IME-owned keys were left untranslated.
+            Input::KeyDown { .. } | Input::PointerDown { .. } | Input::PointerUp { .. } => {
+                Ok(DirtyFlags::NONE)
+            }
         }?;
         if captured.is_some() && self.gesture == GestureFsm::Idle {
             self.last_cursor = CursorHint::Default;
@@ -581,7 +587,7 @@ impl InteractionState {
             {
                 return Ok(DirtyFlags::NONE);
             }
-            if self.click_outside_edit_policy == ClickOutsideEditPolicy::Commit {
+            if self.config.click_outside_edit == ClickOutsideEditPolicy::Commit {
                 if edit.is_composing() {
                     return Ok(DirtyFlags::NONE);
                 }

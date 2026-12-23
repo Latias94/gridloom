@@ -183,9 +183,12 @@ fn drag_rechecks_both_axes_sticky_zone_and_rtl_on_ticks() {
         max_speed_subpx_per_sec: 100 * 64,
     };
     for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
-        let mut g = grouped(&data).with_drag_scroll_config(config);
+        let mut g = grouped(&data).with_interaction_config(InteractionConfig {
+            drag_scroll: config,
+            ..InteractionConfig::default()
+        });
         g.set_direction(direction);
-        assert_eq!(g.drag_scroll_config(), config);
+        assert_eq!(g.interaction_config().drag_scroll, config);
         let hint = hit(&g, &data, 50, 55);
         g.reduce(down(1), hint, &mut EffectQueue::new(4)).unwrap();
         let moved = |x: i64, y: i64| Input::PointerMove {
@@ -212,12 +215,18 @@ fn drag_rechecks_both_axes_sticky_zone_and_rtl_on_ticks() {
             dx_subpx: 0,
             dy_subpx: 506
         }));
-        g.set_drag_scroll_config(DragScrollConfig {
-            edge_zone_subpx: 0,
-            ..config
+        g.set_interaction_config(InteractionConfig {
+            drag_scroll: DragScrollConfig {
+                edge_zone_subpx: 0,
+                ..config
+            },
+            ..g.interaction_config()
         });
         assert_eq!(dispatch(&mut g, tick), [Effect::RequestTick(false)]);
-        g.set_drag_scroll_config(config);
+        g.set_interaction_config(InteractionConfig {
+            drag_scroll: config,
+            ..g.interaction_config()
+        });
         assert!(dispatch(&mut g, moved(80, 30)).contains(&Effect::RequestTick(true)));
         assert!(
             dispatch(

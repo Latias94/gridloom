@@ -7,6 +7,13 @@ use fixture::*;
 const P: i64 = SUBPX_PER_PX as i64;
 const POINTER: PointerId = PointerId(7);
 const EMPTY: HitHint = HitHint::Empty;
+fn spreadsheet() -> InteractionConfig {
+    InteractionConfig {
+        edit_commit_advance: EditCommitAdvance::Spreadsheet,
+        ..InteractionConfig::default()
+    }
+}
+
 fn ctx(hit: HitHint) -> ReduceContext {
     ReduceContext {
         row_count: 4,
@@ -374,7 +381,10 @@ fn outside_click_closes_and_selects_in_one_preflight() {
         (ClickOutsideEditPolicy::Cancel, true, false),
         (ClickOutsideEditPolicy::Cancel, true, true),
     ] {
-        let mut s = InteractionState::default().with_click_outside_edit_policy(policy);
+        let mut s = InteractionState::default().with_interaction_config(InteractionConfig {
+            click_outside_edit: policy,
+            ..InteractionConfig::default()
+        });
         let session_id = edit(&mut s, 0, 0, dirty);
         if composing {
             run(
@@ -430,8 +440,7 @@ fn outside_click_closes_and_selects_in_one_preflight() {
 
 #[test]
 fn commit_on_click_respects_composition_and_in_flight_sessions() {
-    let mut s =
-        InteractionState::default().with_edit_commit_advance(EditCommitAdvance::Spreadsheet);
+    let mut s = InteractionState::default().with_interaction_config(spreadsheet());
     let session_id = edit(&mut s, 0, 0, true);
     run(
         &mut s,
@@ -452,7 +461,10 @@ fn commit_on_click_respects_composition_and_in_flight_sessions() {
     );
     let request = atomic(&mut s, down(1), cell(1, 1), 2)[0];
     assert_eq!(s.selection.ranges.anchor, Some((0, 0)));
-    s.set_click_outside_edit_policy(ClickOutsideEditPolicy::Cancel);
+    s.set_interaction_config(InteractionConfig {
+        click_outside_edit: ClickOutsideEditPolicy::Cancel,
+        ..s.interaction_config()
+    });
     assert_eq!(run(&mut s, down(1), EMPTY), []);
     let reply = write(&mut s, request);
     assert_eq!(run(&mut s, down(1), handle()), []);
@@ -530,14 +542,20 @@ fn tab_boundaries_work_before_and_after_editing() {
         assert!(
             matches!(run(&mut s,tab.clone(),cell(r,c))[0],Effect::EnsureCellVisible{rank,visual_col,..} if (rank.0,visual_col)==(r,c))
         );
-        s.set_tab_navigation_policy(TabNavigationPolicy::ExitAtBoundary);
+        s.set_interaction_config(InteractionConfig {
+            tab_boundary: TabNavigationPolicy::ExitAtBoundary,
+            ..s.interaction_config()
+        });
         let exit = Effect::FocusBoundaryExited { forward: !shift };
         assert_eq!(exit.owner(), EffectOwner::Host);
         assert_eq!(
             send(&mut s, tab.clone(), &ctx(cell(r, c))),
             (DirtyFlags::FOCUS, vec![exit, Effect::NeedsRedraw])
         );
-        s.set_edit_commit_advance(EditCommitAdvance::Spreadsheet);
+        s.set_interaction_config(InteractionConfig {
+            edit_commit_advance: EditCommitAdvance::Spreadsheet,
+            ..s.interaction_config()
+        });
         edit(&mut s, r, c, true);
         let request = run(&mut s, tab, EMPTY)[0];
         let reply = write(&mut s, request);
@@ -561,8 +579,7 @@ fn spreadsheet_advance_follows_only_verified_commit_and_updates_pending_focus() 
         (KeyCode::Tab, false, 1, 2, (2, 0)),
         (KeyCode::Tab, true, 1, 0, (0, 2)),
     ] {
-        let mut s =
-            InteractionState::default().with_edit_commit_advance(EditCommitAdvance::Spreadsheet);
+        let mut s = InteractionState::default().with_interaction_config(spreadsheet());
         edit(&mut s, r, c, true);
         let request = run(&mut s, key(k, shift), EMPTY)[0];
         let reply = write(&mut s, request);
@@ -580,8 +597,7 @@ fn spreadsheet_advance_follows_only_verified_commit_and_updates_pending_focus() 
 #[test]
 fn cancelled_failed_and_late_writes_do_not_move_focus() {
     for failure in 0..5 {
-        let mut s =
-            InteractionState::default().with_edit_commit_advance(EditCommitAdvance::Spreadsheet);
+        let mut s = InteractionState::default().with_interaction_config(spreadsheet());
         edit(&mut s, 1, 1, true);
         let request = run(&mut s, key(KeyCode::Tab, false), EMPTY)[0];
         if failure == 0 {
@@ -809,25 +825,19 @@ fn wheel(horizontal: i64, vertical: i64, unit: WheelUnit, modifiers: Modifiers) 
 #[test]
 fn wheel_uses_body_and_row_metrics_and_only_remaps_vertical_shift() {
     let mut g = grid(&Rows::default());
-    assert_eq!(
-        g.click_outside_edit_policy(),
-        ClickOutsideEditPolicy::Commit
-    );
-    assert_eq!(g.tab_navigation_policy(), TabNavigationPolicy::Clamp);
-    assert_eq!(g.edit_commit_advance(), EditCommitAdvance::None);
-    g = g
-        .with_click_outside_edit_policy(ClickOutsideEditPolicy::Cancel)
-        .with_tab_navigation_policy(TabNavigationPolicy::ExitAtBoundary)
-        .with_edit_commit_advance(EditCommitAdvance::Spreadsheet);
-    assert_eq!(
-        g.click_outside_edit_policy(),
-        ClickOutsideEditPolicy::Cancel
-    );
-    assert_eq!(
-        g.tab_navigation_policy(),
-        TabNavigationPolicy::ExitAtBoundary
-    );
-    assert_eq!(g.edit_commit_advance(), EditCommitAdvance::Spreadsheet);
+    let defaults = g.interaction_config();
+    assert_eq!(defaults.click_outside_edit, ClickOutsideEditPolicy::Commit);
+    assert_eq!(defaults.tab_boundary, TabNavigationPolicy::Clamp);
+    assert_eq!(defaults.edit_commit_advance, EditCommitAdvance::None);
+    let config = InteractionConfig {
+        click_outside_edit: ClickOutsideEditPolicy::Cancel,
+        tab_boundary: TabNavigationPolicy::ExitAtBoundary,
+        edit_commit_advance: EditCommitAdvance::Spreadsheet,
+        ..defaults
+    };
+    g = g.with_interaction_config(config);
+    assert_eq!(g.interaction_config(), config);
+    assert_eq!(g.interaction().interaction_config(), config);
     for (unit, x, y, mods, dx, dy) in [
         (WheelUnit::SubPx, 0, 30, Modifiers::SHIFT, 30, 0),
         (WheelUnit::Lines, 0, -2, Modifiers::SHIFT, -40 * P, 0),
@@ -871,7 +881,7 @@ fn wheel_uses_body_and_row_metrics_and_only_remaps_vertical_shift() {
 #[test]
 fn engine_commits_unchanged_draft_then_resolves_next_cell_under_lease() {
     let data = Rows::default();
-    let mut g = grid(&data).with_edit_commit_advance(EditCommitAdvance::Spreadsheet);
+    let mut g = grid(&data).with_interaction_config(spreadsheet());
     g.set_focus_with_source(&data, focus(1, 2)).unwrap();
     let hint = g.focus_hit_hint(&data).unwrap();
     g.reduce(key(KeyCode::F2, false), hint, &mut EffectQueue::new(4))
@@ -914,8 +924,7 @@ fn engine_commits_unchanged_draft_then_resolves_next_cell_under_lease() {
 
 #[test]
 fn advance_uses_current_bounds_and_ignores_invalid_receipts() {
-    let mut s =
-        InteractionState::default().with_edit_commit_advance(EditCommitAdvance::Spreadsheet);
+    let mut s = InteractionState::default().with_interaction_config(spreadsheet());
     edit(&mut s, 3, 2, true);
     let request = run(&mut s, key(KeyCode::Enter, false), EMPTY)[0];
     let reply = write(&mut s, request);
@@ -945,4 +954,381 @@ fn advance_uses_current_bounds_and_ignores_invalid_receipts() {
         }
     )));
     assert_eq!(s.selection.ranges.anchor, Some((1, 0)));
+}
+
+fn movement(direction: GridMove) -> GridAction {
+    GridAction::Move {
+        direction,
+        extend: false,
+        additive: false,
+        tree_aware: false,
+    }
+}
+
+fn vim(command: &str) -> Option<GridAction> {
+    Some(match command {
+        "j" => movement(GridMove::Down),
+        "k" => movement(GridMove::Up),
+        "h" => movement(GridMove::Left),
+        "l" => movement(GridMove::Right),
+        "e" => GridAction::BeginEdit { seed_char: None },
+        "zo" => GridAction::SetFocusedExpanded(true),
+        "zc" => GridAction::SetFocusedExpanded(false),
+        _ => return None,
+    })
+}
+
+#[test]
+fn vim_navigation_keeps_tree_disclosure_explicit_and_enter_unbound() {
+    let data = tree();
+    let mut g = grid(&data);
+    g.set_focus(focus(1, 0));
+    let command = |name| Input::Action(vim(name).unwrap());
+    assert_eq!(vim("Enter"), None);
+    assert!(g.active_edit().is_none());
+    for (name, expanded) in [("zo", true), ("zc", false)] {
+        let expansion = Effect::SetExpanded {
+            source: SOURCE,
+            occurrence: OccurrenceId(1),
+            expanded,
+        };
+        assert_eq!(
+            dispatch(&mut g, command(name)),
+            [expansion, Effect::NeedsRedraw]
+        );
+        // Resolve rank-only focus before disclosure changes the view epoch.
+        g.resolve_pending_focus(&data).unwrap();
+        assert!(g.apply_grid_effect(expansion).unwrap());
+        prepare(&mut g, &data);
+        if expanded {
+            for (name, row, col) in [("l", 0, 1), ("h", 0, 0), ("j", 1, 0), ("k", 0, 0)] {
+                let effects = dispatch(&mut g, command(name));
+                assert!(
+                    matches!(effects[0], Effect::EnsureCellVisible { rank, visual_col, .. } if (rank.0,visual_col)==(row,col))
+                );
+                assert_eq!(g.navigation_target(), Some((ViewRank(row), col)));
+            }
+        }
+    }
+    let hint = g.focus_hit_hint(&data).unwrap();
+    let mut effects = EffectQueue::new(2);
+    g.reduce(command("e"), hint, &mut effects).unwrap();
+    assert_eq!(g.active_edit().unwrap().target.row, RowId(1));
+}
+
+#[test]
+fn group_actions_require_focus_and_enter_activates_the_header() {
+    let mut s = InteractionState::default();
+    let group_id = GroupId(7);
+    let hit = HitHint::GroupHeader {
+        token: FrameToken::default(),
+        group_id,
+        rank: ViewRank(0),
+        depth: 0,
+        sticky: false,
+    };
+    let collapse = Input::Action(GridAction::SetFocusedExpanded(false));
+    s.selection.focus = focus(1, 0);
+    assert_eq!(run(&mut s, collapse.clone(), hit), []);
+    s.selection.focus = FocusTarget::Row(DisplayKey::Group(group_id));
+    for input in [
+        collapse,
+        key(KeyCode::Enter, false),
+        Input::Action(GridAction::ActivateFocus),
+    ] {
+        assert_eq!(
+            atomic(&mut s, input, hit, 2),
+            [
+                Effect::SetGroupExpanded {
+                    source: FrameToken::default().source,
+                    group_id,
+                    expanded: false
+                },
+                Effect::NeedsRedraw
+            ]
+        );
+    }
+    let mut context = ctx(hit);
+    context.group_expanded = false;
+    assert!(matches!(
+        send(
+            &mut s,
+            Input::Action(GridAction::SetFocusedExpanded(true)),
+            &context
+        )
+        .1[0],
+        Effect::SetGroupExpanded { expanded: true, .. }
+    ));
+}
+
+#[test]
+fn explicit_commit_advance_is_per_request_and_atomic() {
+    for (advance, expected) in [
+        (None, (1, 1)),
+        (Some(GridMove::Right), (1, 2)),
+        (Some(GridMove::Left), (1, 0)),
+        (Some(GridMove::Up), (0, 1)),
+        (Some(GridMove::Down), (2, 1)),
+        (Some(GridMove::GridEnd), (3, 2)),
+        (Some(GridMove::GridStart), (0, 0)),
+        (Some(GridMove::RowStart), (1, 0)),
+        (Some(GridMove::RowEnd), (1, 2)),
+        (Some(GridMove::NextCell), (1, 2)),
+        (Some(GridMove::PrevCell), (1, 0)),
+    ] {
+        let mut s = InteractionState::default();
+        let commit = Input::Action(GridAction::CommitEdit { advance });
+        assert_eq!(run(&mut s, commit.clone(), EMPTY), []);
+        edit(&mut s, 1, 1, true);
+        let request = atomic(&mut s, commit, EMPTY, 2)[0];
+        let reply = write(&mut s, request);
+        assert_eq!(s.selection.ranges.anchor, Some((1, 1)));
+        let effects = atomic(&mut s, reply, EMPTY, if advance.is_some() { 5 } else { 4 });
+        assert_eq!(effects.iter().any(is_move), advance.is_some());
+        assert_eq!(s.selection.ranges.anchor, Some(expected));
+        assert!(s.edit.is_none());
+        assert_eq!(s.interaction_config(), InteractionConfig::default());
+    }
+}
+
+#[test]
+fn page_actions_and_settled_edits_use_current_measured_body_extent() {
+    let data = Rows::default();
+    let mut g = grid(&data);
+    g.set_focus_with_source(&data, focus(1, 1)).unwrap();
+    let hint = g.focus_hit_hint(&data).unwrap();
+    g.reduce(
+        Input::Action(GridAction::BeginEdit { seed_char: None }),
+        hint,
+        &mut EffectQueue::new(2),
+    )
+    .unwrap();
+    let e = g.active_edit().unwrap();
+    let target = e.target;
+    assert!(g.initialize_edit(e.session_id, target, OwnedValue::UInt(0)));
+    let request = dispatch(
+        &mut g,
+        Input::Action(GridAction::CommitEdit {
+            advance: Some(GridMove::PageDown),
+        }),
+    )[0];
+    let Effect::ApplyWrite { tx_id, .. } = dispatch(&mut g, validate(request, true))[0] else {
+        panic!()
+    };
+    // Between validation and settlement the second row grows from 20 to 55 px.
+    g.set_row_height_override_with_source(&data, OccurrenceId(2), 55 * PX)
+        .unwrap();
+    let reply = Input::WriteReply {
+        tx_id,
+        outcome: WriteOutcome::Committed {
+            new_versions: vec![(target.row, target.field, RecordVersion(11))],
+        },
+    };
+    dispatch(&mut g, reply);
+    assert_eq!(g.navigation_target(), Some((ViewRank(2), 1)));
+    for (direction, row) in [
+        (GridMove::PageDown, 6),
+        (GridMove::PageUp, 2),
+        (GridMove::PageUp, 0),
+        (GridMove::PageDown, 2),
+    ] {
+        let input = Input::Action(movement(direction));
+        let before = g.interaction().clone();
+        let mut small = EffectQueue::new(2);
+        small.try_push_slice(&[Effect::HostRedoRequest]).unwrap();
+        assert!(g.reduce(input.clone(), EMPTY, &mut small).is_err());
+        assert_eq!(small.as_slice(), &[Effect::HostRedoRequest]);
+        assert_eq!(g.interaction(), &before);
+        assert!(
+            matches!(dispatch(&mut g,input)[0], Effect::EnsureCellVisible { rank,visual_col:1,.. } if rank == ViewRank(row))
+        );
+        assert_eq!(g.navigation_target(), Some((ViewRank(row), 1)));
+    }
+}
+
+#[test]
+fn explicit_cancel_during_composition_and_clear_preserve_focus() {
+    for cancel in [GridAction::CancelEdit, GridAction::CancelOrClearSelection] {
+        let mut s = InteractionState::default();
+        let session_id = edit(&mut s, 1, 1, true);
+        run(
+            &mut s,
+            Input::ImeComposition {
+                session_id,
+                active: true,
+            },
+            EMPTY,
+        );
+        let before = s.clone();
+        for input in [
+            key(KeyCode::Escape, false),
+            Input::Action(GridAction::CommitEdit { advance: None }),
+            Input::Action(GridAction::ClearSelection),
+            Input::Action(GridAction::Undo),
+        ] {
+            assert_eq!(run(&mut s, input, EMPTY), []);
+            assert_eq!(s, before);
+        }
+        assert_eq!(
+            atomic(&mut s, Input::Action(cancel), EMPTY, 2),
+            [Effect::CloseEditOverlay { session_id }, Effect::NeedsRedraw]
+        );
+        assert!(s.edit.is_none());
+        assert_eq!(
+            run(
+                &mut s,
+                Input::Action(GridAction::CancelOrClearSelection),
+                EMPTY
+            ),
+            []
+        );
+        assert_eq!(
+            atomic(&mut s, Input::Action(GridAction::ClearSelection), EMPTY, 1),
+            [Effect::NeedsRedraw]
+        );
+        assert_eq!(s.selection.focus, focus(2, 1));
+        assert!(s.selection.ranges.current.is_none());
+        assert_eq!(
+            run(&mut s, Input::Action(GridAction::ClearSelection), EMPTY),
+            []
+        );
+        run(&mut s, Input::Action(GridAction::SelectAll), EMPTY);
+        assert!(s.selection.all_matching.is_some());
+        atomic(
+            &mut s,
+            Input::Action(GridAction::CancelOrClearSelection),
+            EMPTY,
+            1,
+        );
+        assert!(s.selection.all_matching.is_none());
+        assert_eq!(s.selection.focus, focus(2, 1));
+    }
+}
+
+#[test]
+fn desktop_map_is_const_and_respects_modifiers_and_editor_ownership() {
+    const BACK_TAB: Option<GridAction> = default_key_action(
+        KeyCode::Tab,
+        Modifiers::SHIFT,
+        false,
+        EditCommitAdvance::None,
+    );
+    assert_eq!(BACK_TAB, Some(movement(GridMove::PrevCell)));
+    let map =
+        |key, mods, editing| default_key_action(key, mods, editing, EditCommitAdvance::Spreadsheet);
+    for c in [
+        '\0', '\n', '\u{1f}', ' ', '~', '\u{7f}', '\u{80}', '\u{9f}', '\u{a0}', '界',
+    ] {
+        assert_eq!(
+            map(KeyCode::Char(c), Modifiers::NONE, false),
+            (!c.is_control()).then_some(GridAction::BeginEdit { seed_char: Some(c) })
+        );
+    }
+    for modifier in [Modifiers::CTRL, Modifiers::META, Modifiers::ALT] {
+        assert_eq!(map(KeyCode::Char('a'), modifier, false), None);
+    }
+    for (key, mods, expected) in [
+        (KeyCode::Home, Modifiers::CTRL, GridMove::GridStart),
+        (KeyCode::End, Modifiers::META, GridMove::GridEnd),
+        (KeyCode::ArrowRight, Modifiers::CTRL, GridMove::Right),
+        (KeyCode::ArrowLeft, Modifiers::META, GridMove::Left),
+    ] {
+        for shift in [false, true] {
+            let mods = if shift { mods | Modifiers::SHIFT } else { mods };
+            assert_eq!(
+                map(key, mods, false),
+                Some(GridAction::Move {
+                    direction: expected,
+                    extend: shift,
+                    additive: true,
+                    tree_aware: !shift && matches!(expected, GridMove::Left | GridMove::Right),
+                })
+            );
+            assert_eq!(
+                map(KeyCode::Tab, mods, false),
+                Some(movement(if shift {
+                    GridMove::PrevCell
+                } else {
+                    GridMove::NextCell
+                }))
+            );
+        }
+    }
+    for key in [
+        KeyCode::Copy,
+        KeyCode::Paste,
+        KeyCode::Cut,
+        KeyCode::SelectAll,
+        KeyCode::Char('a'),
+        KeyCode::Space,
+        KeyCode::F2,
+        KeyCode::ArrowLeft,
+    ] {
+        assert_eq!(map(key, Modifiers::NONE, true), None);
+    }
+}
+
+#[test]
+fn desktop_and_direct_dispatch_match_flags_effects_and_state() {
+    for editing in [false, true] {
+        let mut base = InteractionState::default().with_interaction_config(spreadsheet());
+        base.selection.focus = focus(2, 1);
+        if editing {
+            edit(&mut base, 1, 1, true);
+        }
+        for key in [
+            KeyCode::Escape,
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::F2,
+            KeyCode::Char('x'),
+            KeyCode::Space,
+            KeyCode::Copy,
+            KeyCode::Paste,
+            KeyCode::Cut,
+            KeyCode::SelectAll,
+            KeyCode::Undo,
+            KeyCode::Redo,
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+        ] {
+            for modifiers in [
+                Modifiers::NONE,
+                Modifiers::SHIFT,
+                Modifiers::CTRL,
+                Modifiers::SHIFT | Modifiers::META,
+            ] {
+                let mut desktop = base.clone();
+                let mut direct = base.clone();
+                let context = ctx(cell(1, 1));
+                let action = default_key_action(
+                    key,
+                    modifiers,
+                    editing,
+                    base.interaction_config().edit_commit_advance,
+                );
+                let expected = action.map_or_else(
+                    || (DirtyFlags::NONE, vec![]),
+                    |a| send(&mut direct, Input::Action(a), &context),
+                );
+                let actual = send(
+                    &mut desktop,
+                    Input::KeyDown {
+                        key,
+                        modifiers,
+                        ime_composing: false,
+                    },
+                    &context,
+                );
+                assert_eq!(actual, expected, "{key:?} {modifiers:?} editing={editing}");
+                assert_eq!(desktop, direct, "{key:?} {modifiers:?} editing={editing}");
+            }
+        }
+    }
 }

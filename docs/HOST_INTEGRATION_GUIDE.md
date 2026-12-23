@@ -334,13 +334,52 @@ Enable `gridloom = { version = "0.3", features = ["serde"] }`:
 
 ## 12. Desktop Tactile Feel & Rendering Craft
 
-Configure interaction policies on `GridEngine` with the corresponding `with_*` builders or `set_*` methods.
+### Custom Keybindings via `Input::Action(GridAction)`
+
+Use `Input::KeyDown` for desktop defaults. For custom bindings, translate each shortcut once and dispatch `Input::Action`. The host owns modes and multi-key sequences. The engine owns selection, focus, navigation geometry and edit transactions.
+
+`InteractionConfig` groups the four interaction settings on both `GridEngine` and `InteractionState`. Supply it with `with_interaction_config` at construction, or update a copy at runtime to preserve the other settings.
+
+```rust
+engine.set_interaction_config(InteractionConfig {
+    edit_commit_advance: EditCommitAdvance::Spreadsheet,
+    tab_boundary: TabNavigationPolicy::ExitAtBoundary,
+    ..engine.interaction_config()
+});
+```
+
+This example reserves Enter outside the editor, moves down with `j` and edits with `e`. It uses `default_key_action` for other shortcuts. Run it after the host IME has declined the keystroke.
+
+```rust
+let editing = engine.active_edit().is_some();
+let action = match (key, modifiers, editing) {
+    (KeyCode::Char('j'), Modifiers::NONE, false) => Some(GridAction::Move {
+        direction: GridMove::Down,
+        extend: false,
+        additive: false,
+        tree_aware: false,
+    }),
+    (KeyCode::Char('e'), Modifiers::NONE, false) => Some(GridAction::BeginEdit { seed_char: None }),
+    (KeyCode::Enter, _, false) => None,
+    _ => default_key_action(key, modifiers, editing, engine.interaction_config().edit_commit_advance),
+};
+if let Some(action) = action {
+    let hint = engine.focus_hit_hint(source)?;
+    engine.reduce(Input::Action(action), hint, &mut effects)?;
+}
+```
+
+- Bind `h`, `k` and `l` to `Left`, `Up` and `Right` with `tree_aware: false` for plain cell movement. Bind `zo` and `zc` to `SetFocusedExpanded(true)` and `SetFocusedExpanded(false)`. Pass a fresh focus hint for group headers, editing and row activation. Desktop Enter on a group header uses `ActivateFocus`. A custom map can request that action explicitly.
+- Route `EnsureCellVisible` to the engine and call `resolve_pending_focus(source)` under a fresh lease before changing the view order. A pending rank belongs to the current view. Page moves use the body height and measured row positions.
+- `edit_commit_advance` defaults to `None`. With `Spreadsheet`, Enter moves down and Tab steps forward in visual order across rows. Shift reverses each step. A direct `GridAction::CommitEdit { advance: Some(GridMove::Right) }` chooses the move for this draft alone. Use `advance: None` to stay put. Movement waits for a verified commit. `tab_boundary` defaults to `Clamp`. With `ExitAtBoundary`, transfer focus on `FocusBoundaryExited { forward }`.
+- Escape unwinds capture, editing and multi-selection one layer at a time. `Input::KeyDown` ignores keys during composition. A host cancel button can dispatch `CancelEdit` or `CancelOrClearSelection` even then. `ClearSelection` also clears a single selected cell and preserves focus when the editor is closed.
+- `click_outside_edit` defaults to `Commit`. Finish IME composition before validating a changed draft. Clean or uninitialized drafts close on the same click. `Cancel` discards the draft and processes the click. Both policies wait for pending validation or writes.
+- `drag_scroll` sets the edge zone and maximum speed. `GridEngine` supplies it to the reducer. When driving `InteractionState` directly, pass `state.interaction_config().drag_scroll` in `ReduceContext::drag_scroll_config`.
+
+### Pointer and Rendering Behavior
 
 | Input | Engine behavior and host responsibility |
 | --- | --- |
-| Click outside an editor | `ClickOutsideEditPolicy::Commit` (default) validates a changed draft and keeps focus until settlement. Finish IME composition first. Clean or uninitialized drafts close on the same click. `Cancel` discards the draft and processes the click. Both policies wait for pending validation or writes. |
-| Enter and Tab | `EditCommitAdvance::None` keeps the edited cell. With `Spreadsheet`, a verified commit moves down on Enter or to the next visual cell on Tab, wrapping across rows. Shift reverses each move. Route `EnsureCellVisible` to the engine and resolve pending focus under a fresh lease. `TabNavigationPolicy::Clamp` stays at the ends. With `ExitAtBoundary`, transfer focus to the next or previous host control on `FocusBoundaryExited { forward }`. |
-| Escape | Unwind one layer per press, starting with capture, then the editor, then multi-selection. Preserve focus. Let an unhandled Escape reach the host after IME handling. |
 | Hover and resize | Apply `CursorChanged` even when dirty flags are empty. Hovering a handle shows `ColResize`. Drag beyond 2 px for a preview. Double-click requests `AutoFitColumn` without capture. Measure in the host and apply the width using the policy in §5. |
 | Selection drag | Capture on press. Crossing a cell or moving more than 4 px starts dragging. Feed `AnimationTick` while requested. Each axis ramps independently near its edge and continues at full speed outside the center pane or unobscured body. |
 | Right-click | Open `RequestContextMenu` at the supplied local subpixel coordinates. Read the resulting selection, which retains selected targets and replaces the selection for a new cell. |

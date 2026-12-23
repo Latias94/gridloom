@@ -307,8 +307,12 @@ impl SelectionModel {
                 .is_some_and(|r| r.row_count() > 1 || r.col_count() > 1)
     }
 
+    pub(crate) fn has_selection(&self) -> bool {
+        self.has_selection_outside_current_range() || self.ranges.current.is_some()
+    }
+
     pub(crate) fn clear_preserving_focus(&mut self) -> bool {
-        let changed = self.has_selection_outside_current_range() || self.ranges.current.is_some();
+        let changed = self.has_selection();
         self.selected_rows.clear();
         self.selected_occurrences.clear();
         self.all_matching = None;

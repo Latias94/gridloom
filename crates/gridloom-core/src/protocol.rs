@@ -190,6 +190,148 @@ pub enum EditCommitAdvance {
     Spreadsheet,
 }
 
+/// Interaction behavior shared by [`InteractionState`](crate::InteractionState) and [`GridEngine`](crate::GridEngine).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InteractionConfig {
+    pub drag_scroll: DragScrollConfig,
+    pub click_outside_edit: ClickOutsideEditPolicy,
+    pub tab_boundary: TabNavigationPolicy,
+    /// Default advance for Enter and Tab via [`Input::KeyDown`].
+    /// [`GridAction::CommitEdit`] specifies its own advance.
+    pub edit_commit_advance: EditCommitAdvance,
+}
+
+/// Directional focus and selection movement for navigation and post-edit advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GridMove {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    RowStart,
+    RowEnd,
+    GridStart,
+    GridEnd,
+    /// Step forward in visual order, wrapping rows subject to [`TabNavigationPolicy`].
+    NextCell,
+    /// Step backward in visual order, wrapping rows subject to [`TabNavigationPolicy`].
+    PrevCell,
+}
+
+/// A semantic grid command independent of physical keybindings.
+///
+/// Hosts with custom keymaps can dispatch [`Input::Action`] directly.
+/// [`Input::KeyDown`] uses [`default_key_action`] for desktop shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GridAction {
+    /// Move focus, extend the active range, or add a new range.
+    Move {
+        direction: GridMove,
+        extend: bool,
+        additive: bool,
+        /// On `TREE_PRIMARY`, let Left and Right navigate the tree before crossing columns.
+        tree_aware: bool,
+    },
+    /// Begin editing the focused cell with an optional initial character.
+    BeginEdit {
+        seed_char: Option<char>,
+    },
+    /// Validate the draft and advance only after a verified commit.
+    CommitEdit {
+        advance: Option<GridMove>,
+    },
+    /// Unwind one layer in order of gesture, edit, then multi-selection.
+    CancelOrClearSelection,
+    /// Close the active editor without requesting a commit.
+    CancelEdit,
+    /// Clear selection while preserving focus.
+    ClearSelection,
+    /// Toggle the focused group, tree chevron, sort header, or row selection.
+    ActivateFocus,
+    /// Set the desired expansion of the focused tree node or group header.
+    SetFocusedExpanded(bool),
+    /// Select all rows matching the committed query.
+    SelectAll,
+    Copy,
+    Paste,
+    Cut,
+    Undo,
+    Redo,
+}
+
+/// Translate a desktop keystroke into a semantic [`GridAction`].
+///
+/// Hosts can wrap, filter, or replace this mapping and dispatch [`Input::Action`].
+/// The reducer handles IME suppression and Enter on a focused group header.
+pub const fn default_key_action(
+    key: KeyCode,
+    modifiers: Modifiers,
+    editing: bool,
+    edit_commit_advance: EditCommitAdvance,
+) -> Option<GridAction> {
+    let shift = modifiers.contains(Modifiers::SHIFT);
+    let primary = modifiers.primary();
+    Some(match key {
+        KeyCode::Escape => GridAction::CancelOrClearSelection,
+        KeyCode::Undo => GridAction::Undo,
+        KeyCode::Redo => GridAction::Redo,
+        KeyCode::Enter | KeyCode::Tab if editing => {
+            let advance = match edit_commit_advance {
+                EditCommitAdvance::None => None,
+                EditCommitAdvance::Spreadsheet => {
+                    Some(match (matches!(key, KeyCode::Tab), shift) {
+                        (false, false) => GridMove::Down,
+                        (false, true) => GridMove::Up,
+                        (true, false) => GridMove::NextCell,
+                        (true, true) => GridMove::PrevCell,
+                    })
+                }
+            };
+            GridAction::CommitEdit { advance }
+        }
+        _ if editing => return None,
+        KeyCode::Copy => GridAction::Copy,
+        KeyCode::Paste => GridAction::Paste,
+        KeyCode::Cut => GridAction::Cut,
+        KeyCode::SelectAll => GridAction::SelectAll,
+        KeyCode::Space => GridAction::ActivateFocus,
+        KeyCode::Enter | KeyCode::F2 => GridAction::BeginEdit { seed_char: None },
+        KeyCode::Char(c) => {
+            // Unicode Cc (C0, DEL and C1). char::is_control is not const on Rust 1.88.
+            let control = matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}');
+            if control || primary || modifiers.contains(Modifiers::ALT) {
+                return None;
+            }
+            GridAction::BeginEdit { seed_char: Some(c) }
+        }
+        _ => {
+            let direction = match key {
+                KeyCode::ArrowUp => GridMove::Up,
+                KeyCode::ArrowDown => GridMove::Down,
+                KeyCode::ArrowLeft => GridMove::Left,
+                KeyCode::ArrowRight => GridMove::Right,
+                KeyCode::PageUp => GridMove::PageUp,
+                KeyCode::PageDown => GridMove::PageDown,
+                KeyCode::Home if primary => GridMove::GridStart,
+                KeyCode::End if primary => GridMove::GridEnd,
+                KeyCode::Home => GridMove::RowStart,
+                KeyCode::End => GridMove::RowEnd,
+                KeyCode::Tab if shift => GridMove::PrevCell,
+                KeyCode::Tab => GridMove::NextCell,
+                _ => return None,
+            };
+            GridAction::Move {
+                direction,
+                extend: shift && !matches!(key, KeyCode::Tab),
+                additive: primary && !matches!(key, KeyCode::Tab),
+                tree_aware: !shift && matches!(key, KeyCode::ArrowLeft | KeyCode::ArrowRight),
+            }
+        }
+    })
+}
+
 /// Visible occurrence links for the current keyboard destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TreeNavContext {
@@ -208,7 +350,7 @@ pub struct ReduceContext {
     pub wheel_line_subpx: u32,
     pub drag_scroll_config: DragScrollConfig,
     pub sticky_inset_subpx: i64,
-    /// Exact destination supplied by the engine for a page key.
+    /// Exact destination supplied by the engine for a page move or post-edit page advance.
     pub page_target: Option<ViewRank>,
     pub navigation_target: Option<(ViewRank, u32)>,
     pub token: FrameToken,
@@ -310,6 +452,8 @@ pub enum Input<'a> {
         unit: WheelUnit,
         modifiers: Modifiers,
     },
+    /// Dispatch a host command directly, bypassing desktop shortcut translation.
+    Action(GridAction),
     KeyDown {
         key: KeyCode,
         modifiers: Modifiers,
