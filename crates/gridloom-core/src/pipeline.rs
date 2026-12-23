@@ -11,7 +11,7 @@ use core::cmp::Ordering;
 use body_map::BodyMap;
 pub use body_map::PinnedRowSpec;
 use grouping::{GroupInput, GroupRoot, GroupedRows, group_rows};
-pub(crate) use remote_tree::remote_tree_segments_equal;
+use remote_tree::remote_tree_segments_equal;
 pub use remote_tree::{RemoteTreeBudgets, RemoteTreeSegment};
 use remote_tree::{RemoteTreeRows, prepare_remote_tree};
 
@@ -160,8 +160,41 @@ impl PreparedView {
         self.token
     }
 
-    pub(crate) fn set_view_epoch(&mut self, view_epoch: u64) {
-        self.token.view_epoch = view_epoch;
+    /// Share the display-order contract across both hosts. Resource budgets and
+    /// frame-only changes must not invalidate visual coordinates.
+    pub(crate) fn reconcile_view_epoch(
+        &mut self,
+        previous: Option<&Self>,
+        order_dirty: bool,
+    ) -> u64 {
+        let changed = order_dirty
+            || previous.is_none_or(|prev| {
+                let before = prev.token;
+                let after = self.token;
+                let data_changed = before.data_rev != after.data_rev
+                    || before.topology_rev != after.topology_rev
+                    || before.semantic_rev != after.semantic_rev
+                    || before.membership_rev != after.membership_rev;
+                before.source != after.source
+                    || before.order_rev != after.order_rev
+                    || (data_changed
+                        && (after.order_rev.is_none()
+                            || !self.query.sort.is_empty()
+                            || self.query.filter.is_some()
+                            || !self.query.group_by.is_empty()
+                            || !self.body.top.is_empty()
+                            || !self.body.bottom.is_empty()
+                            || self.is_tree))
+                    || prev.row_count() != self.row_count()
+                    || self.pin_order_changed(prev)
+                    || self.group_spans().map(GroupSpanIndex::spans_by_depth)
+                        != prev.group_spans().map(GroupSpanIndex::spans_by_depth)
+                    || self.paging_epoch() != prev.paging_epoch()
+                    || !remote_tree_segments_equal(prev, self)
+            });
+        let epoch = previous.map_or(0, Self::view_epoch);
+        self.token.view_epoch = epoch.saturating_add(u64::from(changed || epoch == 0));
+        self.token.view_epoch
     }
 
     pub const fn plan(&self) -> ExecutionPlan {
@@ -562,11 +595,17 @@ impl PreparedView {
         self.row_info(rank, None).map(|info| info.key)
     }
 
-    /// Returns a materialized [`DisplayKey::Data`] for mapped flat or tree views,
-    /// or `None` for zero-copy identity-flat views (where [`crate::geometry::resolve_hit`]
-    /// resolves the row directly via `source.row_at(rank)`).
+    /// A virtual paging slot has an ordinal but never a business identity.
+    pub fn is_flat_placeholder_tail(&self, rank: ViewRank) -> bool {
+        self.query.flat_tail_policy == crate::FlatTailPolicy::Placeholder
+            && self.source_count.exact().is_none()
+            && self.source_ordinal(rank) == Some(self.source_count.known_floor())
+    }
+
+    /// Ordinary identity-flat body slots defer identity resolution to a source lease.
+    /// The synthetic tail always publishes its explicit paging gap.
     pub fn materialized_display_key_at(&self, rank: ViewRank) -> Option<DisplayKey> {
-        (self.source_ordinal(rank).is_none())
+        (self.source_ordinal(rank).is_none() || self.is_flat_placeholder_tail(rank))
             .then(|| self.display_key_at(rank))
             .flatten()
     }
@@ -881,16 +920,23 @@ pub(crate) fn prepare_view_candidate(
     let (rows, direct_matches, has_unknown_filter_matches) = match (topology, plan.tree) {
         (Some(topology), StageExecutor::Local) => {
             if passthrough {
-                prepare_tree(source, topology, &QuerySpec::default(), expansion)?
+                prepare_tree(
+                    source,
+                    topology,
+                    &QuerySpec::default(),
+                    expansion,
+                    query.filter.is_some(),
+                )?
             } else {
-                prepare_tree(source, topology, query, expansion)?
+                prepare_tree(source, topology, query, expansion, false)?
             }
         }
         (Some(topology), StageExecutor::Remote) => (
             PreparedRows::RemoteTree(prepare_remote_tree(
                 topology,
                 expansion.tree,
-                !passthrough && query.filter.is_some(),
+                query.filter.is_some(),
+                query.local_filter_id().is_some(),
                 expansion.remote_budgets,
             )?),
             None,
@@ -1036,6 +1082,7 @@ fn prepare_tree(
     topology: &dyn TreeTopologySource,
     query: &QuerySpec,
     expansion: &mut CandidateExpansion<'_>,
+    remote_filter: bool,
 ) -> Result<CandidateRows, GridError> {
     u32::try_from(topology.occurrence_count().known_floor())
         .map_err(|_| OverflowError::RowCountLimit)?;
@@ -1054,18 +1101,34 @@ fn prepare_tree(
     expansion
         .tree
         .resolve_pending_toggles(&index, matched.as_deref(), query.parent_match_policy);
-    let nodes = flatten_tree(
+    let mut nodes = flatten_tree(
         &index,
         expansion.tree,
         matched.as_deref(),
         query.parent_match_policy,
         sibling_order.as_deref(),
     );
+    // Only local matches influence closure and expansion. Read each remote flag
+    // once, including occurrences hidden behind a collapsed ancestor.
+    let remote_hits = remote_filter.then(|| {
+        (0..index.len() as u32)
+            .map(|slot| {
+                topology.remote_direct_match(index.occurrence(Slot(slot)).expect("valid slot"))
+            })
+            .collect::<Vec<_>>()
+    });
+    if let Some(hits) = &remote_hits {
+        for node in &mut nodes {
+            node.direct_match = hits[node.slot.0 as usize];
+        }
+    }
     let direct: Vec<_> = (0..index.len() as u32)
         .filter(|&slot| {
-            matched
-                .as_ref()
-                .is_none_or(|matched| matched[slot as usize] == TriMatch::True)
+            let index = slot as usize;
+            remote_hits.as_ref().is_none_or(|hits| hits[index])
+                && matched
+                    .as_ref()
+                    .is_none_or(|hits| hits[index] == TriMatch::True)
         })
         .map(|slot| DirectMatch {
             occurrence: index.occurrence(Slot(slot)).expect("valid slot"),

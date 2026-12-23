@@ -181,6 +181,7 @@ pub enum PlanError {
     UnsupportedComparator(u16),
     UnsupportedFilter(CustomFilterId),
     UnsupportedAtomicBatchWrite,
+    ReadFailed,
     IncompleteData,
     DirtyView,
     StaleFrameToken,
@@ -218,6 +219,7 @@ impl fmt::Display for PlanError {
             Self::UnsupportedAtomicBatchWrite => {
                 f.write_str("data source does not advertise atomic batch write capability")
             }
+            Self::ReadFailed => f.write_str("source identity read failed"),
             Self::IncompleteData => f.write_str("operation requires complete data coverage"),
             Self::DirtyView => f.write_str("operation requires preparing the current view"),
             Self::StaleFrameToken => {

@@ -381,7 +381,7 @@ impl TableView {
         if self.groups.interner.node(id).is_none() {
             return false;
         }
-        self.groups.expansion.set_expanded(id, expanded);
+        self.groups.set_expanded(id, expanded);
         true
     }
     pub fn toggle_group_expanded(&mut self, id: GroupId) -> bool {
@@ -394,10 +394,10 @@ impl TableView {
         self.groups.set_group_expansion_paths(entries);
     }
     pub fn clear_group_expansion_override(&mut self, id: GroupId) -> bool {
-        self.groups.expansion.clear_override(id)
+        self.groups.set_expanded(id, true)
     }
     pub fn clear_group_expansion_overrides(&mut self) -> bool {
-        self.groups.expansion.clear_overrides()
+        self.groups.clear_overrides()
     }
     pub fn retain_group_expansion_overrides(
         &mut self,
@@ -409,7 +409,15 @@ impl TableView {
         before - ids.len()
     }
     pub fn set_filter_expr(&mut self, expr: Option<FilterExpr>) -> Option<FilterId> {
-        let filter = expr.map(|expr| (FilterId(self.last_filter_id.saturating_add(1)), expr));
+        let filter = expr.map(|expr| {
+            (
+                crate::layout_state::allocate_filter_id(
+                    &mut self.last_filter_id,
+                    self.query.filter.as_ref().map(|(id, _)| *id),
+                ),
+                expr,
+            )
+        });
         self.set_filter(filter);
         self.query.filter.as_ref().map(|(id, _)| *id)
     }
@@ -450,13 +458,12 @@ impl TableView {
 
     /// Materializes the display view transactionally against a short-lived `&dyn DataSource` lease.
     pub fn prepare(&mut self, source: &dyn DataSource) -> Result<&PreparedView, GridError> {
-        let next_view_epoch = self.view_epoch.saturating_add(1);
         let next_frame_id = self.frame_id.saturating_add(1);
         let epochs = ViewEpochs {
             instance_id: self.instance_id,
             query_epoch: 1,
             paging_epoch: 1,
-            view_epoch: next_view_epoch,
+            view_epoch: self.view_epoch,
             layout_epoch: self.view.columns.layout_epoch(),
             frame_id: next_frame_id,
         };
@@ -464,7 +471,7 @@ impl TableView {
             .prepared
             .as_ref()
             .is_some_and(|view| view.token().source != source.source_id());
-        let mut groups = self.groups.stage(source_changed);
+        let mut groups = self.groups.stage(source.source_id(), source_changed);
         let mut prepared = prepare_view_candidate(
             source,
             &self.query,
@@ -477,6 +484,15 @@ impl TableView {
         )?;
         prepared.reconcile_epochs(self.prepared.as_ref());
         let axis = RowAxis::fixed(prepared.row_count(), self.row_height_subpx)?;
+        let order_dirty = self
+            .prepared
+            .as_ref()
+            .is_none_or(|old| old.query() != &self.query);
+        let next_view_epoch = prepared.reconcile_view_epoch(self.prepared.as_ref(), order_dirty);
+        if source_changed {
+            self.view.viewport.scroll_x = SubPx::ZERO;
+            self.view.viewport.scroll_y = SubPx::ZERO;
+        }
         groups.pending.clear();
         self.groups = groups;
         self.view_epoch = next_view_epoch;

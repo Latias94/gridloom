@@ -81,6 +81,7 @@ pub enum GestureFsm {
     #[default]
     Idle,
     PressingHeader {
+        source: SourceId,
         pointer: PointerId,
         col: ColId,
         display_col: u32,
@@ -107,6 +108,8 @@ pub enum GestureFsm {
         last_x_subpx: i64,
         last_y_subpx: i64,
         auto_scroll_y_per_sec: i64,
+        rem_x_subpx_ms: i64,
+        rem_y_subpx_ms: i64,
         auto_scroll_x_per_sec: i64,
     },
 }
@@ -279,11 +282,19 @@ impl GestureFsm {
                 if let Self::BoxSelecting {
                     last_x_subpx,
                     last_y_subpx,
+                    rem_x_subpx_ms,
+                    rem_y_subpx_ms,
                     auto_scroll_x_per_sec,
                     auto_scroll_y_per_sec,
                     ..
                 } = self
                 {
+                    if speed.0 == 0 {
+                        *rem_x_subpx_ms = 0;
+                    }
+                    if speed.1 == 0 {
+                        *rem_y_subpx_ms = 0;
+                    }
                     *last_x_subpx = x_subpx;
                     *last_y_subpx = y_subpx;
                     *auto_scroll_x_per_sec = speed.0;
@@ -346,13 +357,16 @@ impl GestureFsm {
                 }
             }
             Self::PressingHeader {
+                source,
                 col,
                 display_col,
                 start_x_subpx,
                 additive,
                 ..
             } => {
-                if start_x_subpx.abs_diff(x_subpx) <= 4 * u64::from(SUBPX_PER_PX)
+                if source_allowed
+                    && source == ctx.token.source
+                    && start_x_subpx.abs_diff(x_subpx) <= 4 * u64::from(SUBPX_PER_PX)
                     && matches!(ctx.hit, HitHint::Header { col_id, display_col: hit_col, .. } if col_id == col && hit_col == display_col)
                 {
                     staged.push(Effect::ToggleSort {
@@ -415,6 +429,8 @@ impl GestureFsm {
             direction,
             last_x_subpx,
             last_y_subpx,
+            rem_x_subpx_ms,
+            rem_y_subpx_ms,
             auto_scroll_x_per_sec,
             auto_scroll_y_per_sec,
             ..
@@ -441,19 +457,27 @@ impl GestureFsm {
         let (vx, vy) = auto_scroll_speed(last_x_subpx, last_y_subpx, step.ctx);
         let mut staged = StagedEffects::from([]);
         let mut dirty = DirtyFlags::NONE;
+        let integrate = |speed: i64, remainder: i64| {
+            if speed == 0 {
+                return (0, 0);
+            }
+            let total = i128::from(remainder) + i128::from(speed) * i128::from(dt_ms);
+            let delta = (total / 1000).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+            (delta as i64, (total % 1000) as i64)
+        };
+        let (horizontal, next_x) = integrate(vx, rem_x_subpx_ms);
+        let (vertical, next_y) = integrate(vy, rem_y_subpx_ms);
         let position = if (vx, vy) == (0, 0) {
             staged.push(Effect::RequestTick(false));
             None
         } else {
-            let delta = |v: i64| {
-                (i128::from(v) * i128::from(dt_ms) / 1000)
-                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-            };
-            staged.push(Effect::ScrollBy {
-                dx_subpx: delta(vx),
-                dy_subpx: delta(vy),
-            });
-            dirty |= DirtyFlags::GEOMETRY;
+            if horizontal != 0 || vertical != 0 {
+                staged.push(Effect::ScrollBy {
+                    dx_subpx: horizontal,
+                    dy_subpx: vertical,
+                });
+                dirty |= DirtyFlags::GEOMETRY;
+            }
             step.ctx.cell_position()
         };
         if position.is_some() {
@@ -463,9 +487,13 @@ impl GestureFsm {
         if let Self::BoxSelecting {
             auto_scroll_x_per_sec,
             auto_scroll_y_per_sec,
+            rem_x_subpx_ms,
+            rem_y_subpx_ms,
             ..
         } = self
         {
+            *rem_x_subpx_ms = next_x;
+            *rem_y_subpx_ms = next_y;
             *auto_scroll_x_per_sec = vx;
             *auto_scroll_y_per_sec = vy;
         }

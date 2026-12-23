@@ -360,6 +360,62 @@ impl<T> Read<T> {
     }
 }
 
+/// Missing entries in an incomplete lease may have been evicted, not deleted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityPresence {
+    Present,
+    Absent,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IdentityProbe {
+    Row(RowId),
+    Target(crate::MeasureTarget),
+}
+
+pub(crate) fn identity_presence(
+    source: &dyn DataSource,
+    groups: &crate::group::GroupInterner,
+    probe: IdentityProbe,
+) -> Result<IdentityPresence, crate::PlanError> {
+    use IdentityPresence::{Absent, Present, Unknown};
+    fn classify<T: Copy>(
+        read: Read<T>,
+        complete: bool,
+    ) -> Result<IdentityPresence, crate::PlanError> {
+        match read {
+            Read::Value(_) => Ok(Present),
+            Read::Failed(_) => Err(crate::PlanError::ReadFailed),
+            Read::Missing => Ok(if complete { Absent } else { Unknown }),
+        }
+    }
+    let row = match probe {
+        IdentityProbe::Row(row) => row,
+        IdentityProbe::Target(crate::MeasureTarget::Data(occ)) => {
+            if let Some(tree) = source.topology() {
+                return classify(tree.node(occ), tree.is_complete());
+            }
+            RowId(occ.0)
+        }
+        IdentityProbe::Target(crate::MeasureTarget::Group(id)) => {
+            return Ok(if groups.node(id).is_some() {
+                Present
+            } else {
+                Absent
+            });
+        }
+        IdentityProbe::Target(crate::MeasureTarget::Summary(_)) => return Ok(Present),
+    };
+    if source.locate_row(row).is_some() {
+        return Ok(Present);
+    }
+    classify(
+        source.record_version(row),
+        source.capabilities().coverage == DataCoverage::Complete,
+    )
+}
+
 /// Cardinality knowledge declared by a data source or tree branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Count {

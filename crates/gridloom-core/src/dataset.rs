@@ -26,11 +26,10 @@ use crate::id::{
 };
 use crate::pipeline::{
     CandidateExpansion, PinnedRowSpec, PreparedView, ViewEpochs, prepare_view_candidate,
-    remote_tree_segments_equal,
 };
 use crate::plan::{PageRequestTracker, QuerySpec};
 use crate::selection::FocusTarget;
-use crate::source::{DataSource, SourceCapabilities, TreeTopologySource};
+use crate::source::{DataSource, SourceCapabilities};
 use crate::units::{SubPx, VerticalBand};
 
 pub(crate) const DEFAULT_PAGE_IN_FLIGHT: usize = 16;
@@ -453,39 +452,7 @@ impl BoundDataset {
     ) -> Result<PreparedCandidate, GridError> {
         let incoming_source = source.source_id();
         let source_changed = self.is_source_switch(incoming_source);
-        let topo_rev = source
-            .topology()
-            .map_or(0, TreeTopologySource::topology_revision);
         let previous = self.prepared();
-        let prev_view_epoch = self.view_epoch();
-        let incoming_order_rev = source.order_revision();
-        let data_changed = previous.is_none_or(|view| {
-            let token = view.token();
-            token.data_rev != source.revision()
-                || token.topology_rev != topo_rev
-                || token.semantic_rev != source.semantic_revision()
-                || token.membership_rev != source.membership_revision()
-        });
-        let order_rev_changed = previous.is_none_or(|view| {
-            view.token().order_rev != incoming_order_rev
-                || (incoming_order_rev.is_none() && data_changed)
-        });
-        let order_may_change = source_changed
-            || ctx.order_dirty
-            || order_rev_changed
-            || (data_changed
-                && (!ctx.query.sort.is_empty()
-                    || ctx.query.filter.is_some()
-                    || !ctx.query.group_by.is_empty()
-                    || ctx.pinned_rows.iter().any(|pins| !pins.is_empty())
-                    || source.topology().is_some()));
-
-        let next_view_epoch = if order_may_change || prev_view_epoch == 0 {
-            prev_view_epoch.saturating_add(1)
-        } else {
-            prev_view_epoch
-        };
-
         let mut prepared = prepare_view_candidate(
             source,
             ctx.query,
@@ -493,7 +460,7 @@ impl BoundDataset {
                 instance_id: ctx.instance_id,
                 query_epoch: 1,
                 paging_epoch: 1,
-                view_epoch: next_view_epoch,
+                view_epoch: self.view_epoch(),
                 layout_epoch: ctx.layout_epoch,
                 frame_id: ctx.next_frame_id,
             },
@@ -501,16 +468,7 @@ impl BoundDataset {
         )?;
         prepared.reconcile_epochs(previous);
         prepared.install_pins(source, ctx.pinned_rows[0], ctx.pinned_rows[1])?;
-        let row_count = prepared.row_count();
-        let visible_order_changed = next_view_epoch == prev_view_epoch
-            && previous.is_some_and(|prev| {
-                prev.row_count() != row_count
-                    || prepared.pin_order_changed(prev)
-                    || prepared.paging_epoch() != prev.paging_epoch()
-                    || !remote_tree_segments_equal(prev, &prepared)
-            });
-        let final_view_epoch = next_view_epoch.saturating_add(u64::from(visible_order_changed));
-        prepared.set_view_epoch(final_view_epoch);
+        let final_view_epoch = prepared.reconcile_view_epoch(previous, ctx.order_dirty);
 
         let default_h = self.default_row_height_subpx();
         let (row_axis, pinned_axes, height_ranks) = if source_changed {

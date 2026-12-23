@@ -6,9 +6,7 @@ use super::{
 use crate::{Read, SubtreeSelectionScope, TreeDisclosureMetrics, tree_disclosure_rect};
 use alloc::collections::BTreeSet;
 
-fn row_present(source: &dyn DataSource, row: RowId) -> bool {
-    source.locate_row(row).is_some() || matches!(source.record_version(row), Read::Value(_))
-}
+use crate::source::{IdentityPresence, IdentityProbe, identity_presence};
 
 impl GridEngine {
     /// Sets logical focus directly without bypassing engine interaction invariants.
@@ -228,7 +226,7 @@ impl GridEngine {
         {
             return false;
         }
-        self.interaction.selection.ranges.extend(
+        self.interaction.extend_navigation_range(
             (
                 self.dataset.view_epoch(),
                 self.view.columns.col_order_epoch(),
@@ -299,7 +297,8 @@ impl GridEngine {
             return Ok(false);
         };
         view.validate_lease(source)?;
-        let present = row_present(source, row);
+        let present = identity_presence(source, &self.groups.interner, IdentityProbe::Row(row))?
+            == IdentityPresence::Present;
         if selected && !present {
             return Ok(false);
         }
@@ -390,26 +389,46 @@ impl GridEngine {
             return Ok(0);
         };
         view.validate_lease(source)?;
-        let tree = source.topology();
-        let keep = |occ: &OccurrenceId| {
-            tree.map_or_else(
-                || row_present(source, RowId(occ.0)),
-                |tree| matches!(tree.node(*occ), Read::Value(_)),
-            )
+        let absent = |probe| {
+            identity_presence(source, &self.groups.interner, probe)
+                .map(|p| p == IdentityPresence::Absent)
+        };
+        let s = &self.interaction.selection;
+        let mut rows = BTreeSet::new();
+        let mut occurrences = BTreeSet::new();
+        for &row in s
+            .selected_rows
+            .iter()
+            .chain(s.all_matching.iter().flat_map(|all| &all.exclusions))
+        {
+            if absent(IdentityProbe::Row(row))? {
+                rows.insert(row);
+            }
+        }
+        for &occ in &s.selected_occurrences {
+            if absent(IdentityProbe::Target(occ.into()))? {
+                occurrences.insert(occ);
+            }
+        }
+        let clear_focus = match s.focus.display_key() {
+            Some(DisplayKey::Data(occ)) => absent(IdentityProbe::Target(occ.into()))?,
+            Some(DisplayKey::Group(id)) => {
+                absent(IdentityProbe::Target(crate::MeasureTarget::Group(id)))?
+            }
+            _ => false,
         };
         let s = &mut self.interaction.selection;
-        let mut retired = s.selected_rows.len() + s.selected_occurrences.len();
-        s.selected_rows.retain(|row| row_present(source, *row));
-        s.selected_occurrences.retain(keep);
-        retired -= s.selected_rows.len() + s.selected_occurrences.len();
-        if let Some(all) = &mut s.all_matching {
-            let n = all.exclusions.len();
-            all.exclusions.retain(|row| row_present(source, *row));
-            retired += n - all.exclusions.len();
+        let mut retired = occurrences.len();
+        for occ in occurrences {
+            s.selected_occurrences.remove(&occ);
         }
-        if let Some(DisplayKey::Data(occ)) = s.focus.display_key()
-            && !keep(&occ)
-        {
+        for row in rows {
+            retired += usize::from(s.selected_rows.remove(&row));
+            if let Some(all) = &mut s.all_matching {
+                retired += usize::from(all.exclusions.remove(&row));
+            }
+        }
+        if clear_focus {
             self.set_focus(FocusTarget::None);
         }
         Ok(retired)
@@ -749,7 +768,7 @@ impl GridEngine {
         };
         let focus = match info.key {
             DisplayKey::Gap { .. } => return Ok(false),
-            DisplayKey::Group(_) => FocusTarget::Row(info.key),
+
             key => FocusTarget::Cell {
                 key,
                 col: cols.cols[index].col_id,

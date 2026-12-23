@@ -161,17 +161,30 @@ impl GridViewSnapshot<'_> {
         let (left, right) = self.center_clip_subpx();
         let width = self.pane_clips_subpx[2].1;
         let x = local_x.clamp(0, width);
+        let left_w = self.pane_clips_subpx[0].1.max(0) as u64;
+        let right_w = (width - self.pane_clips_subpx[2].0).max(0) as u64;
+        let center_w = self
+            .content_size
+            .0
+            .0
+            .saturating_sub(left_w)
+            .saturating_sub(right_w);
+        let center_end = left_w.saturating_add(center_w);
         let global_x = if x < left {
             x as u64
         } else if x >= right {
-            self.content_size.0.0.saturating_sub((width - x) as u64)
+            center_end.saturating_add(((x - right) as u64).min(right_w))
         } else {
             let offset = if self.direction == LayoutDirection::Rtl {
                 right - 1 - x
             } else {
                 x - left
             };
-            self.scroll.0.0.saturating_add((left + offset) as u64)
+            self.scroll
+                .0
+                .0
+                .saturating_add((left + offset) as u64)
+                .min(center_end)
         };
         let (top, bottom) = self.body_clip_y_subpx;
         let y = local_y.clamp(top + self.sticky_inset_subpx, bottom) - top;

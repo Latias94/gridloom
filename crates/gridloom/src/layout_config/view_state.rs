@@ -1,7 +1,6 @@
 use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 use gridloom_core::{
     FieldId, GridEngine, GridError, GroupValue, OccurrenceId, PlanError, SourceId, SubPx,
-    TreeExpansionState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -118,14 +117,6 @@ pub fn apply_view_state(
             }
             .into());
         }
-        engine.set_tree_base_overrides(overrides);
-    } else {
-        let mut tree = TreeExpansionState::new(engine.tree_expand_depth())
-            .with_filter_expand_policy(engine.filter_expand_policy());
-        for (occ, expanded) in overrides {
-            tree.set_expanded(occ, expanded);
-        }
-        engine.set_tree_expansion_for_source(source, tree);
     }
     let paths = state.collapsed_group_paths.iter().map(|path| {
         path.iter()
@@ -138,5 +129,6 @@ pub fn apply_view_state(
         SubPx(state.scroll_x_subpx),
         SubPx(state.scroll_y_subpx),
     );
+    engine.restore_tree_base_for_source(source, overrides);
     Ok(())
 }

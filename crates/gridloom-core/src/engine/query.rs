@@ -34,10 +34,10 @@ impl core::ops::BitOrAssign for PrepareDirty {
         self.0 |= rhs.0;
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct SavedPosition {
     scroll: Option<(SubPx, SubPx)>,
-    paths: alloc::collections::BTreeMap<crate::group::GroupPath, bool>,
+    base: Option<Vec<(OccurrenceId, bool)>>,
 }
 
 impl GridEngine {
@@ -46,8 +46,9 @@ impl GridEngine {
         &mut self,
         entries: impl IntoIterator<Item = (OccurrenceId, bool)>,
     ) {
-        self.tree_expansion.replace_base_overrides(entries);
-        self.dirty |= PrepareDirty::POLICY;
+        if self.tree_expansion.replace_base_overrides(entries) {
+            self.dirty |= PrepareDirty::POLICY;
+        }
     }
 
     /// Restores collapsed paths and absolute scroll for one source. Retry the offsets
@@ -59,16 +60,25 @@ impl GridEngine {
         x: SubPx,
         y: SubPx,
     ) {
-        let saved = SavedPosition {
-            scroll: Some((x, y)),
-            paths: paths.into_iter().map(|path| (path, false)).collect(),
-        };
-        if self.prepared().is_some_and(|p| p.token().source == source) {
+        if self.dataset.source_id() == Some(source) {
             self.clear_group_expansion_overrides();
-            self.groups.pending.clear();
             self.scroll_to(x, y, crate::AnchorMode::Anchor);
         }
-        self.staged_positions.insert(source, saved);
+        self.groups.stage_paths(source, paths);
+        self.staged_positions.entry(source).or_default().scroll = Some((x, y));
+    }
+
+    /// Restore only base disclosure intent, inheriting portable policy at prepare time.
+    pub fn restore_tree_base_for_source(
+        &mut self,
+        source: SourceId,
+        entries: impl IntoIterator<Item = (OccurrenceId, bool)>,
+    ) {
+        let base: Vec<_> = entries.into_iter().collect();
+        if self.dataset.source_id() == Some(source) {
+            self.set_tree_base_overrides(base.iter().copied());
+        }
+        self.staged_positions.entry(source).or_default().base = Some(base);
     }
 
     pub(super) fn cancel_saved_scroll(&mut self) {
@@ -110,7 +120,15 @@ impl GridEngine {
         }
     }
     pub fn set_filter_expr(&mut self, expr: Option<FilterExpr>) -> Option<FilterId> {
-        let filter = expr.map(|expr| (FilterId(self.last_filter_id.saturating_add(1)), expr));
+        let filter = expr.map(|expr| {
+            (
+                crate::layout_state::allocate_filter_id(
+                    &mut self.last_filter_id,
+                    self.query.filter.as_ref().map(|(id, _)| *id),
+                ),
+                expr,
+            )
+        });
         self.set_filter(filter);
         self.query.filter.as_ref().map(|(id, _)| *id)
     }
@@ -118,11 +136,6 @@ impl GridEngine {
         &mut self,
         entries: impl IntoIterator<Item = (Vec<(FieldId, GroupValue)>, bool)>,
     ) {
-        if let Some(view) = self.dataset.prepared()
-            && let Some(saved) = self.staged_positions.get_mut(&view.token().source)
-        {
-            saved.paths.clear();
-        }
         self.groups.set_group_expansion_paths(entries);
         if !self.groups.pending.is_empty() {
             self.dirty |= PrepareDirty::ORDER;
@@ -284,7 +297,7 @@ impl GridEngine {
         if self.groups.interner.node(id).is_none() {
             return false;
         }
-        if self.groups.expansion.set_expanded(id, expanded) {
+        if self.groups.set_expanded(id, expanded) {
             self.dirty |= PrepareDirty::ORDER;
         }
         true
@@ -296,7 +309,7 @@ impl GridEngine {
 
     /// Restores one group to its default expanded state on the next prepare.
     pub fn clear_group_expansion_override(&mut self, id: GroupId) -> bool {
-        let changed = self.groups.expansion.clear_override(id);
+        let changed = self.groups.set_expanded(id, true);
         if changed {
             self.dirty |= PrepareDirty::ORDER;
         }
@@ -305,7 +318,7 @@ impl GridEngine {
 
     /// Restores all groups to their default expanded state on the next prepare.
     pub fn clear_group_expansion_overrides(&mut self) -> bool {
-        let changed = self.groups.expansion.clear_overrides();
+        let changed = self.groups.clear_overrides();
         if changed {
             self.dirty |= PrepareDirty::ORDER;
         }
@@ -503,14 +516,18 @@ impl GridEngine {
             } else {
                 self.tree_expansion.clone()
             };
-        let mut groups = self.groups.stage(source_changed);
         let id = source.source_id();
-        if let Some(saved) = self.staged_positions.get(&id)
-            && !saved.paths.is_empty()
-        {
-            groups.set_group_expansion_paths(saved.paths.clone());
-        }
+        let base_changed = self.dataset.source_id() != Some(id)
+            && self
+                .staged_positions
+                .get(&id)
+                .and_then(|saved| saved.base.as_ref())
+                .is_some_and(|base| {
+                    candidate_expansion.replace_base_overrides(base.iter().copied())
+                });
+        let mut groups = self.groups.stage(id, source_changed);
         let order_dirty = self.dirty.affects_order()
+            || base_changed
             || self.staged_trees.contains_key(&id)
             || !groups.pending.is_empty();
         let pins = self.pins.candidate(id, source_changed);
@@ -540,6 +557,9 @@ impl GridEngine {
             self.view
                 .columns
                 .discard_preview_on_source_switch(self.interaction.next_resize_id());
+            self.driving_signature = self
+                .driving_signature
+                .map(|_| self.height_driving_width_signature());
             self.view.viewport.scroll_x = SubPx::ZERO;
             self.view.viewport.scroll_y = SubPx::ZERO;
         }

@@ -282,7 +282,9 @@ fn resolve_hit_in_scope(
             && identity_mode == RowIdentityMode::IdentityFlat
             && source.topology().is_none() =>
         {
-            source_ordinal.and_then(|ordinal| source.row_at(ordinal).value())
+            source_ordinal
+                .filter(|&ordinal| ordinal < source.count().known_floor())
+                .and_then(|ordinal| source.row_at(ordinal).value())
         }
         Some(DisplayKey::Group(_) | DisplayKey::Summary(_) | DisplayKey::Gap { .. }) | None => None,
     };

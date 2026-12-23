@@ -157,6 +157,7 @@ struct ResizePreviewState {
     col_id: ColId,
     width_subpx: u32,
     saved_scroll_x: SubPx,
+    anchor: Option<(ColId, u64)>,
     solved_columns: SolvedColumns,
     compiled_headers: CompiledHeaders,
     order_diverged: bool,
@@ -172,7 +173,7 @@ pub enum HorizontalAnchorMode {
     KeepLeadingCenterColumn,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ViewportLayoutKernel {
     pub(crate) columns: ColumnLayoutState,
     pub(crate) viewport: Viewport,
@@ -233,6 +234,42 @@ impl ViewportLayoutKernel {
         let start = cols.edges[index] - cols.left_width.0;
         let offset = intra.min(u64::from(col.width_subpx.saturating_sub(1)));
         Some(SubPx(start + offset))
+    }
+
+    fn resize_anchor(&self) -> Option<(ColId, u64)> {
+        self.columns
+            .preview
+            .as_ref()
+            .map_or_else(|| self.capture_horizontal_anchor(), |p| p.anchor)
+    }
+
+    pub(crate) fn preview_width(
+        &mut self,
+        col: ColId,
+        width: u32,
+        id: Option<u64>,
+    ) -> Result<bool, GridError> {
+        self.columns.preview_width(
+            col,
+            width,
+            self.viewport.width_subpx,
+            self.viewport.scroll_x,
+            self.resize_anchor(),
+            id,
+        )
+    }
+
+    pub(crate) fn commit_resize(
+        &mut self,
+        col: ColId,
+        width: u32,
+        id: u64,
+    ) -> Result<Option<LayoutMutation>, GridError> {
+        let anchor = self.resize_anchor();
+        let mutation =
+            self.columns
+                .commit_resize_drag(col, width, id, self.viewport.width_subpx)?;
+        Ok(mutation.map(|m| self.restore_anchor(anchor, m)))
     }
 
     pub(crate) fn mutate_columns(
@@ -380,7 +417,7 @@ pub(crate) struct LayoutMutation {
 }
 
 /// Single-authority column schema, width override, live preview, and header state machine.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ColumnLayoutState {
     columns: Vec<ColumnDef>,
     header_groups: Vec<ColumnGroup>,
@@ -629,6 +666,7 @@ impl ColumnLayoutState {
         width_subpx: u32,
         viewport_width_subpx: u32,
         current_scroll_x: SubPx,
+        anchor: Option<(ColId, u64)>,
         gesture_id: Option<u64>,
     ) -> Result<bool, GridError> {
         if gesture_id.is_some_and(|id| id != 0 && id < self.min_valid_gesture_id(col_id)) {
@@ -649,6 +687,7 @@ impl ColumnLayoutState {
             col_id,
             width_subpx,
             saved_scroll_x,
+            anchor,
             solved_columns: solved,
             compiled_headers: compiled,
             order_diverged,
@@ -834,6 +873,7 @@ impl ColumnLayoutState {
                 col_id: prev_col,
                 width_subpx: prev_width,
                 saved_scroll_x,
+                anchor: prev.anchor,
                 solved_columns: prev_solved,
                 compiled_headers: prev_headers,
                 order_diverged,
@@ -898,6 +938,7 @@ impl ColumnLayoutState {
                 col_id: prev_col,
                 width_subpx: prev_width,
                 saved_scroll_x,
+                anchor: prev.anchor,
                 solved_columns: prev_solved,
                 compiled_headers: prev_headers,
                 order_diverged,
@@ -1079,4 +1120,18 @@ pub(crate) fn ensure_columns_edit_compatible(
         return Err(GridError::ActiveEditConflict);
     }
     Ok(())
+}
+
+/// Allocate a nonzero filter identity distinct from the active external ID.
+pub(crate) fn allocate_filter_id(
+    last: &mut u64,
+    current: Option<crate::FilterId>,
+) -> crate::FilterId {
+    loop {
+        *last = last.wrapping_add(1).max(1);
+        let candidate = crate::FilterId(*last);
+        if Some(candidate) != current {
+            return candidate;
+        }
+    }
 }

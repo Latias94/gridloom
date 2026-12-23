@@ -306,4 +306,150 @@ mod snapshots {
             assert_eq!(capture_view_state(&target).unwrap(), saved);
         }
     }
+
+    struct Huge(u64);
+    impl DataSource for Huge {
+        fn source_id(&self) -> SourceId {
+            SourceId(1)
+        }
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::local_complete()
+        }
+        fn count(&self) -> Count {
+            Count::Exact(self.0)
+        }
+        fn row_at(&self, i: u64) -> Read<RowId> {
+            Read::Value(RowId(i + 1))
+        }
+        fn locate_row(&self, row: RowId) -> Option<u64> {
+            row.0.checked_sub(1)
+        }
+        fn record_version(&self, _: RowId) -> Read<RecordVersion> {
+            Read::Value(RecordVersion(1))
+        }
+        fn cell(&self, _: RowId, _: FieldId) -> Read<CellValue<'_>> {
+            Read::Missing
+        }
+    }
+
+    #[test]
+    fn layout_validates_final_sparse_extent_before_publishing_any_preferences() {
+        let data = Huge(1 << 63);
+        let mut defs = columns();
+        defs[0].flags = ColumnFlags::HEIGHT_DRIVING;
+        let mut g = GridEngine::new(defs, 1)
+            .unwrap()
+            .with_auto_invalidate_height_driving(true);
+        g.prepare(&data, &mut EffectQueue::new(8)).unwrap();
+        g.set_row_height_override_with_source(&data, OccurrenceId(1), 1)
+            .unwrap();
+        let mut saved = layout();
+        saved
+            .presentation
+            .as_mut()
+            .unwrap()
+            .default_row_height_subpx = Some(2);
+        g.set_row_height_override_with_source(&data, OccurrenceId(2), 3)
+            .unwrap();
+        let before = format!("{g:?}");
+        assert_eq!(
+            apply_layout(&mut g, &saved),
+            Err(GridError::Overflow(
+                gridloom_core::OverflowError::TotalExtentOverflow
+            ))
+        );
+        assert_eq!(format!("{g:?}"), before);
+        g.clear_row_height_override_with_source(&data, OccurrenceId(2))
+            .unwrap();
+        apply_layout(&mut g, &saved).unwrap();
+        assert_eq!(g.row_axis().total_extent(), SubPx(u64::MAX));
+        assert_eq!(capture_layout(&g), saved);
+    }
+
+    #[test]
+    fn snapshot_with_fitting_uniform_extent_can_still_overflow_after_overrides() {
+        let data = Huge(u64::MAX / 2);
+        let mut g = GridEngine::new(columns(), 1).unwrap();
+        g.prepare(&data, &mut EffectQueue::new(8)).unwrap();
+        g.set_row_height_override_with_source(&data, OccurrenceId(1), 4)
+            .unwrap();
+        let mut saved = layout();
+        saved
+            .presentation
+            .as_mut()
+            .unwrap()
+            .default_row_height_subpx = Some(2);
+        let before = format!("{g:?}");
+        assert_eq!(
+            apply_layout(&mut g, &saved),
+            Err(GridError::Overflow(
+                gridloom_core::OverflowError::TotalExtentOverflow
+            ))
+        );
+        assert_eq!(format!("{g:?}"), before);
+    }
+
+    #[test]
+    fn bound_snapshot_survives_detour_and_combines_with_latest_tree_policy() {
+        let rows = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4];
+        let a = SliceSource::new(SourceId(1), 1, &rows, |v, _| CellValue::Int(*v));
+        let b = SliceSource::new(SourceId(2), 1, &rows, |v, _| CellValue::Int(*v));
+        for bound in [true, false] {
+            let mut g = grouped();
+            let mut q = EffectQueue::new(16);
+            if bound {
+                g.prepare(&a, &mut q).unwrap();
+            }
+            let saved = ViewStateSnapshot {
+                version: VIEW_STATE_SNAPSHOT_VERSION,
+                source_id: 1,
+                scroll_x_subpx: 121,
+                scroll_y_subpx: 1900,
+                collapsed_group_paths: vec![vec![(0, SerializedGroupValue::Int(0))]],
+                tree_expansion_overrides: vec![(7, false), (8, true)],
+            };
+            apply_view_state(&mut g, &saved).unwrap();
+            let mut portable = capture_layout(&g);
+            portable.tree = layout().tree;
+            apply_layout(&mut g, &portable).unwrap();
+            if bound {
+                g.prepare(&b, &mut q).unwrap();
+                let other = capture_view_state(&g).unwrap();
+                assert!(
+                    other.collapsed_group_paths.is_empty()
+                        && other.tree_expansion_overrides.is_empty()
+                );
+                assert_eq!((other.scroll_x_subpx, other.scroll_y_subpx), (0, 0));
+            }
+            g.prepare(&a, &mut q).unwrap();
+            assert_eq!(capture_view_state(&g).unwrap(), saved);
+            assert_eq!(g.tree_expand_depth(), ExpandDepth::Levels(3));
+            assert_eq!(
+                g.filter_expand_policy(),
+                FilterExpandPolicy::PreserveExpansion
+            );
+        }
+    }
+    #[test]
+    fn reapplying_flat_view_state_preserves_epoch_and_visual_range() {
+        let rows = [1, 2, 3, 4];
+        let s = SliceSource::new(SourceId(1), 1, &rows, |v, _| CellValue::Int(*v));
+        let mut g = engine();
+        let mut q = EffectQueue::new(8);
+        g.prepare(&s, &mut q).unwrap();
+        assert!(g.begin_selection_range(1, 0, false));
+        assert!(g.extend_selection_range(3, 2));
+        let epoch = g.epochs().view_epoch;
+        let selection = g.interaction().selection.clone();
+        let state = capture_view_state(&g).unwrap();
+        for _ in 0..2 {
+            apply_view_state(&mut g, &state).unwrap();
+            g.prepare(&s, &mut q).unwrap();
+            assert_eq!(g.epochs().view_epoch, epoch);
+            assert_eq!(g.interaction().selection, selection);
+        }
+    }
 }

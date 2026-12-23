@@ -140,9 +140,23 @@ impl RowMeasurementStore {
             .and_then(|slot| slot.value.map(|m| m.height_subpx))
     }
 
+    pub(crate) fn clear_measurements(&mut self) -> usize {
+        let count = self.measured.len();
+        self.measured.clear();
+        count
+    }
+
     pub(crate) fn active_heights_for(
         &self,
         source: SourceId,
+    ) -> impl Iterator<Item = (MeasureTarget, u32)> + '_ {
+        self.effective_heights(source, true)
+    }
+
+    pub(crate) fn effective_heights(
+        &self,
+        source: SourceId,
+        include_measurements: bool,
     ) -> impl Iterator<Item = (MeasureTarget, u32)> + '_ {
         let overrides = self
             .override_height
@@ -158,7 +172,12 @@ impl RowMeasurementStore {
             (slot.key.source == source && self.override_height_for_source(source, target).is_none())
                 .then_some((target, value.height_subpx))
         });
-        overrides.chain(measured)
+        overrides.chain(
+            include_measurements
+                .then_some(measured)
+                .into_iter()
+                .flatten(),
+        )
     }
 
     pub fn set_override(

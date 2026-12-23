@@ -33,12 +33,33 @@ impl GridEngine {
         }
         let explicit_scroll_x = viewport.scroll_x != self.view.viewport.scroll_x;
         let explicit_scroll_y = viewport.scroll_y != self.view.viewport.scroll_y;
-        let mutation = self.view.update_viewport(viewport)?;
+        // Scroll, DPI and vertical geometry cannot change the solved columns or
+        // cancel a preview. Keep this per-frame path allocation-free.
+        if viewport.width_subpx == self.view.viewport.width_subpx
+            && viewport.direction == self.view.viewport.direction
+        {
+            self.view.update_viewport(viewport)?;
+            self.view.vertical = self
+                .view
+                .vertical_layout(viewport.height_subpx, self.dataset.pinned_extents());
+            self.clamp_scroll();
+            self.frame_id = self.frame_id.saturating_add(1);
+        } else {
+            let mut next = self.view.clone();
+            let mutation = next.update_viewport(viewport)?;
+            self.commit_layout(
+                next,
+                mutation,
+                super::LayoutOptions {
+                    source,
+                    explicit_y: explicit_scroll_y,
+                    ..super::LayoutOptions::default()
+                },
+            )?;
+        }
         if explicit_scroll_y || explicit_scroll_x {
             self.cancel_saved_scroll();
         }
-        self.finish_layout_mutation(mutation);
-        self.invalidate_driving_widths_with_lease(source)?;
         if explicit_scroll_y {
             self.dataset.clear_pending_height_anchor();
         }

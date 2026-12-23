@@ -129,7 +129,25 @@ impl InteractionState {
         Ok(dirty)
     }
 
+    pub(crate) fn extend_navigation_range(
+        &mut self,
+        order: (u64, u64, LayoutDirection),
+        row: u64,
+        col: u32,
+    ) -> bool {
+        if !self.selection.ranges.extend(order, row, col) {
+            return false;
+        }
+        if self.pending_nav_focus.is_some() {
+            self.pending_nav_focus = Some(PendingFocus { order, row, col });
+        }
+        true
+    }
+
     fn activate_focus(&mut self, step: &mut ReduceStep<'_>) -> Result<DirtyFlags, CapacityError> {
+        if !self.allows_source(step.ctx.token.source) {
+            return Ok(DirtyFlags::NONE);
+        }
         if matches!(step.ctx.hit, HitHint::GroupHeader { .. }) {
             return self.activate_group(step);
         }
@@ -155,9 +173,6 @@ impl InteractionState {
                 .into(),
             ),
             FocusTarget::Row(key) | FocusTarget::Cell { key, .. } if key.is_writable() => {
-                if !self.allows_source(step.ctx.token.source) {
-                    return Ok(DirtyFlags::NONE);
-                }
                 let HitHint::Cell {
                     key: hit_key,
                     row: Some(row),
@@ -179,9 +194,6 @@ impl InteractionState {
                 Ok(dirty)
             }
             FocusTarget::None if self.has_pending_nav_focus() => {
-                if !self.allows_source(step.ctx.token.source) {
-                    return Ok(DirtyFlags::NONE);
-                }
                 let HitHint::Cell {
                     key,
                     row: Some(row),
@@ -344,6 +356,9 @@ impl InteractionState {
             &mut self.selection,
             DirtyFlags::SELECTION | DirtyFlags::FOCUS,
             [Effect::EnsureCellVisible {
+                source: ctx.token.source,
+                view_epoch: ctx.token.view_epoch,
+                col_order_epoch: ctx.col_order_epoch,
                 rank: crate::ViewRank(row),
                 visual_col: col,
             }]

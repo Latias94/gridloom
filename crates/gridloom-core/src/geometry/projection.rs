@@ -834,7 +834,7 @@ pub fn project_into_with_view_and_selections<'b>(
         if let Some(view) = prepared {
             for row in rows {
                 row.source_ordinal = view.source_ordinal(row.rank);
-                if row.source_ordinal.is_none()
+                if (row.source_ordinal.is_none() || view.is_flat_placeholder_tail(row.rank))
                     && let Some(info) = view.row_info(row.rank, None)
                 {
                     row.key = Some(info.key);

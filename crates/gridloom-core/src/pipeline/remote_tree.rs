@@ -280,6 +280,7 @@ pub(super) fn prepare_remote_tree(
     topology: &dyn TreeTopologySource,
     expansion: &mut TreeExpansionState,
     filtering: bool,
+    expand_filter_paths: bool,
     budgets: RemoteTreeBudgets,
 ) -> Result<RemoteTreeRows, GridError> {
     let index = ResidentIndex::build(topology, filtering, budgets.max_segments)?;
@@ -319,7 +320,7 @@ pub(super) fn prepare_remote_tree(
             node.occurrence,
             u32::from(depth),
             has_resident_child || child_count.known_floor() > 0,
-            filtering,
+            expand_filter_paths,
         ) && has_children;
         rows.push(
             RemoteTreeSegment::Node(VisibleTreeNode {

@@ -524,7 +524,6 @@ impl LayoutSnapshot {
         &self,
         columns: &[ColumnDef],
         query: &QuerySpec,
-        row_count: u64,
     ) -> Result<(ColumnLayoutPatch, QuerySpec), GridError> {
         if self.version != LAYOUT_SNAPSHOT_VERSION {
             return Err(GridError::InvalidInput);
@@ -532,11 +531,8 @@ impl LayoutSnapshot {
         if self.group_by.len() > MAX_GROUP_DEPTH {
             return Err(gridloom_core::PlanError::GroupDepthLimit.into());
         }
-        if let Some(height) = self.presentation.and_then(|p| p.default_row_height_subpx) {
-            if height == 0 {
-                return Err(GridError::InvalidInput);
-            }
-            gridloom_core::RowAxis::fixed(row_count, height)?;
+        if self.presentation.and_then(|p| p.default_row_height_subpx) == Some(0) {
+            return Err(GridError::InvalidInput);
         }
         let existing: BTreeSet<_> = columns.iter().map(|c| c.id).collect();
         let mut seen = BTreeSet::new();
@@ -590,13 +586,14 @@ impl LayoutSnapshot {
 /// Validates all entries before applying known columns in one transaction.
 /// A conflicting edit leaves the query and presentation untouched.
 pub fn apply_layout(engine: &mut GridEngine, snapshot: &LayoutSnapshot) -> Result<(), GridError> {
-    let (patch, query) =
-        snapshot.validate(engine.columns(), engine.query(), engine.row_axis().len())?;
-    engine.apply_column_layout(&patch)?;
+    let (patch, query) = snapshot.validate(engine.columns(), engine.query())?;
+    engine.apply_column_layout_with_default_height(
+        &patch,
+        snapshot
+            .presentation
+            .and_then(|p| p.default_row_height_subpx),
+    )?;
     if let Some(p) = snapshot.presentation {
-        if let Some(height) = p.default_row_height_subpx {
-            engine.set_default_row_height(height)?;
-        }
         engine.set_horizontal_anchor_mode(p.horizontal_anchor_mode.into());
     }
     engine.set_query(query)?;
@@ -612,8 +609,13 @@ pub fn apply_table_layout(
     table: &mut TableView,
     snapshot: &LayoutSnapshot,
 ) -> Result<(), GridError> {
-    let (patch, query) =
-        snapshot.validate(table.columns(), table.query(), table.row_axis().len())?;
+    let (patch, query) = snapshot.validate(table.columns(), table.query())?;
+    if let Some(height) = snapshot
+        .presentation
+        .and_then(|p| p.default_row_height_subpx)
+    {
+        gridloom_core::RowAxis::from_overrides(table.row_axis().len(), height, &[])?;
+    }
     table.apply_column_layout(&patch)?;
     if let Some(p) = snapshot.presentation {
         if let Some(height) = p.default_row_height_subpx {

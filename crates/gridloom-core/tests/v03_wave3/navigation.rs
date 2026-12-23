@@ -58,6 +58,9 @@ fn keyboard_resolves_durable_focus_and_reveals_both_axes() {
     ] {
         let effects = dispatch(&mut g, key(k));
         assert!(effects.contains(&Effect::EnsureCellVisible {
+            source: g.current_token().source,
+            view_epoch: g.current_token().view_epoch,
+            col_order_epoch: g.col_order_epoch(),
             rank: ViewRank(r),
             visual_col: c
         }));
@@ -77,6 +80,9 @@ fn keyboard_resolves_durable_focus_and_reveals_both_axes() {
         g.set_direction(direction);
         g.scroll_to(SubPx::ZERO, SubPx::ZERO, AnchorMode::ExplicitJump);
         let reveal = Effect::EnsureCellVisible {
+            source: g.current_token().source,
+            view_epoch: g.current_token().view_epoch,
+            col_order_epoch: g.col_order_epoch(),
             rank: ViewRank(7),
             visual_col: if direction == LayoutDirection::Ltr {
                 2
@@ -119,6 +125,9 @@ fn measured_page_keys_use_body_extent_from_current_lead() {
         (KeyCode::PageUp, 0),
     ] {
         let reveal = Effect::EnsureCellVisible {
+            source: g.current_token().source,
+            view_epoch: g.current_token().view_epoch,
+            col_order_epoch: g.col_order_epoch(),
             rank: ViewRank(rank),
             visual_col: 0,
         };
@@ -145,6 +154,9 @@ fn reveal_places_occluded_row_below_sticky_copy() {
     let data = Rows::default();
     let mut g = grouped(&data);
     let effect = Effect::EnsureCellVisible {
+        source: g.current_token().source,
+        view_epoch: g.current_token().view_epoch,
+        col_order_epoch: g.col_order_epoch(),
         rank: ViewRank(2),
         visual_col: 0,
     };

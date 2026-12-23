@@ -393,17 +393,19 @@ impl TreeExpansionState {
     pub(crate) fn replace_base_overrides(
         &mut self,
         entries: impl IntoIterator<Item = (OccurrenceId, bool)>,
-    ) {
-        self.base_overrides.clear();
-        self.pending_base_toggles.clear();
-        if self.use_filter_scope() {
-            self.base_overrides.extend(entries);
-        } else {
-            self.visible_override_fresh.clear();
-            for (occ, expanded) in entries {
-                self.set_expanded(occ, expanded);
-            }
+    ) -> bool {
+        let next = entries.into_iter().collect();
+        if self.base_overrides == next && self.pending_base_toggles.is_empty() {
+            return false;
         }
+        self.base_overrides = next;
+        self.pending_base_toggles.clear();
+        if !self.use_filter_scope() {
+            self.visible_override_fresh.clear();
+            self.visible_override_fresh
+                .extend(self.base_overrides.keys().copied());
+        }
+        true
     }
 
     pub(crate) fn default_depth(&self) -> ExpandDepth {

@@ -409,6 +409,9 @@ pub enum Effect {
         tx_id: TxId,
     },
     EnsureCellVisible {
+        source: SourceId,
+        view_epoch: u64,
+        col_order_epoch: u64,
         rank: ViewRank,
         visual_col: u32,
     },

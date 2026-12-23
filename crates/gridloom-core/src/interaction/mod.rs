@@ -462,6 +462,9 @@ impl InteractionState {
                 display_col,
                 ..
             } => {
+                if !self.allows_source(ctx.token.source) {
+                    return Ok(DirtyFlags::NONE);
+                }
                 let dirty = step.commit(
                     &mut self.selection,
                     DirtyFlags::FOCUS,
@@ -474,6 +477,7 @@ impl InteractionState {
                 self.selection.focus = FocusTarget::Header(col_id);
                 self.pending_nav_focus = None;
                 self.gesture = GestureFsm::PressingHeader {
+                    source: ctx.token.source,
                     pointer,
                     col: col_id,
                     display_col,
@@ -483,6 +487,9 @@ impl InteractionState {
                 Ok(dirty)
             }
             HitHint::TreeChevron { occurrence, .. } => {
+                if !self.allows_source(ctx.token.source) {
+                    return Ok(DirtyFlags::NONE);
+                }
                 let dirty = step.commit(
                     &mut self.selection,
                     DirtyFlags::VIEW | DirtyFlags::FOCUS,
@@ -551,6 +558,8 @@ impl InteractionState {
                     last_x_subpx: x_subpx,
                     last_y_subpx: y_subpx,
                     auto_scroll_y_per_sec: 0,
+                    rem_x_subpx_ms: 0,
+                    rem_y_subpx_ms: 0,
                     auto_scroll_x_per_sec: 0,
                 };
                 Ok(dirty)

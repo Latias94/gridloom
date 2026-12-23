@@ -61,9 +61,7 @@ fn rebuild_axes(
     }
     let row_count = prepared.row_count();
     let build = |len, updates: &[(u64, u32)]| -> Result<RowAxis, OverflowError> {
-        let mut axis = RowAxis::fixed(len, default_h)?;
-        axis.batch_set_heights(updates)?;
-        Ok(axis)
+        RowAxis::from_overrides(len, default_h, updates)
     };
     let row_axis = build(prepared.body_count(), &overrides[1])?;
     let pinned_axes = [
@@ -113,6 +111,15 @@ impl BoundDataset {
             Self::Unbound(u) => u.max_measured_entries,
             Self::Bound(b) => b.measurements.max_measured_entries(),
         }
+    }
+    pub(crate) fn measurement_keys(&self) -> impl Iterator<Item = MeasurementKey> + '_ {
+        let store = match self {
+            Self::Unbound(_) => None,
+            Self::Bound(b) => Some(&b.measurements),
+        };
+        store
+            .into_iter()
+            .flat_map(RowMeasurementStore::measurement_keys)
     }
     pub(crate) fn row_height_override(&self, target: MeasureTarget) -> Option<u32> {
         match self {
@@ -431,29 +438,43 @@ impl BoundDataset {
         height: u32,
         ctx: HeightContext<'_>,
     ) -> Result<bool, GridError> {
-        let empty = RowAxis::fixed(0, height)?;
+        Ok(self.reconcile_layout_heights(source, height, false, ctx)?.0)
+    }
+
+    /// Validate the final net extent of all bands before publishing any store changes.
+    pub(crate) fn reconcile_layout_heights(
+        &mut self,
+        source: Option<&dyn DataSource>,
+        height: u32,
+        clear: bool,
+        ctx: HeightContext<'_>,
+    ) -> Result<(bool, usize), GridError> {
+        let changed = self.default_row_height_subpx() != height;
         match self {
             Self::Unbound(u) => {
-                if u.default_row_height_subpx == height {
-                    return Ok(false);
+                let empty = RowAxis::fixed(0, height)?;
+                let mut removed = 0;
+                for (&id, store) in &mut u.pending_by_source {
+                    store.set_default_height(height)?;
+                    if clear && source.is_none_or(|src| src.source_id() == id) {
+                        removed += store.clear_measurements();
+                    }
                 }
                 u.default_row_height_subpx = height;
                 u.empty_axis = empty;
-                for store in u.pending_by_source.values_mut() {
-                    store.set_default_height(height)?;
-                }
+                Ok((changed || removed > 0, removed))
             }
             Self::Bound(b) => {
                 b.check_height_lease(source)?;
-                if b.default_row_height_subpx == height
-                    && !(source.is_some() && b.height_reconcile_pending)
-                {
-                    return Ok(false);
+                let reconcile = b.height_reconcile_pending && (source.is_some() || clear);
+                let has_measurements = clear && b.measurements.measurement_keys().next().is_some();
+                if !changed && !reconcile && !has_measurements {
+                    return Ok((false, 0));
                 }
-                b.reconcile_axes_from_store(source, height, ctx)?;
+                let removed = b.reconcile_axes_from_store(source, height, clear, ctx)?;
+                Ok((true, removed))
             }
         }
-        Ok(true)
     }
 }
 
@@ -582,20 +603,25 @@ impl BoundViewState {
         &mut self,
         source: Option<&dyn DataSource>,
         height: u32,
+        clear: bool,
         ctx: HeightContext<'_>,
-    ) -> Result<(), GridError> {
+    ) -> Result<usize, GridError> {
         let identity = self.prepared.is_identity_flat();
         let mut deferred = false;
         let (body, pins, ranks) = rebuild_axes(
             &self.prepared,
             source,
             height,
-            self.measurements.active_heights_for(self.source_id),
+            self.measurements.effective_heights(self.source_id, !clear),
             Some(&self.height_ranks),
             &mut deferred,
         )?;
+        let mut removed = 0;
         self.commit_heights(source, ctx, |b| {
             b.measurements.set_default_height(height)?;
+            if clear {
+                removed = b.measurements.clear_measurements();
+            }
             b.default_row_height_subpx = height;
             b.height_ranks = ranks;
             b.row_axis = body;
@@ -603,7 +629,7 @@ impl BoundViewState {
             b.height_reconcile_pending = identity && source.is_none() && deferred;
             Ok(())
         })?;
-        Ok(())
+        Ok(removed)
     }
     fn commit_heights(
         &mut self,
@@ -622,9 +648,12 @@ impl BoundViewState {
             body_height: layout.body_height(),
             max_sticky_depth: depth,
         };
-        let raw = self
-            .pending_height_anchor
-            .or_else(|| self.compute_scroll_anchor(viewport, *scroll, source));
+        let raw = if mode == AnchorMode::ExplicitJump {
+            None
+        } else {
+            self.pending_height_anchor
+                .or_else(|| self.compute_scroll_anchor(viewport, *scroll, source))
+        };
         let anchor = raw.map(|a| resolve_for_height(&self.prepared, source, a));
         apply(self)?;
         self.pending_height_anchor = if self.height_reconcile_pending && source.is_none() {

@@ -11,7 +11,6 @@ const SPARSE_NEIGHBOR_LIMIT: u64 = 32;
 pub(super) struct CapturedAnchor {
     pub(super) key: DisplayKey,
     pub(super) rank: ViewRank,
-    scroll_y: SubPx,
     intra_offset_subpx: u64,
     sticky_inset_subpx: u64,
     body_occluded: bool,
@@ -69,13 +68,12 @@ impl AnchorViewport {
                     && view.is_identity_flat()
                     && matches!(key, DisplayKey::Gap { .. })
                     && old.rank == rank
-                    && old.scroll_y == scroll_y
+                    && matches!(old.key, DisplayKey::Data(_))
             })
             .map_or(key, |old| old.key);
         Some(CapturedAnchor {
             key,
             rank,
-            scroll_y,
             intra_offset_subpx: intra.0,
             sticky_inset_subpx: stack.sticky_inset_subpx,
             body_occluded,

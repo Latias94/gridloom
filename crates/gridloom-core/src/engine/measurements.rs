@@ -1,8 +1,8 @@
 use super::GridEngine;
 use crate::dataset::{BoundDataset, HeightContext, Retention, RowHeightOp};
 use crate::{
-    ColumnFlags, MeasurementBatchResult, MeasurementRegistration, PlanError, Read, RowId,
-    RowMeasurementUpdate, StaleHeightPolicy,
+    ColumnFlags, MeasurementBatchResult, MeasurementRegistration, PlanError, RowMeasurementUpdate,
+    StaleHeightPolicy,
 };
 use crate::{DataSource, GridError, HeightMutationStatus, MeasureTarget, MeasurementKey};
 impl GridEngine {
@@ -265,30 +265,22 @@ impl GridEngine {
         &mut self,
         source: &dyn DataSource,
     ) -> Result<usize, GridError> {
-        self.prepared().ok_or(PlanError::DirtyView)?;
-        let (dataset, ctx) = self.height_context();
-        let groups = ctx.groups;
-        let n = dataset.retain_heights(
-            Some(source),
-            Retention::Measurements(&mut |target, _| match target {
-                MeasureTarget::Data(occ) => {
-                    if let Some(tree) = source.topology() {
-                        matches!(tree.node(occ), Read::Value(_))
-                    } else {
-                        let row = RowId(occ.0);
-                        source.locate_row(row).is_some()
-                            || matches!(source.record_version(row), Read::Value(_))
-                    }
-                }
-                MeasureTarget::Group(id) => groups.is_some_and(|g| g.node(id).is_some()),
-                MeasureTarget::Summary(_) => true,
-            }),
-            ctx,
-        )?;
-        if n != 0 {
-            self.frame_id = self.frame_id.saturating_add(1);
+        use crate::source::{IdentityPresence, IdentityProbe, identity_presence};
+        self.prepared()
+            .ok_or(PlanError::DirtyView)?
+            .validate_lease(source)?;
+        let mut absent = alloc::collections::BTreeSet::new();
+        for key in self.dataset.measurement_keys() {
+            if identity_presence(
+                source,
+                &self.groups.interner,
+                IdentityProbe::Target(key.target),
+            )? == IdentityPresence::Absent
+            {
+                absent.insert(key.target);
+            }
         }
-        Ok(n)
+        self.retain_row_measurements_with_source(source, |target, _| !absent.contains(&target))
     }
     /// FNV-1a over little-endian column IDs and solved subpixel widths in display order.
     pub fn height_driving_width_signature(&self) -> u64 {
@@ -328,32 +320,17 @@ impl GridEngine {
         self.set_auto_invalidate_height_driving(enabled);
         self
     }
-    pub(super) fn invalidate_driving_widths(&mut self) -> Result<(), GridError> {
-        self.invalidate_driving_widths_with_lease(None)
-    }
-    pub(super) fn invalidate_driving_widths_with_lease(
-        &mut self,
-        source: Option<&dyn DataSource>,
-    ) -> Result<(), GridError> {
-        if self.driving_signature.is_some() {
-            self.invalidate_for_signature(self.height_driving_width_signature(), source)?;
+    fn clear_measurements(&mut self, source: Option<&dyn DataSource>) -> Result<usize, GridError> {
+        let height = self.default_row_height_subpx();
+        let (dataset, ctx) = self.height_context();
+        let (changed, removed) = dataset.reconcile_layout_heights(source, height, true, ctx)?;
+        if changed {
+            self.frame_id = self.frame_id.saturating_add(1);
         }
-        Ok(())
-    }
-    pub(super) fn invalidate_for_signature(
-        &mut self,
-        next: u64,
-        source: Option<&dyn DataSource>,
-    ) -> Result<(), GridError> {
-        if self.driving_signature != Some(next) {
-            let (dataset, ctx) = self.height_context();
-            dataset.retain_heights(source, Retention::Measurements(&mut |_, _| false), ctx)?;
-            self.driving_signature = Some(next);
-        }
-        Ok(())
+        Ok(removed)
     }
     pub fn clear_row_measurements(&mut self) -> Result<usize, GridError> {
-        self.retain_row_measurements(|_, _| false)
+        self.clear_measurements(None)
     }
     pub fn retain_row_measurements(
         &mut self,
@@ -391,7 +368,7 @@ impl GridEngine {
         &mut self,
         source: &dyn DataSource,
     ) -> Result<usize, GridError> {
-        self.retain_row_measurements_with_source(source, |_, _| false)
+        self.clear_measurements(Some(source))
     }
     pub fn retain_row_measurements_with_source(
         &mut self,
