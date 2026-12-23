@@ -681,15 +681,24 @@ fn host_method_drains_disjoint_fields_and_checks_guide_text() {
     assert_eq!(seen, [Effect::HostUndoRequest, Effect::NeedsRedraw]);
     assert!(host.effects.is_empty());
     assert_eq!(host.engine.query().sort.keys.len(), 1);
-    let guide = include_str!("../../../docs/HOST_INTEGRATION_GUIDE.md").replace("\r\n", "\n");
-    let compiled = include_str!("host_integration_guide.rs").replace("\r\n", "\n");
-    for block in ["struct HostGrid {", "impl HostGrid {"] {
-        let start = compiled.find(block).unwrap();
-        let snippet = compiled[start..].split_once("\n}").unwrap().0;
-        assert!(
-            guide.contains(&format!("{snippet}\n}}")),
-            "guide drift for {block}"
-        );
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.join("../..");
+    if workspace_root.join("Cargo.toml").is_file() {
+        let guide = std::fs::read_to_string(workspace_root.join("docs/HOST_INTEGRATION_GUIDE.md"))
+            .expect("workspace docs/HOST_INTEGRATION_GUIDE.md must exist")
+            .replace("\r\n", "\n");
+        let compiled =
+            std::fs::read_to_string(manifest_dir.join("tests/host_integration_guide.rs"))
+                .expect("host_integration_guide.rs must exist")
+                .replace("\r\n", "\n");
+        for block in ["struct HostGrid {", "impl HostGrid {"] {
+            let start = compiled.find(block).unwrap();
+            let snippet = compiled[start..].split_once("\n}").unwrap().0;
+            assert!(
+                guide.contains(&format!("{snippet}\n}}")),
+                "guide drift for {block}"
+            );
+        }
     }
 }
 

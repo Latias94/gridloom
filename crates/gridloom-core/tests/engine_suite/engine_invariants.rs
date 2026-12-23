@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use gridloom_core::{
     CellPatch, CellValue, ColId, ColumnDef, ColumnFlags, Count, DataSource, DirtyFlags, DisplayKey,
     Effect, EffectQueue, ExpandDepth, FieldId, FilterExpr, FilterId, FilterOp, FocusTarget,

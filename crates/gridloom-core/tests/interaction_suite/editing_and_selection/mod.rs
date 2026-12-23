@@ -1,16 +1,11 @@
 //! Wave 3 host transaction, selection and navigation contracts.
 use gridloom_core::*;
 
-#[path = "v03_wave3/editing.rs"]
 mod editing;
-#[path = "v03_wave3/navigation.rs"]
 mod navigation;
-#[path = "v03_wave3/selection.rs"]
-mod selection_tests;
+mod selection;
 
-#[path = "support/interaction.rs"]
-mod fixture;
-use fixture::*;
+use super::fixture::*;
 
 fn cell(row: u64, col: u32) -> FocusTarget {
     FocusTarget::Cell {

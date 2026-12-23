@@ -1,5 +1,4 @@
 //! Source intent, routing, and measurement transactions.
-#![forbid(unsafe_code)]
 use gridloom_core::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 const SOURCE: SourceId = SourceId(17);

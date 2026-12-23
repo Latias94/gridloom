@@ -1,8 +1,6 @@
 //! Desktop interactions, including failure and retry at the effect boundary.
+use super::fixture::*;
 use gridloom_core::*;
-#[path = "support/interaction.rs"]
-mod fixture;
-use fixture::*;
 
 const P: i64 = SUBPX_PER_PX as i64;
 const POINTER: PointerId = PointerId(7);
@@ -1337,5 +1335,4 @@ fn desktop_and_direct_dispatch_match_flags_effects_and_state() {
     }
 }
 
-#[path = "v03_wave9/interaction.rs"]
-mod wave9;
+mod regressions;

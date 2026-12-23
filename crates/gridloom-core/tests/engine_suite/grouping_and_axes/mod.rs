@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-#[path = "wave2/audit.rs"]
 mod audit;
 
 use gridloom_core::{

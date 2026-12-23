@@ -1,5 +1,4 @@
 //! Adversarial host sequences for the v0.3 transaction and identity contracts.
-#![forbid(unsafe_code)]
 use gridloom_core::*;
 const PX: u32 = SUBPX_PER_PX;
 const SOURCE: SourceId = SourceId(17);
